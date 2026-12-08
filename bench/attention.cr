@@ -23,11 +23,11 @@ require "../src/tensomite/blas"
 
 include Tensomite
 
-WARMUP = 2
-RUNS   = 5
-LAYERS = 4
-HEADS  = 4
-WIDTH  = 256
+WARMUP =    2
+RUNS   =    5
+LAYERS =    4
+HEADS  =    4
+WIDTH  =  256
 VOCAB  = 8192
 
 device = case ARGV.first?
