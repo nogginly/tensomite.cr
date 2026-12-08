@@ -33,8 +33,8 @@ class Block < Tensomite::Module
     end
   end
 
-  def forward(x : Tensor, mask : Tensor) : Tensor
-    x = x + @attention.call(@ln1.call(x), mask)
+  def forward(x : Tensor, band : AttentionBand) : Tensor
+    x = x + @attention.call(@ln1.call(x), band)
     x + @mlp.call(@ln2.call(x))
   end
 end
@@ -71,8 +71,8 @@ class CharGPT < Tensomite::Module
     x = Tensomite.scope("embedding") do
       (@tokens.call(ids) + @positions.value.slice(0, 0, length)).reshape([batch * length, width])
     end
-    mask = Tensor.causal_mask(length, length, ids.device).named("causal mask")
-    @blocks.each { |block| x = block.call(x, mask) }
+    band = AttentionBand.new(length)
+    @blocks.each { |block| x = block.call(x, band) }
     Tensomite.scope("head") { @ln.call(x).matmul(@tokens.weight.value.transpose) }
   end
 end
