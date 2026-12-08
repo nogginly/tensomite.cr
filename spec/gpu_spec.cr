@@ -131,6 +131,14 @@ describe "GPU devices against the CPU" do
 
   GPUS.each do |gpu|
     describe gpu.class do
+      it "builds causal attention as the composite under the band's mask" do
+        q, k, v = (1..3).map { |seed| random(gpu, [2, 12, 8], seed) }
+        fused = Tensor.attention(q, k, v, scale: 0.5, causal: true, window: 4)
+        fused.node.op.should_not eq Op::BandAttention
+        composite = Tensor.attention(q, k, v, scale: 0.5, mask: Tensor.causal_mask(12, 12, gpu, window: 4))
+        fused.to_a(Float32).should eq composite.to_a(Float32)
+      end
+
       EXACT.each do |name, build|
         it "matches #{name} exactly" do
           actual = build.call(gpu)
