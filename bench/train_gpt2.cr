@@ -1,6 +1,6 @@
 # Fine-tunes a pretrained GPT-2 on a text file for a few steps and reports what a
-# step costs: milliseconds, tokens a second, and the memory its weights, gradients
-# and AdamW's state take. Validation loss before and after, and a sample of each,
+# step costs: milliseconds, tokens a second, the memory its weights, gradients
+# and AdamW's state take, and the peak of live device bytes over the steps. Validation loss before and after, and a sample of each,
 # show whether the model moved towards the text.
 #
 #     scripts/fetch_gpt2.sh && scripts/fetch_shakespeare.sh
@@ -126,6 +126,7 @@ end
 puts "before: validation loss #{evaluate.call.round(4)}"
 puts "before: #{sample.call.inspect}"
 times = [] of Float64
+device.reset_peak
 steps.times do |step|
   started = Time.instant
   loss = train_step.call
@@ -136,5 +137,6 @@ end
 # rest is the steady cost.
 steady = times.size > 1 ? times[1..].sort[(times.size - 1) // 2] : times.first
 puts "median step: #{steady.round(1)} ms, #{(batch * context / (steady / 1000)).round(0)} tokens/s"
+puts "peak device memory over the steps: #{(device.peak_live_bytes / 1e9).round(2)} GB"
 puts "after: validation loss #{evaluate.call.round(4)}"
 puts "after: #{sample.call.inspect}"
