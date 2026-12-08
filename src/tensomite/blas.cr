@@ -36,6 +36,11 @@ module Tensomite
       false
     end
 
+    # BLAS's matmul adds in its own order, which band ops cannot follow.
+    def fuses_band_attention? : Bool
+      false
+    end
+
     def execute(node : Node, output : Buffer) : Nil
       if node.op == Op::MatMul && node.dtype.f32?
         timed(node) { sgemm(node, own(output).memory.unsafe_slice_of(Float32)) }

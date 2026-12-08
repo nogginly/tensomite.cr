@@ -161,6 +161,13 @@ module Tensomite
         attention_backward(node, g)
       in Op::RaggedAttention
         raise Error.new("ragged attention has no gradient")
+      in Op::BandAttention
+        band_backward(node, g)
+      in Op::BandStats
+        # The stats only normalise; `BandAttention`'s gradients account for them.
+        [nil, nil] of Tensor?
+      in Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyGrad, Op::BandValueGrad
+        raise Error.new("#{node.op} has no gradient")
       in Op::Rope
         _, cos, sin = srcs
         [g * cos + (g * sin).rotate_half_transposed, nil, nil] of Tensor?
@@ -193,6 +200,21 @@ module Tensomite
       grads = [ds.matmul(k), ds.transpose.matmul(q), weights.transpose.matmul(g)] of Tensor?
       grads << softmax_grad(dw, weights, nil) if mask
       grads
+    end
+
+    # Returns the gradients of a band attention's queries, keys and values, as
+    # band ops that recompute its weights over each row's band, with the bits
+    # of the composite's gradients: the rows' `Σ (g · v) · w`, then `dq`, `dk`
+    # and `dv`. The stats get none.
+    private def self.band_backward(node : Node, g : Tensor) : Array(Tensor?)
+      q, k, v, stats = node.srcs
+      band_grad = ->(op : Op, srcs : Array(Tensor), shape : Array(Int32)) do
+        Tensor.lazy(Node.new(op, srcs, shape, q.dtype, q.device, scale: node.scale, band: node.band))
+      end
+      rows = band_grad.call(Op::BandRowGrad, [q, k, v, stats, g], q.shape[0...-1])
+      sources = [q, k, v, stats, g, rows]
+      [band_grad.call(Op::BandQueryGrad, sources, q.shape), band_grad.call(Op::BandKeyGrad, sources, k.shape),
+       band_grad.call(Op::BandValueGrad, [q, k, v, stats, g], v.shape), nil] of Tensor?
     end
 
     # Returns the gradients of a fused layer norm's input, weight and bias, each
