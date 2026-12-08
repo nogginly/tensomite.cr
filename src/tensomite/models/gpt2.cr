@@ -38,7 +38,7 @@ module Tensomite
         @mlp = MLP.new(width, build)
       end
 
-      def forward(x : Tensor, mask : Tensor, cache : CausalSelfAttention::Cache? = nil, dropout : Dropout? = nil) : Tensor
+      def forward(x : Tensor, mask : Tensor | AttentionBand, cache : CausalSelfAttention::Cache? = nil, dropout : Dropout? = nil) : Tensor
         x = x + @attn.call(@ln_1.call(x), mask, cache, dropout: dropout)
         x + @mlp.call(@ln_2.call(x), dropout: dropout)
       end
@@ -139,7 +139,7 @@ module Tensomite
         (@wte.call(ids) + positions(0, length)).reshape([batch * length, config.width])
       end
       x = dropout.call(x) if dropout
-      mask = Tensor.causal_mask(length, length, device).named("causal mask")
+      mask = dropout ? Tensor.causal_mask(length, length, device).named("causal mask") : AttentionBand.new(length)
       @h.each { |block| x = block.call(x, mask, dropout: dropout) }
       Tensomite.scope("head") { @ln_f.call(x).linear(@wte.weight.value) }
     end

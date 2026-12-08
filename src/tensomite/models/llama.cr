@@ -110,7 +110,7 @@ module Tensomite
         @mlp = build.swiglu(config.width, config.hidden)
       end
 
-      def forward(x : Tensor, mask : Tensor, rope : RotaryEmbedding, cache : CausalSelfAttention::Cache? = nil) : Tensor
+      def forward(x : Tensor, mask : Tensor | AttentionBand, rope : RotaryEmbedding, cache : CausalSelfAttention::Cache? = nil) : Tensor
         x = x + @self_attn.call(@input_layernorm.call(x), mask, rope, cache)
         x + @mlp.call(@post_attention_layernorm.call(x))
       end
@@ -250,8 +250,8 @@ module Tensomite
         raise ShapeError.new("#{length} positions exceed the context of #{config.context}")
       end
       x = Tensomite.scope("embedding") { @model.embed_tokens.call(ids).reshape([batch * length, config.width]) }
-      mask = Tensor.causal_mask(length, length, device).named("causal mask")
-      Tensomite.scope("layers") { @model.layers.each { |block| x = block.call(x, mask, rope) } }
+      band = AttentionBand.new(length)
+      Tensomite.scope("layers") { @model.layers.each { |block| x = block.call(x, band, rope) } }
       head(x)
     end
 

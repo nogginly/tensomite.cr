@@ -246,7 +246,10 @@ module Tensomite
     end
 
     # Returns the attention of *x*, `[batch * length, width]`, under *mask*,
-    # `[length, positions]`, such as `Tensor.causal_mask(length, length)`.
+    # `[length, positions]`, such as `Tensor.causal_mask(length, length)`, or
+    # under a band, such as `AttentionBand.new(length)`, which attends as band
+    # ops where the device fuses them (see `Tensor.attention`), keeping no
+    # weights for the backward pass, with the mask's bits.
     #
     # With a *cache*, the new keys and values are appended to it and *x*'s
     # positions attend to every position it holds, so *mask* covers them all:
@@ -259,10 +262,11 @@ module Tensomite
     # 4. Rejoins the heads and projects back to the width.
     #
     # With *dropout*, as in training, it applies to the attention weights and to
-    # the projected output, as GPT-2's does.
-    def forward(x : Tensor, mask : Tensor, cache : Cache? = nil, dropout : Dropout? = nil) : Tensor
+    # the projected output, as GPT-2's does; a band then becomes its mask.
+    def forward(x : Tensor, mask : Tensor | AttentionBand, cache : Cache? = nil, dropout : Dropout? = nil) : Tensor
       joined = c_attn.call(x)
-      output = c_proj.call(attend(joined, mask.shape[0], mask, cache, dropout))
+      length = mask.is_a?(Tensor) ? mask.shape[0] : mask.length
+      output = c_proj.call(attend(joined, length, mask, cache, dropout))
       dropout ? dropout.call(output) : output
     end
 
@@ -291,7 +295,7 @@ module Tensomite
     # Returns the heads' joined attention, `[batch * length, width]`, from
     # *joined*, the queries, keys and values side by side; with *held*, the
     # keys and values to attend to instead, the new ones among them.
-    private def attend(joined : Tensor, length : Int32, mask : Tensor, cache : Cache?, dropout : Dropout? = nil,
+    private def attend(joined : Tensor, length : Int32, mask : Tensor | AttentionBand, cache : Cache?, dropout : Dropout? = nil,
                        held : {Tensor, Tensor}? = nil) : Tensor
       rows, width = joined.shape[0], joined.shape[1] // 3
       batch, head_width = rows // length, width // heads
@@ -301,9 +305,16 @@ module Tensomite
       end
       k, v = held if held
       k, v = cache.append(k, v) if cache
-      weights = q.matmul(k.transpose).softmax(scale: 1 / Math.sqrt(head_width), mask: mask)
-      weights = dropout.call(weights) if dropout
-      weights.matmul(v).permute([0, 2, 1, 3]).reshape([batch * length, width])
+      scale = 1 / Math.sqrt(head_width)
+      attended = if mask.is_a?(AttentionBand) && dropout.nil?
+                   Tensor.attention(q, k, v, scale: scale, causal: true, window: mask.window)
+                 else
+                   mask = Tensor.causal_mask(length, k.shape[-2], q.device, window: mask.window) if mask.is_a?(AttentionBand)
+                   weights = q.matmul(k.transpose).softmax(scale: scale, mask: mask)
+                   weights = dropout.call(weights) if dropout
+                   weights.matmul(v)
+                 end
+      attended.permute([0, 2, 1, 3]).reshape([batch * length, width])
     end
   end
 
@@ -405,8 +416,9 @@ module Tensomite
     end
 
     # Returns the attention of *x*, `[batch * length, width]`, under *mask*,
-    # `[length, positions]`, with *rope* rotating queries and keys from the
-    # first position not yet in *cache*.
+    # `[length, positions]`, or a band (see `CausalSelfAttention#forward`),
+    # with *rope* rotating queries and keys from the first position not yet in
+    # *cache*.
     #
     # 1. Projects *x* to queries `[batch, heads, length, head width]`, and keys
     #    and values `[batch, kv_heads, length, head width]`.
@@ -414,13 +426,14 @@ module Tensomite
     # 3. Appends the keys and values to *cache*, if given.
     # 4. Stacks each group's query heads as rows, `[batch, kv_heads, group *
     #    length, head width]`, so that one batched matmul scores them all
-    #    against their shared keys, with *mask* repeated for each head.
+    #    against their shared keys, with *mask* repeated for each head, or the
+    #    band placing each head's rows at the same positions.
     # 5. Normalises the scores with softmax and averages the values, as one
     #    op on a GPU while decoding (see `Tensor.attention`), and projects the
     #    heads' joined outputs back to the width.
-    def forward(x : Tensor, mask : Tensor, rope : RotaryEmbedding, cache : CausalSelfAttention::Cache? = nil) : Tensor
+    def forward(x : Tensor, mask : Tensor | AttentionBand, rope : RotaryEmbedding, cache : CausalSelfAttention::Cache? = nil) : Tensor
       q, k, v = project(x)
-      o_proj.call(attend(q, k, v, mask.shape[0], mask, rope, cache))
+      o_proj.call(attend(q, k, v, mask.is_a?(Tensor) ? mask.shape[0] : mask.length, mask, rope, cache))
     end
 
     # Returns the attention of *x*, `[total, width]`, the new positions of
@@ -455,7 +468,7 @@ module Tensomite
     # width]`, of projected queries, keys and values, steps 2 to 5 of `#forward`.
     # With *rotated*, the queries and keys are rotated already; with *held*,
     # the keys and values to attend to, the new ones among them.
-    private def attend(q : Tensor, k : Tensor, v : Tensor, length : Int32, mask : Tensor, rope : RotaryEmbedding,
+    private def attend(q : Tensor, k : Tensor, v : Tensor, length : Int32, mask : Tensor | AttentionBand, rope : RotaryEmbedding,
                        cache : CausalSelfAttention::Cache?, rotated : Bool = false, held : {Tensor, Tensor}? = nil) : Tensor
       rows = q.shape[0]
       batch, head_width, group = rows // length, rope.width, heads // kv_heads
@@ -467,8 +480,14 @@ module Tensomite
       k, v = held if held
       k, v = cache.append(k, v) if cache
       grouped = q.reshape([batch, kv_heads, group * length, head_width])
-      masks = group == 1 ? mask : mask.expand([group] + mask.shape).reshape([group * length, mask.shape[1]])
-      attended = Tensor.attention(grouped, k, v, scale: 1 / Math.sqrt(head_width), mask: masks).reshape([batch, heads, length, head_width])
+      scale = 1 / Math.sqrt(head_width)
+      attended = if mask.is_a?(AttentionBand)
+                   Tensor.attention(grouped, k, v, scale: scale, causal: true, window: mask.window, group: group)
+                 else
+                   masks = group == 1 ? mask : mask.expand([group] + mask.shape).reshape([group * length, mask.shape[1]])
+                   Tensor.attention(grouped, k, v, scale: scale, mask: masks)
+                 end
+      attended = attended.reshape([batch, heads, length, head_width])
       attended.permute([0, 2, 1, 3]).reshape([rows, heads * head_width])
     end
 

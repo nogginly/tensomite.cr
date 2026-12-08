@@ -77,3 +77,63 @@ describe "Tensor.attention with causal" do
     expect_raises(ShapeError, /at least as many keys/) { Tensor.attention(q, q.slice(0, 0, 2), q.slice(0, 0, 2), scale: 1, causal: true) }
   end
 end
+
+# Returns the output and the gradients of *x* and of every parameter of
+# *attention*, called by the block on *x* under *mask*, as flat arrays.
+private def module_results(attention : Module, x : Tensor, & : Tensor -> Tensor) : Array(Array(Float32))
+  output = yield x
+  weights = Tensor.from(random_values(output.size, 98), output.shape, x.device)
+  grads = Tensomite.grad((output * weights).sum, [x] + attention.params.map(&.value))
+  [output.to_a(Float32)] + grads.map(&.to_a(Float32))
+end
+
+# Returns the ops of *tensor*'s graph.
+private def graph_ops(tensor : Tensor, seen = Set(Node).new) : Set(Op)
+  ops = Set(Op).new
+  return ops unless seen.add?(tensor.node)
+  tensor.node.op.try { |op| ops << op }
+  tensor.node.srcs.each { |src| ops.concat(graph_ops(src, seen)) }
+  ops
+end
+
+describe "attention modules under a band" do
+  [CPU.default, SimDiscrete.default].each do |device|
+    context "on #{device.class}" do
+      x = Tensor.from(random_values(2 * 19 * 32, 11), [2 * 19, 32], device)
+
+      it "give CausalSelfAttention the mask's bits, forward and gradient" do
+        attention = CausalSelfAttention.new(32, 4, rng: Random.new(3), device: device)
+        [nil, 4].each do |window|
+          band = module_results(attention, x) { |input| attention.call(input, AttentionBand.new(19, window)) }
+          mask = module_results(attention, x) { |input| attention.call(input, Tensor.causal_mask(19, 19, device, window: window)) }
+          band.should eq mask
+        end
+      end
+
+      it "give GroupedQueryAttention the mask's bits, forward and gradient" do
+        attention = GroupedQueryAttention.new(32, 4, 2, rng: Random.new(4), device: device)
+        rope = RotaryEmbedding.new(8, 32, device: device)
+        [nil, 4].each do |window|
+          band = module_results(attention, x) { |input| attention.call(input, AttentionBand.new(19, window), rope) }
+          mask = module_results(attention, x) { |input| attention.call(input, Tensor.causal_mask(19, 19, device, window: window), rope) }
+          band.should eq mask
+        end
+      end
+
+      it "fall back to the mask under dropout on the weights" do
+        attention = CausalSelfAttention.new(32, 4, rng: Random.new(5), device: device)
+        band = attention.call(x, AttentionBand.new(19), dropout: Dropout.new(0.2, seed: 7_u64)).to_a(Float32)
+        mask = attention.call(x, Tensor.causal_mask(19, 19, device), dropout: Dropout.new(0.2, seed: 7_u64)).to_a(Float32)
+        band.should eq mask
+      end
+    end
+  end
+
+  it "train GPT-2 and Llama through band ops where the device fuses them" do
+    ids = Tensor.from(Array.new(2 * 12) { |i| i % 50 }, [2, 12])
+    gpt2 = GPT2.new(GPT2::Config.new(layers: 1, heads: 4, width: 32, context: 16, vocab: 50), Builder.new(rng: Random.new(1)))
+    config = Llama::Config.new(layers: 1, heads: 4, kv_heads: 2, width: 32, hidden: 48, head_width: 8, context: 16, vocab: 50)
+    llama = Llama.new(config, Builder.new(rng: Random.new(2)))
+    {gpt2.call(ids), llama.call(ids)}.each { |logits| graph_ops(logits).should contain Op::BandAttention }
+  end
+end
