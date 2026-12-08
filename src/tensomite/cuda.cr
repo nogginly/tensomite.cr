@@ -108,6 +108,15 @@ module Tensomite
     private DECODE_COLS = 128
     private DECODE_ROWS =  16
     private CHUNK       =  64
+    # Query rows a block of band attention takes, keys a tile holds, and the
+    # widest head, as `cuda/kernels.cu` defines them.
+    private BAND_ROWS    =  32
+    private BAND_KEYS    =  16
+    private BAND_WIDTH   = 128
+    private BAND_THREADS = 256
+    private BAND_KERNELS = {Op::BandStats => "band_stats_f32", Op::BandAttention => "band_attention_f32",
+                            Op::BandRowGrad => "band_row_grad_f32", Op::BandQueryGrad => "band_query_grad_f32",
+                            Op::BandKeyGrad => "band_key_grad_f32", Op::BandValueGrad => "band_key_grad_f32"}
 
     # How `MatMul` divides its work; the kernels are Metal's (see `Metal::MatMulMode`).
     enum MatMulMode
@@ -241,10 +250,11 @@ module Tensomite
       true
     end
 
-    # Band attention has no kernels here yet: causal attention builds the
-    # composite, which these kernels add up in their own orders.
-    def fuses_band_attention? : Bool
-      false
+    # Band attention's kernels add in the orders of the chunked matmul and the
+    # softmax, so they have the composite's bits unless `#matmul_mode` is
+    # `Serial`, for heads up to `BAND_WIDTH` wide.
+    def fuses_band_attention?(width : Int32, value_width : Int32) : Bool
+      !matmul_mode.serial? && width <= BAND_WIDTH && value_width <= BAND_WIDTH
     end
 
     # The block size of the tiled matmul; see `MatMulTile`.
@@ -503,15 +513,19 @@ module Tensomite
       when Op::MatMul                                                                                                      then launch_matmul(kernels, node, output)
       when Op::Softmax, Op::SoftmaxGrad, Op::LogSoftmax, Op::LogSoftmaxGrad, Op::LayerNorm, Op::LayerNormGrad, Op::RMSNorm then launch_row_op(kernels, node, output)
       when Op::Kernel, Op::Dropout, Op::Rope                                                                               then launch_pointwise(kernels, node, output)
-      when Op::Attention, Op::RaggedAttention                                                                              then launch_attention(kernels, node, output)
-      else                                                                                                                      return launch_elementwise(kernels, node, output)
+      when Op::Attention, Op::RaggedAttention, Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad,
+           Op::BandKeyGrad, Op::BandValueGrad
+        launch_attention(kernels, node, output)
+      else return launch_elementwise(kernels, node, output)
       end
       true
     end
 
-    # Fused attention: one block of `ATTENTION_THREADS` per query row of a head.
+    # Fused attention: one block of `ATTENTION_THREADS` per query row of a
+    # head, or band attention (`#launch_band`).
     private def launch_attention(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
       return launch_ragged_attention(kernels, node, output) if node.op.try(&.ragged_attention?)
+      return launch_band(kernels, node, output) if node.band
       q, k, v = node.srcs
       mask = node.srcs[3]?
       width = q.shape[-1]
@@ -522,6 +536,35 @@ module Tensomite
         mask ? pointer(mask) : pointer(q), output.pointer, view_args(q.view), view_args(k.view), view_args(v.view),
         view_args((mask || q).view), q.shape[-2].to_u32, k.shape[-2].to_u32, width.to_u32, v.shape[-1].to_u32,
         scale, mask ? 1_u32 : 0_u32)
+    end
+
+    # Band attention: a block of `BAND_THREADS` per `BAND_ROWS` query rows of a
+    # batch matrix, or per `BAND_KEYS` keys for the keys' and values'
+    # gradients. Every kernel takes q, k, v, the stats, g and the rows' sums,
+    # as many as the op has, the rest standing in as q.
+    private def launch_band(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
+      op = node.op || raise Error.new("band attention needs an op")
+      band = node.band || raise Error.new("band attention needs a band")
+      scale = node.scale || raise Error.new("band attention needs a scale")
+      srcs = Array.new(6) { |i| node.srcs[i]? || node.srcs[0] }
+      q, k, v = srcs
+      rows, positions = q.shape[-2], k.shape[-2]
+      batches = q.shape[0...-2].product(1)
+      return if batches * rows == 0
+      by_keys = op.band_key_grad? || op.band_value_grad?
+      blocks = batches * (by_keys ? (positions + BAND_KEYS - 1) // BAND_KEYS : (rows + BAND_ROWS - 1) // BAND_ROWS)
+      context.launch(kernels[BAND_KERNELS[op]], blocks, BAND_THREADS, *band_pointers(srcs), output.pointer,
+        *band_views(srcs), rows.to_u32, positions.to_u32, q.shape[-1].to_u32, v.shape[-1].to_u32,
+        band.length.to_u32, band.window || -1, scale, op.band_value_grad? ? 1_u32 : 0_u32)
+    end
+
+    private def band_pointers(srcs : Array(Tensor))
+      {pointer(srcs[0]), pointer(srcs[1]), pointer(srcs[2]), pointer(srcs[3]), pointer(srcs[4]), pointer(srcs[5])}
+    end
+
+    private def band_views(srcs : Array(Tensor))
+      {view_args(srcs[0].view), view_args(srcs[1].view), view_args(srcs[2].view), view_args(srcs[3].view),
+       view_args(srcs[4].view), view_args(srcs[5].view)}
     end
 
     # Ragged attention: one block of `ATTENTION_THREADS` per query of a head.

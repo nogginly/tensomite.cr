@@ -37,7 +37,7 @@ module Tensomite
     end
 
     # BLAS's matmul adds in its own order, which band ops cannot follow.
-    def fuses_band_attention? : Bool
+    def fuses_band_attention?(width : Int32, value_width : Int32) : Bool
       false
     end
 
