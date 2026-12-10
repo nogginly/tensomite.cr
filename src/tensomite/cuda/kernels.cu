@@ -1344,8 +1344,7 @@ __device__ void band_fold(float* total, float* span_total, float chunk, int k0) 
 
 // Every band kernel takes the same arguments: the sources q, k, v, the stats,
 // g and the rows' sums, as many as its op has (the rest stand in as q), their
-// views, and the sizes; values picks the values' gradient in
-// band_key_grad_f32.
+// views, and the sizes.
 
 // The common start of the kernels over query rows: the block's batch and
 // first row, its rows' queries in qs and their bands.
@@ -1363,8 +1362,7 @@ __device__ void band_fold(float* total, float* span_total, float chunk, int k0) 
 extern "C" __global__ void band_stats_f32(const float* q, const float* k, const float* v, const float* stats,
                                   const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
                                   View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
-                                  unsigned int out_width, unsigned int length, int window, float scale,
-                                  unsigned int values) {
+                                  unsigned int out_width, unsigned int length, int window, float scale) {
     __shared__ float qs[BAND_ROWS * BAND_PAD];
     __shared__ float ks[BAND_KEYS * BAND_PAD];
     __shared__ float scores[BAND_ROWS * BAND_SCORES];
@@ -1411,8 +1409,7 @@ extern "C" __global__ void band_stats_f32(const float* q, const float* k, const 
 extern "C" __global__ void band_attention_f32(const float* q, const float* k, const float* v, const float* stats,
                                   const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
                                   View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
-                                  unsigned int out_width, unsigned int length, int window, float scale,
-                                  unsigned int values) {
+                                  unsigned int out_width, unsigned int length, int window, float scale) {
     __shared__ float qs[BAND_ROWS * BAND_PAD];
     __shared__ float kvs[BAND_KEYS * BAND_PAD];
     __shared__ float ws[BAND_ROWS * BAND_SCORES];
@@ -1484,8 +1481,7 @@ __device__ void band_score_grads(const float* ws, const float* gs, const float* 
 extern "C" __global__ void band_row_grad_f32(const float* q, const float* k, const float* v, const float* stats,
                                   const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
                                   View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
-                                  unsigned int out_width, unsigned int length, int window, float scale,
-                                  unsigned int values) {
+                                  unsigned int out_width, unsigned int length, int window, float scale) {
     __shared__ float qs[BAND_ROWS * BAND_PAD];
     __shared__ float gs[BAND_ROWS * BAND_PAD];
     __shared__ float kvs[BAND_KEYS * BAND_PAD];
@@ -1528,8 +1524,7 @@ extern "C" __global__ void band_row_grad_f32(const float* q, const float* k, con
 extern "C" __global__ void band_query_grad_f32(const float* q, const float* k, const float* v, const float* stats,
                                   const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
                                   View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
-                                  unsigned int out_width, unsigned int length, int window, float scale,
-                                  unsigned int values) {
+                                  unsigned int out_width, unsigned int length, int window, float scale) {
     __shared__ float qs[BAND_ROWS * BAND_PAD];
     __shared__ float gs[BAND_ROWS * BAND_PAD];
     __shared__ float kvs[BAND_KEYS * BAND_PAD];
@@ -1586,17 +1581,16 @@ extern "C" __global__ void band_query_grad_f32(const float* q, const float* k, c
     }
 }
 
-// The keys' gradient, `Σ q · ds` per key, or with values set the values',
-// `Σ w · g`: a block per BAND_KEYS keys sweeps the query rows that see them
-// in tiles of BAND_KEYS rows, keeping each output's share per chunk of CHUNK
-// rows and adding it to the output's total in chunk order, as the matmul
-// kernels add over k. Thread t takes key t / 16 and columns t % 16, t % 16 +
-// 16 and so on.
-extern "C" __global__ void band_key_grad_f32(const float* q, const float* k, const float* v, const float* stats,
+// The keys' and values' gradients side by side, `[..., positions, width +
+// out_width]`: per key, `Σ q · ds` then `Σ w · g`. A block per BAND_KEYS keys
+// sweeps the query rows that see them in tiles of BAND_KEYS rows, keeping each
+// output's share per chunk of CHUNK rows and adding it to the output's total in
+// chunk order, as the matmul kernels add over k. Thread t takes key t / 16 and
+// columns t % 16, t % 16 + 16 and so on, of both gradients.
+extern "C" __global__ void band_key_value_grad_f32(const float* q, const float* k, const float* v, const float* stats,
                                   const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
                                   View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
-                                  unsigned int out_width, unsigned int length, int window, float scale,
-                                  unsigned int values) {
+                                  unsigned int out_width, unsigned int length, int window, float scale) {
     __shared__ float ks[BAND_KEYS * BAND_PAD];
     __shared__ float vs_[BAND_KEYS * BAND_PAD];
     __shared__ float qs[BAND_KEYS * BAND_PAD];
@@ -1611,10 +1605,9 @@ extern "C" __global__ void band_key_grad_f32(const float* q, const float* k, con
     BandMatrix mq = band_matrix(vq, batch, rows, width), mg = band_matrix(vg, batch, rows, out_width);
     band_load(ks, k, band_matrix(vk, batch, positions, width), k0, BAND_KEYS, positions, width, t);
     band_load(vs_, v, band_matrix(vv, batch, positions, out_width), k0, BAND_KEYS, positions, out_width, t);
-    unsigned int span = values ? out_width : width;
     unsigned int j = t / 16, lane = t % 16;
-    float out[BAND_WIDTH / 16], part[BAND_WIDTH / 16];
-    for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) out[u] = part[u] = 0.0f;
+    float dk[BAND_WIDTH / 16], dk_part[BAND_WIDTH / 16], dv[BAND_WIDTH / 16], dv_part[BAND_WIDTH / 16];
+    for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) dk[u] = dk_part[u] = dv[u] = dv_part[u] = 0.0f;
     for (unsigned int c0 = 0; c0 < rows; c0 += CHUNK) {
         for (unsigned int r0 = c0; r0 < c0 + CHUNK && r0 < rows; r0 += BAND_KEYS) {
             band_rows(firsts, lasts, r0, BAND_KEYS, rows, positions, length, window, t);
@@ -1629,40 +1622,49 @@ extern "C" __global__ void band_key_grad_f32(const float* q, const float* k, con
                     unsigned int row = min(r0 + t, rows - 1);
                     tops[t] = stats[offset_of(vs, int(2 * (batch * rows + row)))];
                     totals[t] = stats[offset_of(vs, int(2 * (batch * rows + row) + 1))];
-                    row_sums[t] = values ? 0.0f : sums[offset_of(vd, int(batch * rows + row))];
+                    row_sums[t] = sums[offset_of(vd, int(batch * rows + row))];
                 }
                 __syncthreads();
                 band_scores(qs, ks, ws, BAND_KEYS, width, scale, t);
                 __syncthreads();
                 band_weights(ws, tops, totals, firsts, lasts, BAND_KEYS, k0, t);
                 __syncthreads();
-                if (!values) {
-                    band_score_grads(ws, gs, vs_, row_sums, ds, firsts, lasts, BAND_KEYS, k0, out_width, scale, t);
-                    __syncthreads();
-                }
+                band_score_grads(ws, gs, vs_, row_sums, ds, firsts, lasts, BAND_KEYS, k0, out_width, scale, t);
+                __syncthreads();
                 for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) {
                     unsigned int col = lane + 16 * u;
-                    if (col >= span) break;
-                    float acc = part[u];
-                    for (unsigned int r = 0; r < BAND_KEYS; r++) {
-                        float product = values ? ws[r * BAND_SCORES + j] * gs[r * BAND_PAD + col]
-                                               : qs[r * BAND_PAD + col] * ds[r * BAND_SCORES + j];
-                        acc = acc + product;
+                    if (col < width) {
+                        float acc = dk_part[u];
+                        for (unsigned int r = 0; r < BAND_KEYS; r++) {
+                            float product = qs[r * BAND_PAD + col] * ds[r * BAND_SCORES + j];
+                            acc = acc + product;
+                        }
+                        dk_part[u] = acc;
                     }
-                    part[u] = acc;
+                    if (col < out_width) {
+                        float acc = dv_part[u];
+                        for (unsigned int r = 0; r < BAND_KEYS; r++) {
+                            float product = ws[r * BAND_SCORES + j] * gs[r * BAND_PAD + col];
+                            acc = acc + product;
+                        }
+                        dv_part[u] = acc;
+                    }
                 }
             }
             __syncthreads();
         }
         for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) {
-            out[u] = out[u] + part[u];
-            part[u] = 0.0f;
+            dk[u] = dk[u] + dk_part[u];
+            dv[u] = dv[u] + dv_part[u];
+            dk_part[u] = dv_part[u] = 0.0f;
         }
     }
     if (k0 + int(j) >= int(positions)) return;
+    float* out = dst + (batch * positions + unsigned(k0) + j) * (width + out_width);
     for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) {
         unsigned int col = lane + 16 * u;
-        if (col < span) dst[(batch * positions + unsigned(k0) + j) * span + col] = out[u];
+        if (col < width) out[col] = dk[u];
+        if (col < out_width) out[width + col] = dv[u];
     }
 }
 

@@ -116,7 +116,7 @@ module Tensomite
     private BAND_THREADS = 256
     private BAND_KERNELS = {Op::BandStats => "band_stats_f32", Op::BandAttention => "band_attention_f32",
                             Op::BandRowGrad => "band_row_grad_f32", Op::BandQueryGrad => "band_query_grad_f32",
-                            Op::BandKeyGrad => "band_key_grad_f32", Op::BandValueGrad => "band_key_grad_f32"}
+                            Op::BandKeyValueGrad => "band_key_value_grad_f32"}
 
     # How `MatMul` divides its work; the kernels are Metal's (see `Metal::MatMulMode`).
     enum MatMulMode
@@ -514,7 +514,7 @@ module Tensomite
       when Op::Softmax, Op::SoftmaxGrad, Op::LogSoftmax, Op::LogSoftmaxGrad, Op::LayerNorm, Op::LayerNormGrad, Op::RMSNorm then launch_row_op(kernels, node, output)
       when Op::Kernel, Op::Dropout, Op::Rope                                                                               then launch_pointwise(kernels, node, output)
       when Op::Attention, Op::RaggedAttention, Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad,
-           Op::BandKeyGrad, Op::BandValueGrad
+           Op::BandKeyValueGrad
         launch_attention(kernels, node, output)
       else return launch_elementwise(kernels, node, output)
       end
@@ -551,11 +551,10 @@ module Tensomite
       rows, positions = q.shape[-2], k.shape[-2]
       batches = q.shape[0...-2].product(1)
       return if batches * rows == 0
-      by_keys = op.band_key_grad? || op.band_value_grad?
-      blocks = batches * (by_keys ? (positions + BAND_KEYS - 1) // BAND_KEYS : (rows + BAND_ROWS - 1) // BAND_ROWS)
+      blocks = batches * (op.band_key_value_grad? ? (positions + BAND_KEYS - 1) // BAND_KEYS : (rows + BAND_ROWS - 1) // BAND_ROWS)
       context.launch(kernels[BAND_KERNELS[op]], blocks, BAND_THREADS, *band_pointers(srcs), output.pointer,
         *band_views(srcs), rows.to_u32, positions.to_u32, q.shape[-1].to_u32, v.shape[-1].to_u32,
-        band.length.to_u32, band.window || -1, scale, op.band_value_grad? ? 1_u32 : 0_u32)
+        band.length.to_u32, band.window || -1, scale)
     end
 
     private def band_pointers(srcs : Array(Tensor))
