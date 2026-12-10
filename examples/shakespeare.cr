@@ -33,7 +33,7 @@ class Block < Tensomite::Module
     end
   end
 
-  def forward(x : Tensor, mask : Tensor) : Tensor
+  def forward(x : Tensor, mask : Tensor | AttentionBand) : Tensor
     x = x + @attention.call(@ln1.call(x), mask)
     x + @mlp.call(@ln2.call(x))
   end
@@ -49,12 +49,15 @@ class CharGPT < Tensomite::Module
   getter vocab : Int32
 
   @blocks : Array(Block)
+  @band : Bool
 
   # Returns a model whose weights are drawn from a normal distribution with
   # standard deviation 0.02, except the projections back into the residual
   # stream, which GPT-2 scales down by the depth.
-  def self.new(layers : Int32, heads : Int32, width : Int32, context : Int32, vocab : Int32, device : Device, seed : Int32)
-    new(layers, heads, width, context, vocab, Builder.new(rng: Random.new(seed), device: device, bias: false, init: Init.normal(0.02)))
+  def self.new(layers : Int32, heads : Int32, width : Int32, context : Int32, vocab : Int32, device : Device, seed : Int32,
+               attention_form : AttentionForm = AttentionForm::Composite)
+    new(layers, heads, width, context, vocab,
+      Builder.new(rng: Random.new(seed), device: device, bias: false, init: Init.normal(0.02), attention_form: attention_form))
   end
 
   def initialize(@layers : Int32, @heads : Int32, @width : Int32, @context : Int32, @vocab : Int32, build : Builder)
@@ -63,6 +66,7 @@ class CharGPT < Tensomite::Module
     residual = Init.normal(0.02 / Math.sqrt(2 * layers))
     @blocks = Array.new(layers) { Block.new(width, heads, residual, build) }
     @ln = build.layernorm(width)
+    @band = build.attention_form.band?
   end
 
   # Returns lazy logits `[batch * length, vocab]` for *ids*, `[batch, length]`.
@@ -71,7 +75,7 @@ class CharGPT < Tensomite::Module
     x = Tensomite.scope("embedding") do
       (@tokens.call(ids) + @positions.value.slice(0, 0, length)).reshape([batch * length, width])
     end
-    mask = Tensor.causal_mask(length, length, ids.device).named("causal mask")
+    mask = @band ? AttentionBand.new(length) : Tensor.causal_mask(length, length, ids.device).named("causal mask")
     @blocks.each { |block| x = block.call(x, mask) }
     Tensomite.scope("head") { @ln.call(x).matmul(@tokens.weight.value.transpose) }
   end
@@ -106,6 +110,7 @@ steps, batch, layers, heads, width, context = 2000, 16, 4, 4, 128, 64
 lr, min_lr, warmup, eval_every, eval_batches, seed = 1e-3, 1e-4, 100, 250, 20, 1337
 device_name, data_path, sample_length = "blas", "data/shakespeare/input.txt", 300
 diagram_depth = nil.as(Int32?)
+attention_form = AttentionForm::Composite
 profile_steps = nil.as(Int32?)
 devices = {"cpu" => -> { CPU.default.as(Device) }, "blas" => -> { BLAS.default.as(Device) }}
 {% if flag?(:darwin) && flag?(:aarch64) %}
@@ -128,6 +133,7 @@ OptionParser.parse do |parser|
   parser.on("--eval-every N", "Steps between validation runs (#{eval_every})") { |value| eval_every = value.to_i }
   parser.on("--eval-batches N", "Batches per validation run (#{eval_batches})") { |value| eval_batches = value.to_i }
   parser.on("--sample N", "Characters to sample after training (#{sample_length})") { |value| sample_length = value.to_i }
+  parser.on("--attention FORM", "composite, or band to keep no attention weights (#{attention_form.to_s.downcase})") { |value| attention_form = AttentionForm.parse(value) }
   parser.on("--seed N", "Random seed (#{seed})") { |value| seed = value.to_i }
   parser.on("--device NAME", "#{devices.keys.join(", ")} (#{device_name})") { |name| device_name = name }
   parser.on("--data PATH", "Training text (#{data_path})") { |path| data_path = path }
@@ -155,7 +161,7 @@ sample_batch = ->(data : Array(Int32)) do
   {Tensor.from(inputs, [batch, context], device).named("ids"), Tensor.from(targets, [batch * context], device).named("targets")}
 end
 
-model = CharGPT.new(layers, heads, width, context, chars.size, device, seed)
+model = CharGPT.new(layers, heads, width, context, chars.size, device, seed, attention_form)
 count = model.params.sum(&.value.size)
 puts "#{chars.size} characters, #{train.size} training and #{val.size} validation"
 puts "#{layers} layers, #{heads} heads, width #{width}, context #{context}, batch #{batch}: #{count} params on #{device_name}"

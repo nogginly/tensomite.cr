@@ -110,7 +110,7 @@ module Tensomite
         @mlp = build.swiglu(config.width, config.hidden)
       end
 
-      def forward(x : Tensor, mask : Tensor, rope : RotaryEmbedding, cache : CausalSelfAttention::Cache? = nil) : Tensor
+      def forward(x : Tensor, mask : Tensor | AttentionBand, rope : RotaryEmbedding, cache : CausalSelfAttention::Cache? = nil) : Tensor
         x = x + @self_attn.call(@input_layernorm.call(x), mask, rope, cache)
         x + @mlp.call(@post_attention_layernorm.call(x))
       end
@@ -154,6 +154,15 @@ module Tensomite
 
     getter config : Config
     getter device : Device
+    # How `#forward` attends: `Composite` (the default) keeps each layer's
+    # attention weights for the backward pass; `Band` keeps a few numbers per
+    # row instead, with the same bits, where the device fuses band ops (see
+    # `AttentionForm`). Cached forward passes attend as they always do.
+    #
+    # ```
+    # model.attention_form = :band # train at long contexts in less memory
+    # ```
+    property attention_form : AttentionForm
     getter rope : RotaryEmbedding
     @model : Body
     @lm_head : Linear?
@@ -237,6 +246,7 @@ module Tensomite
     # Returns a model of *config*'s sizes, its parts made by *build*.
     def initialize(@config : Config, build : Builder)
       @device = build.device
+      @attention_form = build.attention_form
       @model = Body.new(config, build)
       @lm_head = build.linear(config.width, config.vocab, bias: false) unless config.tied
       @rope = RotaryEmbedding.new(config.head_width, config.context, config.rope_theta, device)
@@ -250,7 +260,7 @@ module Tensomite
         raise ShapeError.new("#{length} positions exceed the context of #{config.context}")
       end
       x = Tensomite.scope("embedding") { @model.embed_tokens.call(ids).reshape([batch * length, config.width]) }
-      mask = Tensor.causal_mask(length, length, device).named("causal mask")
+      mask = attention_form.band? ? AttentionBand.new(length) : Tensor.causal_mask(length, length, device).named("causal mask")
       Tensomite.scope("layers") { @model.layers.each { |block| x = block.call(x, mask, rope) } }
       head(x)
     end
