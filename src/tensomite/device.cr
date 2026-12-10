@@ -124,9 +124,10 @@ module Tensomite
     end
 
     # Returns true when the device computes causal attention as band ops
-    # (`Op::BandStats` and the others), with the composite's bits, so that
+    # (`Op::BandStats` and the others), with the composite's bits, for queries
+    # and keys *width* wide and values *value_width* wide, so that
     # `Tensor.attention(causal: true)` makes them.
-    def fuses_band_attention? : Bool
+    def fuses_band_attention?(width : Int32, value_width : Int32) : Bool
       false
     end
   end

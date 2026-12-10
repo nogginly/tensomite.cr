@@ -131,12 +131,40 @@ describe "GPU devices against the CPU" do
 
   GPUS.each do |gpu|
     describe gpu.class do
-      it "builds causal attention as the composite under the band's mask" do
+      it "builds causal attention as band ops where it fuses them, with the composite's bits" do
         q, k, v = (1..3).map { |seed| random(gpu, [2, 12, 8], seed) }
         fused = Tensor.attention(q, k, v, scale: 0.5, causal: true, window: 4)
-        fused.node.op.should_not eq Op::BandAttention
+        (fused.node.op == Op::BandAttention).should eq gpu.fuses_band_attention?(8, 8)
         composite = Tensor.attention(q, k, v, scale: 0.5, mask: Tensor.causal_mask(12, 12, gpu, window: 4))
         fused.to_a(Float32).should eq composite.to_a(Float32)
+      end
+
+      it "gives causal attention the composite's bits, forward and gradient" do
+        q, k, v = band_qkv(gpu, 2, 2, 100, 8, 1)
+        [nil, 0, 20, 70].each do |window|
+          band_results(q, k, v, true, window).should eq band_results(q, k, v, false, window)
+        end
+      end
+
+      it "gives grouped heads and cached positions the composite's bits" do
+        q = Tensor.from(random_values(2 * 3 * 40 * 16, 2), [2, 3 * 40, 16], gpu)
+        k = Tensor.from(random_values(2 * 50 * 16, 3), [2, 50, 16], gpu)
+        v = Tensor.from(random_values(2 * 50 * 24, 4), [2, 50, 24], gpu)
+        [nil, 9].each do |window|
+          band_results(q, k, v, true, window, 3).should eq band_results(q, k, v, false, window, 3)
+        end
+      end
+
+      it "gives causal attention the composite's bits for heads 128 wide" do
+        q, k, v = band_qkv(gpu, 1, 1, 70, 128, 5)
+        band_results(q, k, v, true, 33).should eq band_results(q, k, v, false, 33)
+      end
+
+      it "gives causal attention over more than 4,096 keys the composite's bits" do
+        q = Tensor.from(random_values(3 * 4, 6), [3, 4], gpu)
+        k = Tensor.from(random_values(4200 * 4, 7), [4200, 4], gpu)
+        v = Tensor.from(random_values(4200 * 4, 8), [4200, 4], gpu)
+        band_results(q, k, v, true).should eq band_results(q, k, v, false)
       end
 
       EXACT.each do |name, build|

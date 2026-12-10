@@ -44,7 +44,7 @@ module Tensomite
     getter pool = BufferPool(Memory).new(1_i64 << 30)
 
     # Host kernels add in the composite's orders, so band ops keep its bits.
-    def fuses_band_attention? : Bool
+    def fuses_band_attention?(width : Int32, value_width : Int32) : Bool
       true
     end
 

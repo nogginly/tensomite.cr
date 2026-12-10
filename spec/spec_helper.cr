@@ -80,3 +80,32 @@ end
 
 # Kernels used only by the specs, so that every spec file sees them.
 require "./support/kernels"
+
+# Returns queries, keys and values `[batch, heads, length, width]` as
+# `CausalSelfAttention` makes them: thirds of one `[batch * length, 3 *
+# heads * width]` array, each split into heads, so strided.
+def band_qkv(device : Device, batch : Int32, heads : Int32, length : Int32, width : Int32, seed : Int32) : Array(Tensor)
+  joined = Tensor.from(random_values(batch * length * 3 * heads * width, seed), [batch * length, 3 * heads * width], device)
+  (0..2).map do |part|
+    joined.slice(1, part * heads * width, (part + 1) * heads * width)
+      .reshape([batch, length, heads, width]).permute([0, 2, 1, 3])
+  end
+end
+
+# Returns the outputs and the gradients of q, k and v, as flat arrays, of
+# attention under *band*, fused when *causal* and as the composite with the
+# band's mask otherwise, for a loss of the output times fixed weights.
+def band_results(q : Tensor, k : Tensor, v : Tensor, causal : Bool, window : Int32? = nil, group : Int32 = 1) : Array(Array(Float32))
+  scale = 1 / Math.sqrt(q.shape[-1])
+  output = if causal
+             Tensor.attention(q, k, v, scale: scale, causal: true, window: window, group: group)
+           else
+             length = q.shape[-2] // group
+             mask = Tensor.causal_mask(length, k.shape[-2], q.device, window: window)
+             mask = mask.expand([group, length, k.shape[-2]]).reshape([group * length, k.shape[-2]]) if group > 1
+             Tensor.attention(q, k, v, scale: scale, mask: mask)
+           end
+  weights = Tensor.from(random_values(output.size, 99), output.shape, q.device)
+  grads = Tensomite.grad((output * weights).sum, [q, k, v])
+  [output.to_a(Float32)] + grads.map(&.to_a(Float32))
+end

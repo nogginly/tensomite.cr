@@ -4,19 +4,18 @@ module Tensomite
   private struct BandMatrices
     getter xs : Slice(Float32)
     getter col_stride : Int32
-    @view : View
-    @count : Int32
-    @width : Int32
+    @starts : Array(Int32)
     @row_stride : Int32
 
     def initialize(tensor : Tensor, @xs : Slice(Float32))
-      @view = tensor.view
-      @count, @width = tensor.shape[-2], tensor.shape[-1]
-      @row_stride, @col_stride = @view.strides[-2], @view.strides[-1]
+      view = tensor.view
+      count, width = tensor.shape[-2], tensor.shape[-1]
+      @starts = Array.new(tensor.shape[0...-2].product(1)) { |batch| view.offset_of(batch * count * width) }
+      @row_stride, @col_stride = view.strides[-2], view.strides[-1]
     end
 
     def start(batch : Int32, index : Int32) : Int32
-      @view.offset_of(batch * @count * @width) + index * @row_stride
+      @starts[batch] + index * @row_stride
     end
 
     def at(batch : Int32, index : Int32, col : Int32) : Float32
@@ -116,10 +115,11 @@ module Tensomite
     end
 
     private def output(batch : Int32, item : Int32, first : Int32, last : Int32) : Nil
-      @out_width.times do |col|
-        acc = 0f32
-        (first..last).each { |key| acc += @scores[key] * @v.at(batch, key, col) }
-        @dst[item * @out_width + col] = acc
+      out = @dst.to_unsafe + item * @out_width
+      @out_width.times { |col| out[col] = 0f32 }
+      (first..last).each do |key|
+        weight, pv = @scores[key], @v.start(batch, key)
+        @out_width.times { |col| out[col] += weight * @v.xs[pv + col * @v.col_stride] }
       end
     end
 
@@ -155,10 +155,11 @@ module Tensomite
 
     private def query_grad(batch : Int32, row : Int32, item : Int32, first : Int32, last : Int32) : Nil
       score_grads(batch, row, item, first, last)
-      @width.times do |col|
-        acc = 0f32
-        (first..last).each { |key| acc += @dw[key] * @k.at(batch, key, col) }
-        @dst[item * @width + col] = acc
+      out = @dst.to_unsafe + item * @width
+      @width.times { |col| out[col] = 0f32 }
+      (first..last).each do |key|
+        grad, pk = @dw[key], @k.start(batch, key)
+        @width.times { |col| out[col] += grad * @k.xs[pk + col * @k.col_stride] }
       end
     end
 

@@ -172,7 +172,7 @@ module Tensomite
 
     # Band attention has no kernels here yet: causal attention builds the
     # composite, which these kernels add up in their own orders.
-    def fuses_band_attention? : Bool
+    def fuses_band_attention?(width : Int32, value_width : Int32) : Bool
       false
     end
 

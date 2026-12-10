@@ -1200,6 +1200,459 @@ extern "C" __global__ void rope_f32(const float* a, const float* c, const float*
     dst[i] = first + second;
 }
 
+// Band attention (see Op::BandStats): queries attend to the keys of their
+// bands, adding in the orders the composite's kernels add in, so with their
+// bits. A block takes BAND_ROWS query rows of one batch matrix, or BAND_KEYS
+// keys for the key and value gradients, and sweeps the keys (or rows) of its
+// rows' bands in tiles of BAND_KEYS, a REDUCE_CHUNK each, held in shared
+// memory with each row padded to BAND_PAD floats. Every score is the matmul's
+// dot product in chunks of CHUNK, times the scale, plus 0, as the masked
+// softmax rounds it. Products over keys or rows add each CHUNK alone and the
+// chunks' sums in order, as the matmul kernels do; sums over a row add each
+// REDUCE_CHUNK alone and the chunks' sums in spans of SPAN_CHUNKS, as
+// ROW_SUM does. Keys outside a band would add only zeros, so tiles outside
+// every band of a block are skipped. Widths are at most BAND_WIDTH.
+#define BAND_ROWS 32
+#define BAND_KEYS 16
+#define BAND_WIDTH 128
+#define BAND_PAD (BAND_WIDTH + 1)
+#define BAND_SCORES (BAND_KEYS + 1)
+#define BAND_THREADS 256
+
+// A batch matrix of a source, `[count, width]`: element (i, d) is at
+// base + i * row + d * col.
+struct BandMatrix {
+    int base, row, col;
+};
+
+__device__ BandMatrix band_matrix(const View& v, unsigned int batch, unsigned int count, unsigned int width) {
+    BandMatrix m;
+    m.base = offset_of(v, int(batch * count * width));
+    m.row = stride_of(v, v.ndim - 2);
+    m.col = stride_of(v, v.ndim - 1);
+    return m;
+}
+
+// Copies rows start to start + count of m into tile, zero from row limit on.
+__device__ void band_load(float* tile, const float* src, BandMatrix m, unsigned int start, unsigned int count,
+                          unsigned int limit, unsigned int width, unsigned int t) {
+    for (unsigned int s = t; s < count * width; s += BAND_THREADS) {
+        unsigned int i = s / width, d = s % width;
+        tile[i * BAND_PAD + d] = start + i < limit ? src[m.base + int(start + i) * m.row + int(d) * m.col] : 0.0f;
+    }
+}
+
+// Writes the first and last key each of count rows from r0 sees, as
+// AttentionBand#keys finds them, and an empty band past the last row.
+__device__ void band_rows(int* firsts, int* lasts, unsigned int r0, unsigned int count, unsigned int rows,
+                          unsigned int positions, unsigned int length, int window, unsigned int t) {
+    if (t >= count) return;
+    unsigned int row = r0 + t;
+    if (row >= rows) {
+        firsts[t] = 1;
+        lasts[t] = 0;
+        return;
+    }
+    int last = int(positions - length + row % length);
+    lasts[t] = last;
+    firsts[t] = window < 0 ? 0 : max(0, last - window);
+}
+
+__device__ bool band_sees(const int* firsts, const int* lasts, unsigned int i, int key) {
+    return firsts[i] <= key && key <= lasts[i];
+}
+
+// The dot product of two rows, in chunks of CHUNK as the matmul kernels add.
+__device__ float band_dot(const float* x, const float* y, unsigned int width) {
+    float dot = 0.0f;
+    for (unsigned int c = 0; c * CHUNK < width; c++) {
+        float acc = 0.0f;
+        unsigned int stop = min(width, (c + 1) * CHUNK);
+        for (unsigned int d = c * CHUNK; d < stop; d++) {
+            float product = x[d] * y[d];
+            acc = acc + product;
+        }
+        dot = dot + acc;
+    }
+    return dot;
+}
+
+// Scores count rows of qs against the BAND_KEYS keys of ks.
+__device__ void band_scores(const float* qs, const float* ks, float* scores, unsigned int count, unsigned int width,
+                            float scale, unsigned int t) {
+    for (unsigned int s = t; s < count * BAND_KEYS; s += BAND_THREADS) {
+        unsigned int i = s / BAND_KEYS, j = s % BAND_KEYS;
+        float x = band_dot(qs + i * BAND_PAD, ks + j * BAND_PAD, width) * scale;
+        scores[i * BAND_SCORES + j] = x + 0.0f;
+    }
+}
+
+// Turns scores into softmax weights, exp(x - top) / total, and those of
+// keys a row does not see into 0.
+__device__ void band_weights(float* scores, const float* tops, const float* totals, const int* firsts,
+                             const int* lasts, unsigned int count, int k0, unsigned int t) {
+    for (unsigned int s = t; s < count * BAND_KEYS; s += BAND_THREADS) {
+        unsigned int i = s / BAND_KEYS, j = s % BAND_KEYS;
+        float e = expf(scores[i * BAND_SCORES + j] - tops[i]);
+        scores[i * BAND_SCORES + j] = band_sees(firsts, lasts, i, k0 + int(j)) ? e / totals[i] : 0.0f;
+    }
+}
+
+// The first and last key any of count rows sees.
+__device__ void band_extent(const int* firsts, const int* lasts, unsigned int count, int* lo, int* hi) {
+    *lo = 0x7fffffff;
+    *hi = -1;
+    for (unsigned int i = 0; i < count; i++) {
+        if (firsts[i] > lasts[i]) continue;
+        *lo = min(*lo, firsts[i]);
+        *hi = max(*hi, lasts[i]);
+    }
+}
+
+// Reads each row's maximum and total from the stats, `[..., rows, 2]`.
+__device__ void band_read_stats(float* tops, float* totals, const float* stats, View vs, unsigned int batch,
+                                unsigned int r0, unsigned int rows, unsigned int t) {
+    if (t >= BAND_ROWS) return;
+    unsigned int row = min(r0 + t, rows - 1);
+    tops[t] = stats[offset_of(vs, int(2 * (batch * rows + row)))];
+    totals[t] = stats[offset_of(vs, int(2 * (batch * rows + row) + 1))];
+}
+
+// Adds a REDUCE_CHUNK's sum to a row's running total as ROW_SUM does, closing
+// a span after every SPAN_CHUNKS chunks.
+__device__ void band_fold(float* total, float* span_total, float chunk, int k0) {
+    *span_total = *span_total + chunk;
+    if ((unsigned int)(k0 / REDUCE_CHUNK + 1) % SPAN_CHUNKS == 0) {
+        *total = *total + *span_total;
+        *span_total = 0.0f;
+    }
+}
+
+// Every band kernel takes the same arguments: the sources q, k, v, the stats,
+// g and the rows' sums, as many as its op has (the rest stand in as q), their
+// views, and the sizes; values picks the values' gradient in
+// band_key_grad_f32.
+
+// The common start of the kernels over query rows: the block's batch and
+// first row, its rows' queries in qs and their bands.
+#define BAND_QUERY_BLOCK                                                       \
+    unsigned int t = threadIdx.x, tiles = (rows + BAND_ROWS - 1) / BAND_ROWS;  \
+    unsigned int batch = blockIdx.x / tiles, r0 = blockIdx.x % tiles * BAND_ROWS; \
+    BandMatrix mq = band_matrix(vq, batch, rows, width);                       \
+    BandMatrix mk = band_matrix(vk, batch, positions, width);                  \
+    band_load(qs, q, mq, r0, BAND_ROWS, rows, width, t);                       \
+    band_rows(firsts, lasts, r0, BAND_ROWS, rows, positions, length, window, t);
+
+// Each query row's maximum score over its band and the sum of exp(x - max),
+// `[..., rows, 2]`: one sweep for the maximum, one for the sum. Thread t < BAND_ROWS
+// keeps row t's.
+extern "C" __global__ void band_stats_f32(const float* q, const float* k, const float* v, const float* stats,
+                                  const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
+                                  View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
+                                  unsigned int out_width, unsigned int length, int window, float scale,
+                                  unsigned int values) {
+    __shared__ float qs[BAND_ROWS * BAND_PAD];
+    __shared__ float ks[BAND_KEYS * BAND_PAD];
+    __shared__ float scores[BAND_ROWS * BAND_SCORES];
+    __shared__ int firsts[BAND_ROWS], lasts[BAND_ROWS];
+    BAND_QUERY_BLOCK
+    __syncthreads();
+    int lo, hi;
+    band_extent(firsts, lasts, BAND_ROWS, &lo, &hi);
+    float top = NEGATIVE_INFINITY, total = 0.0f, span_total = 0.0f;
+    for (unsigned int sweep = 0; sweep < 2; sweep++) {
+        for (int k0 = lo / BAND_KEYS * BAND_KEYS; k0 <= hi; k0 += BAND_KEYS) {
+            band_load(ks, k, mk, k0, BAND_KEYS, positions, width, t);
+            __syncthreads();
+            band_scores(qs, ks, scores, BAND_ROWS, width, scale, t);
+            __syncthreads();
+            if (t < BAND_ROWS) {
+                float acc = 0.0f;
+                for (unsigned int j = 0; j < BAND_KEYS; j++) {
+                    if (!band_sees(firsts, lasts, t, k0 + int(j))) continue;
+                    float x = scores[t * BAND_SCORES + j];
+                    if (sweep == 0) {
+                        top = x > top ? x : top;
+                    } else {
+                        float e = expf(x - top);
+                        acc = acc + e;
+                    }
+                }
+                if (sweep == 1) band_fold(&total, &span_total, acc, k0);
+            }
+            __syncthreads();
+        }
+    }
+    if (t < BAND_ROWS && r0 + t < rows) {
+        total = total + span_total;
+        dst[2 * (batch * rows + r0 + t)] = top;
+        dst[2 * (batch * rows + r0 + t) + 1] = total;
+    }
+}
+
+// Band attention's output: per key tile, the weights, then each output's
+// share of `Σ w · v`, kept per chunk of CHUNK keys and added to the output's
+// total in chunk order. Thread t takes row t / 8 and columns t % 8, t % 8 + 8
+// and so on.
+extern "C" __global__ void band_attention_f32(const float* q, const float* k, const float* v, const float* stats,
+                                  const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
+                                  View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
+                                  unsigned int out_width, unsigned int length, int window, float scale,
+                                  unsigned int values) {
+    __shared__ float qs[BAND_ROWS * BAND_PAD];
+    __shared__ float kvs[BAND_KEYS * BAND_PAD];
+    __shared__ float ws[BAND_ROWS * BAND_SCORES];
+    __shared__ float tops[BAND_ROWS], totals[BAND_ROWS];
+    __shared__ int firsts[BAND_ROWS], lasts[BAND_ROWS];
+    BAND_QUERY_BLOCK
+    BandMatrix mv = band_matrix(vv, batch, positions, out_width);
+    band_read_stats(tops, totals, stats, vs, batch, r0, rows, t);
+    __syncthreads();
+    int lo, hi;
+    band_extent(firsts, lasts, BAND_ROWS, &lo, &hi);
+    unsigned int i = t / 8, lane = t % 8;
+    float out[BAND_WIDTH / 8], part[BAND_WIDTH / 8];
+    for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) out[u] = part[u] = 0.0f;
+    for (int c0 = lo / CHUNK * CHUNK; c0 <= hi; c0 += CHUNK) {
+        for (int k0 = c0; k0 < c0 + CHUNK; k0 += BAND_KEYS) {
+            if (k0 > hi || k0 + BAND_KEYS <= lo) continue;
+            band_load(kvs, k, mk, k0, BAND_KEYS, positions, width, t);
+            __syncthreads();
+            band_scores(qs, kvs, ws, BAND_ROWS, width, scale, t);
+            __syncthreads();
+            band_weights(ws, tops, totals, firsts, lasts, BAND_ROWS, k0, t);
+            band_load(kvs, v, mv, k0, BAND_KEYS, positions, out_width, t);
+            __syncthreads();
+            for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) {
+                unsigned int col = lane + 8 * u;
+                if (col >= out_width) break;
+                float acc = part[u];
+                for (unsigned int j = 0; j < BAND_KEYS; j++) {
+                    float product = ws[i * BAND_SCORES + j] * kvs[j * BAND_PAD + col];
+                    acc = acc + product;
+                }
+                part[u] = acc;
+            }
+            __syncthreads();
+        }
+        for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) {
+            out[u] = out[u] + part[u];
+            part[u] = 0.0f;
+        }
+    }
+    if (r0 + i >= rows) return;
+    for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) {
+        unsigned int col = lane + 8 * u;
+        if (col < out_width) dst[(batch * rows + r0 + i) * out_width + col] = out[u];
+    }
+}
+
+// The scores' gradients of a tile, w · (g · v - Σ) · scale, as softmax_grad_f32
+// computes them from the weights in ws, the queries' gradients in gs and the
+// values in vs; 0 for keys a row does not see.
+__device__ void band_score_grads(const float* ws, const float* gs, const float* vs, const float* sums, float* ds,
+                                 const int* firsts, const int* lasts, unsigned int count, int k0,
+                                 unsigned int out_width, float scale, unsigned int t) {
+    for (unsigned int s = t; s < count * BAND_KEYS; s += BAND_THREADS) {
+        unsigned int i = s / BAND_KEYS, j = s % BAND_KEYS;
+        float dw = band_dot(gs + i * BAND_PAD, vs + j * BAND_PAD, out_width);
+        float d = dw - sums[i];
+        float o = ws[i * BAND_SCORES + j] * d;
+        o = o * scale;
+        ds[i * BAND_SCORES + j] = band_sees(firsts, lasts, i, k0 + int(j)) ? o : 0.0f;
+    }
+}
+
+// Each query row's `Σ (g · v) · w` over its band, `[..., rows]`, as
+// softmax_grad_f32's ROW_SUM adds it. Thread t < BAND_ROWS adds row t's.
+extern "C" __global__ void band_row_grad_f32(const float* q, const float* k, const float* v, const float* stats,
+                                  const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
+                                  View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
+                                  unsigned int out_width, unsigned int length, int window, float scale,
+                                  unsigned int values) {
+    __shared__ float qs[BAND_ROWS * BAND_PAD];
+    __shared__ float gs[BAND_ROWS * BAND_PAD];
+    __shared__ float kvs[BAND_KEYS * BAND_PAD];
+    __shared__ float ws[BAND_ROWS * BAND_SCORES];
+    __shared__ float tops[BAND_ROWS], totals[BAND_ROWS];
+    __shared__ int firsts[BAND_ROWS], lasts[BAND_ROWS];
+    BAND_QUERY_BLOCK
+    BandMatrix mv = band_matrix(vv, batch, positions, out_width);
+    band_load(gs, g, band_matrix(vg, batch, rows, out_width), r0, BAND_ROWS, rows, out_width, t);
+    band_read_stats(tops, totals, stats, vs, batch, r0, rows, t);
+    __syncthreads();
+    int lo, hi;
+    band_extent(firsts, lasts, BAND_ROWS, &lo, &hi);
+    float total = 0.0f, span_total = 0.0f;
+    for (int k0 = lo / BAND_KEYS * BAND_KEYS; k0 <= hi; k0 += BAND_KEYS) {
+        band_load(kvs, k, mk, k0, BAND_KEYS, positions, width, t);
+        __syncthreads();
+        band_scores(qs, kvs, ws, BAND_ROWS, width, scale, t);
+        __syncthreads();
+        band_weights(ws, tops, totals, firsts, lasts, BAND_ROWS, k0, t);
+        band_load(kvs, v, mv, k0, BAND_KEYS, positions, out_width, t);
+        __syncthreads();
+        if (t < BAND_ROWS) {
+            float acc = 0.0f;
+            for (unsigned int j = 0; j < BAND_KEYS; j++) {
+                if (!band_sees(firsts, lasts, t, k0 + int(j))) continue;
+                float dw = band_dot(gs + t * BAND_PAD, kvs + j * BAND_PAD, out_width);
+                float p = dw * ws[t * BAND_SCORES + j];
+                acc = acc + p;
+            }
+            band_fold(&total, &span_total, acc, k0);
+        }
+        __syncthreads();
+    }
+    if (t < BAND_ROWS && r0 + t < rows) {
+        total = total + span_total;
+        dst[batch * rows + r0 + t] = total;
+    }
+}
+
+// The queries' gradient, `Σ ds · k` per row, per chunk of CHUNK keys as
+// band_attention_f32 adds `Σ w · v`.
+extern "C" __global__ void band_query_grad_f32(const float* q, const float* k, const float* v, const float* stats,
+                                  const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
+                                  View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
+                                  unsigned int out_width, unsigned int length, int window, float scale,
+                                  unsigned int values) {
+    __shared__ float qs[BAND_ROWS * BAND_PAD];
+    __shared__ float gs[BAND_ROWS * BAND_PAD];
+    __shared__ float kvs[BAND_KEYS * BAND_PAD];
+    __shared__ float ws[BAND_ROWS * BAND_SCORES];
+    __shared__ float ds[BAND_ROWS * BAND_SCORES];
+    __shared__ float tops[BAND_ROWS], totals[BAND_ROWS], row_sums[BAND_ROWS];
+    __shared__ int firsts[BAND_ROWS], lasts[BAND_ROWS];
+    BAND_QUERY_BLOCK
+    BandMatrix mv = band_matrix(vv, batch, positions, out_width);
+    band_load(gs, g, band_matrix(vg, batch, rows, out_width), r0, BAND_ROWS, rows, out_width, t);
+    band_read_stats(tops, totals, stats, vs, batch, r0, rows, t);
+    if (t < BAND_ROWS) row_sums[t] = sums[offset_of(vd, int(batch * rows + min(r0 + t, rows - 1)))];
+    __syncthreads();
+    int lo, hi;
+    band_extent(firsts, lasts, BAND_ROWS, &lo, &hi);
+    unsigned int i = t / 8, lane = t % 8;
+    float out[BAND_WIDTH / 8], part[BAND_WIDTH / 8];
+    for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) out[u] = part[u] = 0.0f;
+    for (int c0 = lo / CHUNK * CHUNK; c0 <= hi; c0 += CHUNK) {
+        for (int k0 = c0; k0 < c0 + CHUNK; k0 += BAND_KEYS) {
+            if (k0 > hi || k0 + BAND_KEYS <= lo) continue;
+            band_load(kvs, k, mk, k0, BAND_KEYS, positions, width, t);
+            __syncthreads();
+            band_scores(qs, kvs, ws, BAND_ROWS, width, scale, t);
+            __syncthreads();
+            band_weights(ws, tops, totals, firsts, lasts, BAND_ROWS, k0, t);
+            band_load(kvs, v, mv, k0, BAND_KEYS, positions, out_width, t);
+            __syncthreads();
+            band_score_grads(ws, gs, kvs, row_sums, ds, firsts, lasts, BAND_ROWS, k0, out_width, scale, t);
+            __syncthreads();
+            band_load(kvs, k, mk, k0, BAND_KEYS, positions, width, t);
+            __syncthreads();
+            for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) {
+                unsigned int col = lane + 8 * u;
+                if (col >= width) break;
+                float acc = part[u];
+                for (unsigned int j = 0; j < BAND_KEYS; j++) {
+                    float product = ds[i * BAND_SCORES + j] * kvs[j * BAND_PAD + col];
+                    acc = acc + product;
+                }
+                part[u] = acc;
+            }
+            __syncthreads();
+        }
+        for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) {
+            out[u] = out[u] + part[u];
+            part[u] = 0.0f;
+        }
+    }
+    if (r0 + i >= rows) return;
+    for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) {
+        unsigned int col = lane + 8 * u;
+        if (col < width) dst[(batch * rows + r0 + i) * width + col] = out[u];
+    }
+}
+
+// The keys' gradient, `Σ q · ds` per key, or with values set the values',
+// `Σ w · g`: a block per BAND_KEYS keys sweeps the query rows that see them
+// in tiles of BAND_KEYS rows, keeping each output's share per chunk of CHUNK
+// rows and adding it to the output's total in chunk order, as the matmul
+// kernels add over k. Thread t takes key t / 16 and columns t % 16, t % 16 +
+// 16 and so on.
+extern "C" __global__ void band_key_grad_f32(const float* q, const float* k, const float* v, const float* stats,
+                                  const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
+                                  View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
+                                  unsigned int out_width, unsigned int length, int window, float scale,
+                                  unsigned int values) {
+    __shared__ float ks[BAND_KEYS * BAND_PAD];
+    __shared__ float vs_[BAND_KEYS * BAND_PAD];
+    __shared__ float qs[BAND_KEYS * BAND_PAD];
+    __shared__ float gs[BAND_KEYS * BAND_PAD];
+    __shared__ float ws[BAND_KEYS * BAND_SCORES];
+    __shared__ float ds[BAND_KEYS * BAND_SCORES];
+    __shared__ float tops[BAND_KEYS], totals[BAND_KEYS], row_sums[BAND_KEYS];
+    __shared__ int firsts[BAND_KEYS], lasts[BAND_KEYS], seen[BAND_KEYS];
+    unsigned int t = threadIdx.x, tiles = (positions + BAND_KEYS - 1) / BAND_KEYS;
+    unsigned int batch = blockIdx.x / tiles;
+    int k0 = int(blockIdx.x % tiles * BAND_KEYS);
+    BandMatrix mq = band_matrix(vq, batch, rows, width), mg = band_matrix(vg, batch, rows, out_width);
+    band_load(ks, k, band_matrix(vk, batch, positions, width), k0, BAND_KEYS, positions, width, t);
+    band_load(vs_, v, band_matrix(vv, batch, positions, out_width), k0, BAND_KEYS, positions, out_width, t);
+    unsigned int span = values ? out_width : width;
+    unsigned int j = t / 16, lane = t % 16;
+    float out[BAND_WIDTH / 16], part[BAND_WIDTH / 16];
+    for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) out[u] = part[u] = 0.0f;
+    for (unsigned int c0 = 0; c0 < rows; c0 += CHUNK) {
+        for (unsigned int r0 = c0; r0 < c0 + CHUNK && r0 < rows; r0 += BAND_KEYS) {
+            band_rows(firsts, lasts, r0, BAND_KEYS, rows, positions, length, window, t);
+            if (t < BAND_KEYS) seen[t] = firsts[t] <= k0 + BAND_KEYS - 1 && lasts[t] >= k0;
+            __syncthreads();
+            bool any = false;
+            for (unsigned int r = 0; r < BAND_KEYS; r++) any = any || seen[r];
+            if (any) {
+                band_load(qs, q, mq, r0, BAND_KEYS, rows, width, t);
+                band_load(gs, g, mg, r0, BAND_KEYS, rows, out_width, t);
+                if (t < BAND_KEYS) {
+                    unsigned int row = min(r0 + t, rows - 1);
+                    tops[t] = stats[offset_of(vs, int(2 * (batch * rows + row)))];
+                    totals[t] = stats[offset_of(vs, int(2 * (batch * rows + row) + 1))];
+                    row_sums[t] = values ? 0.0f : sums[offset_of(vd, int(batch * rows + row))];
+                }
+                __syncthreads();
+                band_scores(qs, ks, ws, BAND_KEYS, width, scale, t);
+                __syncthreads();
+                band_weights(ws, tops, totals, firsts, lasts, BAND_KEYS, k0, t);
+                __syncthreads();
+                if (!values) {
+                    band_score_grads(ws, gs, vs_, row_sums, ds, firsts, lasts, BAND_KEYS, k0, out_width, scale, t);
+                    __syncthreads();
+                }
+                for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) {
+                    unsigned int col = lane + 16 * u;
+                    if (col >= span) break;
+                    float acc = part[u];
+                    for (unsigned int r = 0; r < BAND_KEYS; r++) {
+                        float product = values ? ws[r * BAND_SCORES + j] * gs[r * BAND_PAD + col]
+                                               : qs[r * BAND_PAD + col] * ds[r * BAND_SCORES + j];
+                        acc = acc + product;
+                    }
+                    part[u] = acc;
+                }
+            }
+            __syncthreads();
+        }
+        for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) {
+            out[u] = out[u] + part[u];
+            part[u] = 0.0f;
+        }
+    }
+    if (k0 + int(j) >= int(positions)) return;
+    for (unsigned int u = 0; u < BAND_WIDTH / 16; u++) {
+        unsigned int col = lane + 16 * u;
+        if (col < span) dst[(batch * positions + unsigned(k0) + j) * span + col] = out[u];
+    }
+}
+
 // Block formats (Q8_0, Q4_0, Q4_1), as ggml stores them: per block of 32, an
 // F16 scale d (and for Q4_1 an F16 minimum m), then the quantised values. Each
 // kernel computes what the host's `Quant` computes, operation for operation.

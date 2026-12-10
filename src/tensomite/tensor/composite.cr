@@ -193,7 +193,7 @@ module Tensomite
     # Tensor.attention(q, k, v, scale: 0.125, causal: true, window: 1024)
     # ```
     #
-    # On a device that `Device#fuses_band_attention?`, with `F32` data, a
+    # On a device that `Device#fuses_band_attention?` for these widths, with `F32` data, a
     # causal attention is a few ops (`Op::BandStats`, `Op::BandAttention`, and
     # for its gradient `Op::BandRowGrad` and the query, key and value
     # gradients), which keep no `[rows, positions]` array and skip keys outside
@@ -234,7 +234,7 @@ module Tensomite
       raise ArgumentError.new("window #{window} is negative") if window.try(&.negative?)
       q.check_compatible("attention", [k, v])
       band = AttentionBand.new(length, window)
-      if q.device.fuses_band_attention? && {q, k, v}.all?(&.dtype.f32?) && positions > 0
+      if q.device.fuses_band_attention?(q.shape[-1], v.shape[-1]) && {q, k, v}.all?(&.dtype.f32?) && positions > 0
         stats = Tensor.lazy(Node.new(Op::BandStats, [q, k], q.shape[0...-1] + [2], q.dtype, q.device, scale: scale, band: band))
         return Tensor.lazy(Node.new(Op::BandAttention, [q, k, v, stats], q.shape[0...-1] + [v.shape[-1]], q.dtype, q.device,
           scale: scale, band: band))
