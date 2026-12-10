@@ -1957,6 +1957,21 @@ static void band_score_grads(threadgroup const float* ws, threadgroup const floa
     }
 }
 
+// Replaces each weight in ws with its share of its row's Σ (g · v) · w: the
+// dot product of the row's queries' gradient in gs with the key's values in
+// vs, as softmax_grad_f32's input is added, times the weight; 0 for keys the
+// row does not see. Each thread rewrites the weights band_weights gave it.
+static void band_row_products(threadgroup float* ws, threadgroup const float* gs, threadgroup const float* vs,
+                              threadgroup const int* firsts, threadgroup const int* lasts, uint count, int k0,
+                              uint out_width, uint t) {
+    for (uint s = t; s < count * BAND_KEYS; s += BAND_THREADS) {
+        uint i = s / BAND_KEYS, j = s % BAND_KEYS;
+        float dw = band_dot(gs + i * BAND_PAD, vs + j * BAND_PAD, out_width);
+        float p = dw * ws[i * BAND_SCORES + j];
+        ws[i * BAND_SCORES + j] = band_sees(firsts, lasts, i, k0 + int(j)) ? p : 0.0f;
+    }
+}
+
 // The common start of the kernels over query rows: the threadgroup's batch
 // and first row, its rows' queries in qs and their bands.
 #define BAND_QUERY_BLOCK                                                       \
@@ -2067,7 +2082,9 @@ kernel void band_attention_f32(BAND_ARGUMENTS) {
 }
 
 // Each query row's `Σ (g · v) · w` over its band, `[..., rows]`, as
-// softmax_grad_f32's ROW_SUM adds it. Thread t < BAND_ROWS adds row t's.
+// softmax_grad_f32's ROW_SUM adds it: every thread computes products of a
+// tile, then thread t < BAND_ROWS adds row t's in key order. Keys a row does
+// not see add +0, which leaves a sum that starts at +0 unchanged.
 kernel void band_row_grad_f32(BAND_ARGUMENTS) {
     threadgroup float qs[BAND_ROWS * BAND_PAD];
     threadgroup float gs[BAND_ROWS * BAND_PAD];
@@ -2093,14 +2110,11 @@ kernel void band_row_grad_f32(BAND_ARGUMENTS) {
         band_weights(ws, tops, totals, firsts, lasts, BAND_ROWS, k0, t);
         band_load(kvs, v, mv, uint(k0), BAND_KEYS, positions, out_width, t);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        band_row_products(ws, gs, kvs, firsts, lasts, BAND_ROWS, k0, out_width, t);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (t < BAND_ROWS) {
             float acc = 0.0f;
-            for (uint j = 0; j < BAND_KEYS; j++) {
-                if (!band_sees(firsts, lasts, t, k0 + int(j))) continue;
-                float dw = band_dot(gs + t * BAND_PAD, kvs + j * BAND_PAD, out_width);
-                float p = dw * ws[t * BAND_SCORES + j];
-                acc = acc + p;
-            }
+            for (uint j = 0; j < BAND_KEYS; j++) acc = acc + ws[t * BAND_SCORES + j];
             band_fold(total, span_total, acc, k0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

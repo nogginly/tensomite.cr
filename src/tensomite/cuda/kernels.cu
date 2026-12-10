@@ -1298,6 +1298,20 @@ __device__ void band_weights(float* scores, const float* tops, const float* tota
     }
 }
 
+// Replaces each weight in ws with its share of its row's Σ (g · v) · w: the
+// dot product of the row's queries' gradient in gs with the key's values in
+// vs, as softmax_grad_f32's input is added, times the weight; 0 for keys the
+// row does not see. Each thread rewrites the weights band_weights gave it.
+__device__ void band_row_products(float* ws, const float* gs, const float* vs, const int* firsts, const int* lasts,
+                                  unsigned int count, int k0, unsigned int out_width, unsigned int t) {
+    for (unsigned int s = t; s < count * BAND_KEYS; s += BAND_THREADS) {
+        unsigned int i = s / BAND_KEYS, j = s % BAND_KEYS;
+        float dw = band_dot(gs + i * BAND_PAD, vs + j * BAND_PAD, out_width);
+        float p = dw * ws[i * BAND_SCORES + j];
+        ws[i * BAND_SCORES + j] = band_sees(firsts, lasts, i, k0 + int(j)) ? p : 0.0f;
+    }
+}
+
 // The first and last key any of count rows sees.
 __device__ void band_extent(const int* firsts, const int* lasts, unsigned int count, int* lo, int* hi) {
     *lo = 0x7fffffff;
@@ -1464,7 +1478,9 @@ __device__ void band_score_grads(const float* ws, const float* gs, const float* 
 }
 
 // Each query row's `Σ (g · v) · w` over its band, `[..., rows]`, as
-// softmax_grad_f32's ROW_SUM adds it. Thread t < BAND_ROWS adds row t's.
+// softmax_grad_f32's ROW_SUM adds it: every thread computes products of a
+// tile, then thread t < BAND_ROWS adds row t's in key order. Keys a row does
+// not see add +0, which leaves a sum that starts at +0 unchanged.
 extern "C" __global__ void band_row_grad_f32(const float* q, const float* k, const float* v, const float* stats,
                                   const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
                                   View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
@@ -1492,14 +1508,11 @@ extern "C" __global__ void band_row_grad_f32(const float* q, const float* k, con
         band_weights(ws, tops, totals, firsts, lasts, BAND_ROWS, k0, t);
         band_load(kvs, v, mv, k0, BAND_KEYS, positions, out_width, t);
         __syncthreads();
+        band_row_products(ws, gs, kvs, firsts, lasts, BAND_ROWS, k0, out_width, t);
+        __syncthreads();
         if (t < BAND_ROWS) {
             float acc = 0.0f;
-            for (unsigned int j = 0; j < BAND_KEYS; j++) {
-                if (!band_sees(firsts, lasts, t, k0 + int(j))) continue;
-                float dw = band_dot(gs + t * BAND_PAD, kvs + j * BAND_PAD, out_width);
-                float p = dw * ws[t * BAND_SCORES + j];
-                acc = acc + p;
-            }
+            for (unsigned int j = 0; j < BAND_KEYS; j++) acc = acc + ws[t * BAND_SCORES + j];
             band_fold(&total, &span_total, acc, k0);
         }
         __syncthreads();
