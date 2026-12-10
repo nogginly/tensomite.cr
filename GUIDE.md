@@ -503,7 +503,7 @@ loss = model.call(inputs, dropout: Dropout.new(0.1, seed: step.to_u64)).cross_en
 
 `x.dropout(0.1, seed: 42_u64)` applies it to any `F32` tensor. The same seed gives the same mask on every device, and gradients flow through the same mask.
 
-Without dropout, each block attends with `causal: true` (see "Neural-network building blocks"), which keeps no attention weights for the backward pass: a step's memory grows with the context, not with its square. Dropout falls on those weights, so with it each block builds them, as before. Without it, the logits and gradients are the bits the mask gives.
+Each block keeps its attention weights, `[batch, heads, length, length]`, for the backward pass, so a step's memory grows with the square of the context. When memory binds, set `model.attention_form = :band` (or pass `attention_form: :band` to the `Builder`): each block then attends with `causal: true` (see "Neural-network building blocks"), keeping a few numbers per row instead, with the same logits and gradients, bit for bit. At 2,048 positions it took a small GPT-2's step from 2.68 to 1.53 GB on a GB10, but made it a third slower; on an M5 Pro, three times slower. Dropout falls on the weights, so with it each block builds them either way. `Llama` has the same setting.
 
 To train on some tokens only, such as a reply and not the prompt before it, give the others a target of `-1` and pass `ignore_index: -1`: they add nothing to the loss, and the mean is over the tokens kept. To weight each token, as a policy gradient weights by advantage, take each row's loss and reduce it yourself; it costs one value a token, not a row of the vocabulary:
 

@@ -1,4 +1,18 @@
 module Tensomite
+  # How a model attends in its forward pass without a cache, as in training.
+  enum AttentionForm
+    # Scores, a masked softmax and a product (`Tensor.attention` with a mask):
+    # each layer keeps `[batch, heads, length, length]` weights for the
+    # backward pass.
+    Composite
+    # Band ops (`Tensor.attention` with `causal: true`), where the device fuses
+    # them: the composite's bits, keeping a few numbers per row instead of the
+    # weights, so memory grows with the length, not its square; slower than
+    # the composite on Metal and CUDA. Dropout on the weights needs them, so
+    # under dropout a model attends as `Composite`.
+    Band
+  end
+
   # Makes built-in modules that share a generator, a device and defaults, so a
   # model states them once rather than at every part.
   #
@@ -30,14 +44,17 @@ module Tensomite
     getter? bias : Bool
     # How weights are drawn unless told otherwise; `nil` leaves each module's own default.
     getter init : Init?
+    # How a model made with this builder attends without a cache (see `GPT2#attention_form`).
+    getter attention_form : AttentionForm
 
     def initialize(@rng : Random = Tensomite.rng, @device : Device = CPU.default,
-                   @bias : Bool = true, @init : Init? = nil)
+                   @bias : Bool = true, @init : Init? = nil, @attention_form : AttentionForm = AttentionForm::Composite)
     end
 
     # Returns a builder with the given settings changed.
-    def with(rng : Random = @rng, device : Device = @device, bias : Bool = @bias, init : Init? = @init) : Builder
-      Builder.new(rng, device, bias, init)
+    def with(rng : Random = @rng, device : Device = @device, bias : Bool = @bias, init : Init? = @init,
+             attention_form : AttentionForm = @attention_form) : Builder
+      Builder.new(rng, device, bias, init, attention_form)
     end
 
     def linear(inputs : Int32, outputs : Int32, bias : Bool = @bias, init : Init? = @init) : Linear

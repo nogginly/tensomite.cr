@@ -129,11 +129,19 @@ describe "attention modules under a band" do
     end
   end
 
-  it "train GPT-2 and Llama through band ops where the device fuses them" do
+  it "train GPT-2 and Llama through band ops when their attention form is Band" do
     ids = Tensor.from(Array.new(2 * 12) { |i| i % 50 }, [2, 12])
     gpt2 = GPT2.new(GPT2::Config.new(layers: 1, heads: 4, width: 32, context: 16, vocab: 50), Builder.new(rng: Random.new(1)))
     config = Llama::Config.new(layers: 1, heads: 4, kv_heads: 2, width: 32, hidden: 48, head_width: 8, context: 16, vocab: 50)
-    llama = Llama.new(config, Builder.new(rng: Random.new(2)))
-    {gpt2.call(ids), llama.call(ids)}.each { |logits| graph_ops(logits).should contain Op::BandAttention }
+    llama = Llama.new(config, Builder.new(rng: Random.new(2), attention_form: :band))
+    llama.attention_form.should eq AttentionForm::Band
+    composite = {gpt2.call(ids), llama.tap(&.attention_form = :composite).call(ids)}
+    composite.each { |logits| graph_ops(logits).should_not contain Op::BandAttention }
+    gpt2.attention_form = :band
+    llama.attention_form = :band
+    band = {gpt2.call(ids), llama.call(ids)}
+    band.each { |logits| graph_ops(logits).should contain Op::BandAttention }
+    band.zip(composite) { |banded, masked| banded.to_a(Float32).should eq masked.to_a(Float32) }
+    graph_ops(gpt2.call(ids, dropout: Dropout.new(0.1, seed: 1_u64))).should_not contain Op::BandAttention
   end
 end

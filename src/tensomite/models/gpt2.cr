@@ -61,6 +61,15 @@ module Tensomite
 
     getter config : Config
     getter device : Device
+    # How `#forward` attends: `Composite` (the default) keeps each layer's
+    # attention weights for the backward pass; `Band` keeps a few numbers per
+    # row instead, with the same bits, where the device fuses band ops (see
+    # `AttentionForm`). Dropout on the weights needs them, so `#forward` with a `Dropout` attends as `Composite` either way. Cached forward passes attend as they always do.
+    #
+    # ```
+    # model.attention_form = :band # train at long contexts in less memory
+    # ```
+    property attention_form : AttentionForm
     @wte : Embedding
     @wpe : Embedding
     @h : Array(Block)
@@ -102,6 +111,7 @@ module Tensomite
     # Returns a model of *config*'s sizes, its parts made by *build*.
     def initialize(@config : Config, build : Builder)
       @device = build.device
+      @attention_form = build.attention_form
       @wte = build.embedding(config.vocab, config.width)
       @wpe = build.embedding(config.context, config.width)
       @h = Array.new(config.layers) { Block.new(config.width, config.heads, build) }
@@ -139,7 +149,11 @@ module Tensomite
         (@wte.call(ids) + positions(0, length)).reshape([batch * length, config.width])
       end
       x = dropout.call(x) if dropout
-      mask = dropout ? Tensor.causal_mask(length, length, device).named("causal mask") : AttentionBand.new(length)
+      mask = if attention_form.band? && dropout.nil?
+               AttentionBand.new(length)
+             else
+               Tensor.causal_mask(length, length, device).named("causal mask")
+             end
       @h.each { |block| x = block.call(x, mask, dropout: dropout) }
       Tensomite.scope("head") { @ln_f.call(x).linear(@wte.weight.value) }
     end
