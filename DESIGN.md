@@ -281,6 +281,8 @@ flowchart LR
     end
 ```
 
+With a `window`, row `i` also stops seeing columns more than `window` before its last: `causal_mask(3, 3, window: 1)` has rows `0, -∞, -∞`, `0, 0, -∞` and `-∞, 0, 0`. `AttentionBand` describes the same set of columns without building the tensor.
+
 ## Devices
 
 ### The device interface
@@ -617,6 +619,25 @@ The expression language is deliberately small: `+`, `-` (binary and unary), `*`,
 > **Why this design?** Two fusions saved less than expected at first:
 > - The first fused row ops removed half of a decoded token's dispatches but little GPU time: a layer norm of 768 ran on 12 threads, each reading [chunks](#glossary) of 64 through `offset_of`. More threads, with chunks of 16 and stride indexing, did what fusing had promised (M7 part 5 in `PLAN.md`).
 > - The first fused attention kernel found every key and value with `offset_of`'s divisions and left each output column's sum to one thread: 1.73 ms a token on the GB10 and 1.33 on the M5 Pro, against 0.73 and 0.92 for the three ops it replaced. Stepping by stride and sharing each column's sum gave 0.42 and 0.70 (Decision CZ).
+
+## Band attention
+
+`Tensor.attention(q, k, v, scale:, causal: true, window:)` attends each query to the keys of its band (`AttentionBand`) without building the `[rows, positions]` scores (Decision EJ). Where a device fuses it, it is two ops forward and four backward; elsewhere it is the composite under `causal_mask(..., window:)`.
+
+```mermaid
+flowchart LR
+    q & k --> stats["BandStats: per row, max and Σ exp(x - max)"]
+    q & k & v & stats --> out["BandAttention"]
+    out -. backward .-> rows["BandRowGrad: per row, Σ (g · v) · w"]
+    rows --> dq["BandQueryGrad"] & dk["BandKeyGrad"]
+    stats -.-> dv["BandValueGrad"]
+```
+
+Each op recomputes the scores of the band it needs and adds in the composite's orders: the dot products as the matmul adds them, the maximum and the sum of exponentials as the softmax does, `Σ (g · v) · w` as `SoftmaxGrad` does, and each gradient as the matmul that the composite's backward pass runs. Keys outside a band would add only zeros, so skipping them keeps the bits. What it keeps for the backward pass is `[..., rows, 2]` stats per layer, against the composite's `[..., rows, positions]` weights; the price is arithmetic, about 2.3 times the composite's before skipping, and so a little over the composite's under a causal mask.
+
+- **Grouped heads.** `group:` says that the rows are grouped heads stacked as `GroupedQueryAttention` stacks them: row `r` is at position `r % (rows / group)`, after any cached positions.
+- **Devices.** Host devices other than `BLAS`, whose matmul adds in its own order, fuse it (`Device#fuses_band_attention?`). The GPUs build the composite until their kernels land.
+- **Specs.** `spec/band_attention_spec.cr` compares outputs and gradients with the composite's, bit for bit, for windows, grouped heads, cached positions and strided inputs.
 
 ## Dropout
 

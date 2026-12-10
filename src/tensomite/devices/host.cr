@@ -43,6 +43,11 @@ module Tensomite
     # Freed buffers kept for reuse; see `BufferPool`. Holds up to 1 GiB by default.
     getter pool = BufferPool(Memory).new(1_i64 << 30)
 
+    # Host kernels add in the composite's orders, so band ops keep its bits.
+    def fuses_band_attention? : Bool
+      true
+    end
+
     # Returns a buffer from the pool when one of *bytesize* is free, otherwise a
     # new one. Its contents are undefined: kernels write every element.
     def alloc(bytesize : Int) : Buffer
@@ -144,6 +149,8 @@ module Tensomite
       in Op::Dropout         then dropout(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::Attention       then attention(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::RaggedAttention then raise Error.new("ragged attention runs only on GPUs")
+      in Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyGrad, Op::BandValueGrad
+        band(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::Kernel
         kernel = node.kernel || raise Error.new("kernel node without a kernel")
         kernel.host(Slice.new(dst.to_unsafe.as(Float32*), dst.size), node.srcs.map { |src| elements(Float32, src) }, node.srcs.map(&.view))
@@ -439,6 +446,12 @@ module Tensomite
           dst[item * out_width + col] = acc
         end
       end
+    end
+
+    # Computes a band op (`Op::BandStats` and the others) with the host
+    # composite's bits; see `BandKernel`.
+    private def band(node : Node, dst : Slice(Float32)) : Nil
+      BandKernel.new(node, node.srcs.map { |src| elements(Float32, src) }, dst).run
     end
 
     # Writes `x · cos + rotate_half(x) · sin` for each element, where

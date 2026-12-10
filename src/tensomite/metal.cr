@@ -170,6 +170,12 @@ module Tensomite
       true
     end
 
+    # Band attention has no kernels here yet: causal attention builds the
+    # composite, which these kernels add up in their own orders.
+    def fuses_band_attention? : Bool
+      false
+    end
+
     # The block size of the tiled matmul; see `MatMulTile`.
     property matmul_tile = MatMulTile::T64x64
 

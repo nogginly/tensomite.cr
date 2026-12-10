@@ -119,6 +119,28 @@ module Tensomite
     # at position `slot % capacity`, for slot `t` of source 2, `I32`. As with
     # `Write`, the node's buffer is source 0's. See `Tensor#write_rows`.
     WriteRows
+    # Per query row of a band attention (see `AttentionBand`), the maximum of
+    # its scores `q · k · Node#scale` over the band and the sum of their
+    # exponentials less it: `[..., rows, 2]`, from q and k (sources 0 and 1,
+    # `[..., rows, width]` and `[..., positions, width]`).
+    BandStats
+    # Band attention, `softmax(q · kᵀ · Node#scale) · v` over each row's band,
+    # from q, k, v and their `BandStats` (sources 0 to 3), as the composite
+    # with the band's mask computes it.
+    BandAttention
+    # Per query row of a band attention, the sum of `(g · v) · w` over its
+    # band, where w are the softmax weights and g the output's gradient:
+    # `[..., rows]`, from q, k, v, the stats and g (sources 0 to 4).
+    BandRowGrad
+    # The gradient of a band attention's queries, from q, k, v, the stats, g
+    # and the `BandRowGrad` (sources 0 to 5).
+    BandQueryGrad
+    # The gradient of a band attention's keys, from the same sources as
+    # `BandQueryGrad`.
+    BandKeyGrad
+    # The gradient of a band attention's values, from q, k, v, the stats and g
+    # (sources 0 to 4).
+    BandValueGrad
 
     # Returns true for the ops that write into their first source's buffer.
     def in_place? : Bool
@@ -131,6 +153,20 @@ module Tensomite
   # mask depends on these numbers and the position alone, the same on every
   # device.
   record DropoutMask, seed : UInt32, stream : UInt32, threshold : UInt32
+
+  # Which keys each query row of a band attention sees. Row `r` of `[...,
+  # rows, width]` queries is at position `positions - length + r % length`,
+  # so that grouped heads stacked as rows share positions, and a query at
+  # position `p` sees keys `p - window` through `p`, or every key up to `p`
+  # without a window: the keys `Tensor.causal_mask(length, positions, window:
+  # window)` leaves at 0.
+  record AttentionBand, length : Int32, window : Int32? = nil do
+    # Returns the first and last key that *row* sees among *positions*.
+    def keys(row : Int32, positions : Int32) : {Int32, Int32}
+      last = positions - length + row % length
+      {window.try { |span| Math.max(0, last - span) } || 0, last}
+    end
+  end
 
   # Returns a 32-bit hash of logical element *index* under *seed* and *stream*:
   # two rounds of Chris Wellons' `lowbias32`, in wrapping integer arithmetic
@@ -173,6 +209,8 @@ module Tensomite
     getter scale : Float32?
     # The mask a `Dropout` node applies.
     getter dropout : DropoutMask?
+    # The keys each query row of a band attention's nodes sees.
+    getter band : AttentionBand?
     getter buffer : Buffer?
     # The scope the node was built in (see `Tensomite.scope`).
     getter scope : Scope? = Scope.current
@@ -184,7 +222,7 @@ module Tensomite
     # Raises `DTypeError` when the result is in a block format, which no op
     # makes, or when a source is, except `BlockMatMul`'s weight and `Gather`'s
     # table (Decision N).
-    def initialize(@op : Op, @srcs : Array(Tensor), @shape, @dtype, @device, @axis = nil, @source_view = nil, @kernel = nil, @epsilon = nil, @scale = nil, @dropout = nil, @ignore = nil)
+    def initialize(@op : Op, @srcs : Array(Tensor), @shape, @dtype, @device, @axis = nil, @source_view = nil, @kernel = nil, @epsilon = nil, @scale = nil, @dropout = nil, @ignore = nil, @band = nil)
       raise DTypeError.new("#{op} cannot make #{dtype} tensors") if dtype.block?
       srcs.each_with_index do |src, i|
         next unless src.dtype.block?

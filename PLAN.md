@@ -311,6 +311,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EG](DECISIONS.md#decision-eg): a broadcast's gradient in chunks on the GPUs (decided).
 - [EH](DECISIONS.md#decision-eh): long sums in spans on the GPUs (decided).
 - [EI](DECISIONS.md#decision-ei): a device memory high-water mark (decided).
+- [EJ](DECISIONS.md#decision-ej): fused attention for training, with the composite's bits first (decided).
 
 ## Risks
 
