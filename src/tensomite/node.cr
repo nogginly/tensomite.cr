@@ -135,12 +135,10 @@ module Tensomite
     # The gradient of a band attention's queries, from q, k, v, the stats, g
     # and the `BandRowGrad` (sources 0 to 5).
     BandQueryGrad
-    # The gradient of a band attention's keys, from the same sources as
+    # The gradients of a band attention's keys and values side by side,
+    # `[..., positions, width + value width]`, from the same sources as
     # `BandQueryGrad`.
-    BandKeyGrad
-    # The gradient of a band attention's values, from q, k, v, the stats and g
-    # (sources 0 to 4).
-    BandValueGrad
+    BandKeyValueGrad
 
     # Returns true for the ops that write into their first source's buffer.
     def in_place? : Bool

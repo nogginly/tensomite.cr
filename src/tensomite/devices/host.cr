@@ -149,7 +149,7 @@ module Tensomite
       in Op::Dropout         then dropout(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::Attention       then attention(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::RaggedAttention then raise Error.new("ragged attention runs only on GPUs")
-      in Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyGrad, Op::BandValueGrad
+      in Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyValueGrad
         band(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::Kernel
         kernel = node.kernel || raise Error.new("kernel node without a kernel")

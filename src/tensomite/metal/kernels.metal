@@ -1806,7 +1806,7 @@ kernel void rope_f32(device const float* a [[buffer(0)]],
 //
 // Every band kernel takes the same arguments: the sources q, k, v, the stats,
 // g and the rows' sums, as many as its op has (the rest stand in as q), their
-// views, and the sizes; values picks the values' gradient in band_key_grad_f32.
+// views, and the sizes.
 #define BAND_ROWS 16
 #define BAND_KEYS 16
 #define BAND_SUB 8
@@ -1827,8 +1827,7 @@ kernel void rope_f32(device const float* a [[buffer(0)]],
     constant uint& positions [[buffer(14)]], constant uint& width [[buffer(15)]], \
     constant uint& out_width [[buffer(16)]], constant uint& length [[buffer(17)]], \
     constant int& window [[buffer(18)]], constant float& scale [[buffer(19)]], \
-    constant uint& values [[buffer(20)]], uint group [[threadgroup_position_in_grid]], \
-    uint t [[thread_position_in_threadgroup]]
+    uint group [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]]
 
 // A batch matrix of a source, `[count, width]`: element (i, d) is at
 // base + i * row + d * col.
@@ -2187,13 +2186,14 @@ kernel void band_query_grad_f32(BAND_ARGUMENTS) {
     }
 }
 
-// The keys' gradient, `Σ q · ds` per key, or with values set the values',
-// `Σ w · g`: a threadgroup per BAND_KEYS keys sweeps the query rows that see
-// them in sub-tiles of BAND_SUB rows, keeping each output's share per chunk of
-// CHUNK rows and adding it to the output's total in chunk order, as the matmul
-// kernels add over k. Thread t takes key t / 16 and columns t % 16, t % 16 +
-// 16 and so on.
-kernel void band_key_grad_f32(BAND_ARGUMENTS) {
+// The keys' and values' gradients side by side, `[..., positions, width +
+// out_width]`: per key, `Σ q · ds` then `Σ w · g`. A threadgroup per
+// BAND_KEYS keys sweeps the query rows that see them in sub-tiles of BAND_SUB
+// rows, keeping each output's share per chunk of CHUNK rows and adding it to
+// the output's total in chunk order, as the matmul kernels add over k. Thread
+// t takes key t / 16 and columns t % 16, t % 16 + 16 and so on, of both
+// gradients.
+kernel void band_key_value_grad_f32(BAND_ARGUMENTS) {
     threadgroup float ks[BAND_KEYS * BAND_PAD];
     threadgroup float vs_[BAND_KEYS * BAND_PAD];
     threadgroup float qs[BAND_SUB * BAND_PAD];
@@ -2212,10 +2212,9 @@ kernel void band_key_grad_f32(BAND_ARGUMENTS) {
     BandMatrix mq = band_matrix(vq, batch, rows, width), mg = band_matrix(vg, batch, rows, out_width);
     band_load(ks, k, band_matrix(vk, batch, positions, width), uint(k0), BAND_KEYS, positions, width, t);
     band_load(vs_, v, band_matrix(vv, batch, positions, out_width), uint(k0), BAND_KEYS, positions, out_width, t);
-    uint span = values ? out_width : width;
     uint j = t / 16, lane = t % 16;
-    float out[BAND_COLS], part[BAND_COLS];
-    for (uint u = 0; u < BAND_COLS; u++) out[u] = part[u] = 0.0f;
+    float dk[BAND_COLS], dk_part[BAND_COLS], dv[BAND_COLS], dv_part[BAND_COLS];
+    for (uint u = 0; u < BAND_COLS; u++) dk[u] = dk_part[u] = dv[u] = dv_part[u] = 0.0f;
     for (uint c0 = 0; c0 < rows; c0 += CHUNK) {
         for (uint r0 = c0; r0 < c0 + CHUNK && r0 < rows; r0 += BAND_SUB) {
             band_rows(firsts, lasts, r0, BAND_SUB, rows, positions, length, window, t);
@@ -2227,38 +2226,47 @@ kernel void band_key_grad_f32(BAND_ARGUMENTS) {
                 band_load(qs, q, mq, r0, BAND_SUB, rows, width, t);
                 band_load(gs, g, mg, r0, BAND_SUB, rows, out_width, t);
                 band_read_stats(tops, totals, stats, vs, batch, r0, BAND_SUB, rows, t);
-                if (t < BAND_SUB) row_sums[t] = values ? 0.0f : sums[offset_of(vd, int(batch * rows + min(r0 + t, rows - 1)))];
+                if (t < BAND_SUB) row_sums[t] = sums[offset_of(vd, int(batch * rows + min(r0 + t, rows - 1)))];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 band_scores(qs, ks, ws, BAND_SUB, width, scale, t);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 band_weights(ws, tops, totals, firsts, lasts, BAND_SUB, k0, t);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (!values) {
-                    band_score_grads(ws, gs, vs_, row_sums, ds, firsts, lasts, BAND_SUB, k0, out_width, scale, t);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
+                band_score_grads(ws, gs, vs_, row_sums, ds, firsts, lasts, BAND_SUB, k0, out_width, scale, t);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint u = 0; u < BAND_COLS; u++) {
                     uint col = lane + 16 * u;
-                    if (col >= span) break;
-                    float acc = part[u];
-                    for (uint r = 0; r < BAND_SUB; r++) {
-                        float product = values ? ws[r * BAND_SCORES + j] * gs[r * BAND_PAD + col]
-                                               : qs[r * BAND_PAD + col] * ds[r * BAND_SCORES + j];
-                        acc = acc + product;
+                    if (col < width) {
+                        float acc = dk_part[u];
+                        for (uint r = 0; r < BAND_SUB; r++) {
+                            float product = qs[r * BAND_PAD + col] * ds[r * BAND_SCORES + j];
+                            acc = acc + product;
+                        }
+                        dk_part[u] = acc;
                     }
-                    part[u] = acc;
+                    if (col < out_width) {
+                        float acc = dv_part[u];
+                        for (uint r = 0; r < BAND_SUB; r++) {
+                            float product = ws[r * BAND_SCORES + j] * gs[r * BAND_PAD + col];
+                            acc = acc + product;
+                        }
+                        dv_part[u] = acc;
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint u = 0; u < BAND_COLS; u++) {
-            out[u] = out[u] + part[u];
-            part[u] = 0.0f;
+            dk[u] = dk[u] + dk_part[u];
+            dv[u] = dv[u] + dv_part[u];
+            dk_part[u] = dv_part[u] = 0.0f;
         }
     }
     if (k0 + int(j) >= int(positions)) return;
+    device float* out = dst + (batch * positions + uint(k0) + j) * (width + out_width);
     for (uint u = 0; u < BAND_COLS; u++) {
         uint col = lane + 16 * u;
-        if (col < span) dst[(batch * positions + uint(k0) + j) * span + col] = out[u];
+        if (col < width) out[col] = dk[u];
+        if (col < out_width) out[width + col] = dv[u];
     }
 }

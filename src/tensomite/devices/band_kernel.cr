@@ -72,7 +72,7 @@ module Tensomite
     end
 
     def run : Nil
-      @dst.fill(0f32) if @op.band_key_grad? || @op.band_value_grad?
+      @dst.fill(0f32) if @op.band_key_value_grad?
       @batches.times do |batch|
         @count.times do |row|
           first, last = @band.keys(row, @positions)
@@ -106,11 +106,10 @@ module Tensomite
       (first..last).each { |key| @scores[key] = Maths.exp(@scores[key] - top) / total }
       item = batch * @count + row
       case @op
-      when .band_attention?  then output(batch, item, first, last)
-      when .band_value_grad? then value_grad(batch, row, first, last)
-      when .band_row_grad?   then @dst[item] = row_total(batch, row, first, last)
-      when .band_query_grad? then query_grad(batch, row, item, first, last)
-      when .band_key_grad?   then key_grad(batch, row, item, first, last)
+      when .band_attention?      then output(batch, item, first, last)
+      when .band_row_grad?       then @dst[item] = row_total(batch, row, first, last)
+      when .band_query_grad?     then query_grad(batch, row, item, first, last)
+      when .band_key_value_grad? then key_value_grad(batch, row, item, first, last)
       end
     end
 
@@ -120,14 +119,6 @@ module Tensomite
       (first..last).each do |key|
         weight, pv = @scores[key], @v.start(batch, key)
         @out_width.times { |col| out[col] += weight * @v.xs[pv + col * @v.col_stride] }
-      end
-    end
-
-    private def value_grad(batch : Int32, row : Int32, first : Int32, last : Int32) : Nil
-      pg = @g.start(batch, row)
-      (first..last).each do |key|
-        at = (batch * @positions + key) * @out_width
-        @out_width.times { |col| @dst[at + col] += @scores[key] * @g.xs[pg + col * @g.col_stride] }
       end
     end
 
@@ -163,12 +154,17 @@ module Tensomite
       end
     end
 
-    private def key_grad(batch : Int32, row : Int32, item : Int32, first : Int32, last : Int32) : Nil
+    # Adds the row's shares into each key it sees: `ds · q` into the key's
+    # gradient, then `w · g` into its value's, beside it.
+    private def key_value_grad(batch : Int32, row : Int32, item : Int32, first : Int32, last : Int32) : Nil
       score_grads(batch, row, item, first, last)
-      pq = @q.start(batch, row)
+      pq, pg = @q.start(batch, row), @g.start(batch, row)
+      stride = @width + @out_width
       (first..last).each do |key|
-        at = (batch * @positions + key) * @width
+        at = (batch * @positions + key) * stride
         @width.times { |col| @dst[at + col] += @dw[key] * @q.xs[pq + col * @q.col_stride] }
+        at += @width
+        @out_width.times { |col| @dst[at + col] += @scores[key] * @g.xs[pg + col * @g.col_stride] }
       end
     end
   end

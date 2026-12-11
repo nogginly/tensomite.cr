@@ -166,7 +166,7 @@ module Tensomite
       in Op::BandStats
         # The stats only normalise; `BandAttention`'s gradients account for them.
         [nil, nil] of Tensor?
-      in Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyGrad, Op::BandValueGrad
+      in Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyValueGrad
         raise Error.new("#{node.op} has no gradient")
       in Op::Rope
         _, cos, sin = srcs
@@ -204,8 +204,8 @@ module Tensomite
 
     # Returns the gradients of a band attention's queries, keys and values, as
     # band ops that recompute its weights over each row's band, with the bits
-    # of the composite's gradients: the rows' `Σ (g · v) · w`, then `dq`, `dk`
-    # and `dv`. The stats get none.
+    # of the composite's gradients: the rows' `Σ (g · v) · w`, then `dq`, and
+    # `dk` and `dv` from one sweep, side by side. The stats get none.
     private def self.band_backward(node : Node, g : Tensor) : Array(Tensor?)
       q, k, v, stats = node.srcs
       band_grad = ->(op : Op, srcs : Array(Tensor), shape : Array(Int32)) do
@@ -213,8 +213,10 @@ module Tensomite
       end
       rows = band_grad.call(Op::BandRowGrad, [q, k, v, stats, g], q.shape[0...-1])
       sources = [q, k, v, stats, g, rows]
-      [band_grad.call(Op::BandQueryGrad, sources, q.shape), band_grad.call(Op::BandKeyGrad, sources, k.shape),
-       band_grad.call(Op::BandValueGrad, [q, k, v, stats, g], v.shape), nil] of Tensor?
+      width = k.shape[-1]
+      keys_values = band_grad.call(Op::BandKeyValueGrad, sources, k.shape[0...-1] + [width + v.shape[-1]])
+      [band_grad.call(Op::BandQueryGrad, sources, q.shape), keys_values.slice(-1, 0, width),
+       keys_values.slice(-1, width, width + v.shape[-1]), nil] of Tensor?
     end
 
     # Returns the gradients of a fused layer norm's input, weight and bias, each

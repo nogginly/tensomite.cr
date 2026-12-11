@@ -622,22 +622,21 @@ The expression language is deliberately small: `+`, `-` (binary and unary), `*`,
 
 ## Band attention
 
-`Tensor.attention(q, k, v, scale:, causal: true, window:)` attends each query to the keys of its band (`AttentionBand`) without building the `[rows, positions]` scores (Decision EJ). Where a device fuses it, it is two ops forward and four backward; elsewhere it is the composite under `causal_mask(..., window:)`.
+`Tensor.attention(q, k, v, scale:, causal: true, window:)` attends each query to the keys of its band (`AttentionBand`) without building the `[rows, positions]` scores (Decision EJ). Where a device fuses it, it is two ops forward and three backward, the keys' and values' gradients sharing one sweep; elsewhere it is the composite under `causal_mask(..., window:)`.
 
 ```mermaid
 flowchart LR
     q & k --> stats["BandStats: per row, max and Σ exp(x - max)"]
     q & k & v & stats --> out["BandAttention"]
     out -. backward .-> rows["BandRowGrad: per row, Σ (g · v) · w"]
-    rows --> dq["BandQueryGrad"] & dk["BandKeyGrad"]
-    stats -.-> dv["BandValueGrad"]
+    rows --> dq["BandQueryGrad"] & dkv["BandKeyValueGrad: dk and dv side by side"]
 ```
 
 Each op recomputes the scores of the band it needs and adds in the composite's orders: the dot products as the matmul adds them, the maximum and the sum of exponentials as the softmax does, `Σ (g · v) · w` as `SoftmaxGrad` does, and each gradient as the matmul that the composite's backward pass runs. Keys outside a band would add only zeros, so skipping them keeps the bits. What it keeps for the backward pass is `[..., rows, 2]` stats per layer, against the composite's `[..., rows, positions]` weights; the price is arithmetic, about 2.3 times the composite's before skipping, and so a little over the composite's under a causal mask.
 
 - **Grouped heads.** `group:` says that the rows are grouped heads stacked as `GroupedQueryAttention` stacks them: row `r` is at position `r % (rows / group)`, after any cached positions.
 - **Devices.** Host devices other than `BLAS`, whose matmul adds in its own order, fuse it (`Device#fuses_band_attention?`), as do CUDA and Metal for heads up to 128 wide unless their matmul is `Serial` (or, on Metal, `Atomic`).
-- **CUDA.** A block takes 32 query rows of a batch matrix and sweeps their bands' keys in tiles of 16, a softmax chunk each, with queries, keys and values in shared memory; the keys' and values' gradients take a block per 16 keys, sweeping the rows that see them. Dot products add in the matmul's chunks of 64, products over keys or rows keep each chunk's share and add it in chunk order, and row sums fold in the softmax's chunks of 16 and spans of 256 chunks, so each op has the CUDA composite's bits. `bench/band_attention.cr` times both forms.
+- **CUDA.** A block takes 32 query rows of a batch matrix and sweeps their bands' keys in tiles of 16, a softmax chunk each, with queries, keys and values in shared memory; the keys' and values' gradients take a block per 16 keys, sweeping the rows that see them once for both. Dot products add in the matmul's chunks of 64, products over keys or rows keep each chunk's share and add it in chunk order, and row sums fold in the softmax's chunks of 16 and spans of 256 chunks, so each op has the CUDA composite's bits. `bench/band_attention.cr` times both forms.
 - **Metal.** The same kernels in MSL, with 16 query rows a threadgroup and the keys' and values' gradients sweeping rows 8 at a time, so that every threadgroup stays under Apple's 32 KB of threadgroup memory; tile sizes change which thread adds what, not the order of the sums, so each op has the Metal composite's bits.
 - **Modules.** `CausalSelfAttention` and `GroupedQueryAttention` take an `AttentionBand` where they take a mask, and attend with `causal: true` under it; under dropout on the weights, `CausalSelfAttention` builds the band's mask instead, as the weights must exist to be dropped. `GPT2#forward` and `Llama#forward` pass a band when their `attention_form` is `Band`, from the `Builder` or set on the model, and GPT-2 has no dropout; `Composite`, the default, passes the mask, as the band ops are slower than the composite on the GPUs. Decoding and prefill through a cache keep their masks, so the fused decode op (`Op::Attention`) still serves them.
 - **Specs.** `spec/band_attention_spec.cr` compares outputs and gradients with the composite's, bit for bit, for windows, grouped heads, cached positions and strided inputs, and the modules under a band against the same modules under its mask.
