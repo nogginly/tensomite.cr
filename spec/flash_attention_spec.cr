@@ -79,6 +79,57 @@ describe "Tensor.attention with form: :flash" do
   end
 end
 
+# Returns the output and the gradients of *x* and of every parameter of
+# *attention*, called by the block on *x*, as flat arrays.
+private def flash_module_results(attention : Module, x : Tensor, & : Tensor -> Tensor) : Array(Array(Float32))
+  output = yield x
+  weights = Tensor.from(random_values(output.size, 98), output.shape, x.device)
+  grads = Tensomite.grad((output * weights).sum, [x] + attention.params.map(&.value))
+  [output.to_a(Float32)] + grads.map(&.to_a(Float32))
+end
+
+describe "attention modules under a flash band" do
+  [CPU.default, BLAS.default].each do |device|
+    context "on #{device.class}" do
+      x = Tensor.from(random_values(2 * 19 * 32, 11), [2 * 19, 32], device)
+
+      it "give CausalSelfAttention the mask's results within rounding, forward and gradient" do
+        attention = CausalSelfAttention.new(32, 4, rng: Random.new(3), device: device)
+        [nil, 4].each do |window|
+          flash = flash_module_results(attention, x) { |input| attention.call(input, AttentionBand.new(19, window, :flash)) }
+          mask = flash_module_results(attention, x) { |input| attention.call(input, Tensor.causal_mask(19, 19, device, window: window)) }
+          within_rounding(flash, mask)
+        end
+      end
+
+      it "give GroupedQueryAttention the mask's results within rounding, forward and gradient" do
+        attention = GroupedQueryAttention.new(32, 4, 2, rng: Random.new(4), device: device)
+        rope = RotaryEmbedding.new(8, 32, device: device)
+        [nil, 4].each do |window|
+          flash = flash_module_results(attention, x) { |input| attention.call(input, AttentionBand.new(19, window, :flash), rope) }
+          mask = flash_module_results(attention, x) { |input| attention.call(input, Tensor.causal_mask(19, 19, device, window: window), rope) }
+          within_rounding(flash, mask)
+        end
+      end
+    end
+  end
+
+  it "train GPT-2 and Llama through flash when their attention form is Flash" do
+    ids = Tensor.from(Array.new(2 * 12) { |i| i % 50 }, [2, 12])
+    gpt2 = GPT2.new(GPT2::Config.new(layers: 1, heads: 4, width: 32, context: 16, vocab: 50), Builder.new(rng: Random.new(1)))
+    config = Llama::Config.new(layers: 1, heads: 4, kv_heads: 2, width: 32, hidden: 48, head_width: 8, context: 16, vocab: 50)
+    llama = Llama.new(config, Builder.new(rng: Random.new(2), attention_form: :flash))
+    llama.attention_form.should eq AttentionForm::Flash
+    composite = {gpt2.call(ids), llama.tap(&.attention_form = :composite).call(ids)}
+    gpt2.attention_form = :flash
+    llama.attention_form = :flash
+    flash = {gpt2.call(ids), llama.call(ids)}
+    flash.each { |logits| flash_graph_ops(logits).should contain Op::FlashAttention }
+    flash.zip(composite) { |fast, masked| within_rounding([fast.to_a(Float32)], [masked.to_a(Float32)]) }
+    flash_graph_ops(gpt2.call(ids, dropout: Dropout.new(0.1, seed: 1_u64))).should_not contain Op::FlashAttention
+  end
+end
+
 # Returns the ops of *tensor*'s graph.
 private def flash_graph_ops(tensor : Tensor, seen = Set(Node).new) : Set(Op)
   ops = Set(Op).new

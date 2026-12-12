@@ -49,7 +49,7 @@ class CharGPT < Tensomite::Module
   getter vocab : Int32
 
   @blocks : Array(Block)
-  @band : Bool
+  @form : AttentionForm
 
   # Returns a model whose weights are drawn from a normal distribution with
   # standard deviation 0.02, except the projections back into the residual
@@ -66,7 +66,7 @@ class CharGPT < Tensomite::Module
     residual = Init.normal(0.02 / Math.sqrt(2 * layers))
     @blocks = Array.new(layers) { Block.new(width, heads, residual, build) }
     @ln = build.layernorm(width)
-    @band = build.attention_form.band?
+    @form = build.attention_form
   end
 
   # Returns lazy logits `[batch * length, vocab]` for *ids*, `[batch, length]`.
@@ -75,7 +75,7 @@ class CharGPT < Tensomite::Module
     x = Tensomite.scope("embedding") do
       (@tokens.call(ids) + @positions.value.slice(0, 0, length)).reshape([batch * length, width])
     end
-    mask = @band ? AttentionBand.new(length) : Tensor.causal_mask(length, length, ids.device).named("causal mask")
+    mask = @form.composite? ? Tensor.causal_mask(length, length, ids.device).named("causal mask") : AttentionBand.new(length, form: @form)
     @blocks.each { |block| x = block.call(x, mask) }
     Tensomite.scope("head") { @ln.call(x).matmul(@tokens.weight.value.transpose) }
   end
@@ -133,7 +133,7 @@ OptionParser.parse do |parser|
   parser.on("--eval-every N", "Steps between validation runs (#{eval_every})") { |value| eval_every = value.to_i }
   parser.on("--eval-batches N", "Batches per validation run (#{eval_batches})") { |value| eval_batches = value.to_i }
   parser.on("--sample N", "Characters to sample after training (#{sample_length})") { |value| sample_length = value.to_i }
-  parser.on("--attention FORM", "composite, or band to keep no attention weights (#{attention_form.to_s.downcase})") { |value| attention_form = AttentionForm.parse(value) }
+  parser.on("--attention FORM", "composite, band to keep no attention weights, or flash for the same in fewer sweeps (#{attention_form.to_s.downcase})") { |value| attention_form = AttentionForm.parse(value) }
   parser.on("--seed N", "Random seed (#{seed})") { |value| seed = value.to_i }
   parser.on("--device NAME", "#{devices.keys.join(", ")} (#{device_name})") { |name| device_name = name }
   parser.on("--data PATH", "Training text (#{data_path})") { |path| data_path = path }

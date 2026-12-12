@@ -156,11 +156,13 @@ module Tensomite
     getter device : Device
     # How `#forward` attends: `Composite` (the default) keeps each layer's
     # attention weights for the backward pass; `Band` keeps a few numbers per
-    # row instead, with the same bits, where the device fuses band ops (see
+    # row instead, with the same bits, where the device fuses band ops; `Flash`
+    # keeps as few, in fewer sweeps, within rounding of them (see
     # `AttentionForm`). Cached forward passes attend as they always do.
     #
     # ```
-    # model.attention_form = :band # train at long contexts in less memory
+    # model.attention_form = :band  # train at long contexts in less memory
+    # model.attention_form = :flash # the same, faster, within rounding
     # ```
     property attention_form : AttentionForm
     getter rope : RotaryEmbedding
@@ -260,7 +262,7 @@ module Tensomite
         raise ShapeError.new("#{length} positions exceed the context of #{config.context}")
       end
       x = Tensomite.scope("embedding") { @model.embed_tokens.call(ids).reshape([batch * length, config.width]) }
-      mask = attention_form.band? ? AttentionBand.new(length) : Tensor.causal_mask(length, length, device).named("causal mask")
+      mask = attention_form.composite? ? Tensor.causal_mask(length, length, device).named("causal mask") : AttentionBand.new(length, form: attention_form)
       Tensomite.scope("layers") { @model.layers.each { |block| x = block.call(x, mask, rope) } }
       head(x)
     end

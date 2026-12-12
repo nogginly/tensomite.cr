@@ -164,8 +164,9 @@ module Tensomite
   # so that grouped heads stacked as rows share positions, and a query at
   # position `p` sees keys `p - window` through `p`, or every key up to `p`
   # without a window: the keys `Tensor.causal_mask(length, positions, window:
-  # window)` leaves at 0.
-  record AttentionBand, length : Int32, window : Int32? = nil do
+  # window)` leaves at 0. A module attending under a band computes it in
+  # *form* (see `Tensor.attention`); `Composite` builds the band's mask.
+  record AttentionBand, length : Int32, window : Int32? = nil, form : AttentionForm = AttentionForm::Band do
     # Returns the first and last key that *row* sees among *positions*.
     def keys(row : Int32, positions : Int32) : {Int32, Int32}
       last = positions - length + row % length
