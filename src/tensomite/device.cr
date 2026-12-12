@@ -130,5 +130,12 @@ module Tensomite
     def fuses_band_attention?(width : Int32, value_width : Int32) : Bool
       false
     end
+
+    # Returns true when the device computes `Op::FlashAttention` and the band
+    # gradient ops for queries and keys *width* wide and values *value_width*
+    # wide, so that `Tensor.attention(causal: true, form: :flash)` makes it.
+    def fuses_flash_attention?(width : Int32, value_width : Int32) : Bool
+      false
+    end
   end
 end
