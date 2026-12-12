@@ -48,7 +48,7 @@ module Tensomite
       true
     end
 
-    # Every host device runs the flash kernel, BLAS too: it keeps no other op's bits.
+    # Host devices run the flash kernel, which keeps no other op's bits.
     def fuses_flash_attention?(width : Int32, value_width : Int32) : Bool
       true
     end

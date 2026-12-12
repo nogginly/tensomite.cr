@@ -62,7 +62,7 @@ module Tensomite
       Op::Exp => "exp_f32", Op::Log => "log_f32", Op::Tanh => "tanh_f32", Op::Sqrt => "sqrt_f32",
       Op::Copy => "copy_f32",
     }
-    private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 matmul_f32 matmul_split_f32 matmul_tiled_chunks_64x64_f32 matmul_chunk_sums_f32 matmul_tiled_32x32_f32 matmul_tiled_64x64_f32 matmul_tiled_32x64_f32 dropout_f32 softmax_f32 softmax_scaled_f32 softmax_grad_f32 log_softmax_grad_f32 log_softmax_f32 layernorm_f32 layernorm_grad_f32 rmsnorm_f32 rope_f32 attention_f32 attention_ragged_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
+    private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 matmul_f32 matmul_split_f32 matmul_tiled_chunks_64x64_f32 matmul_chunk_sums_f32 matmul_tiled_32x32_f32 matmul_tiled_64x64_f32 matmul_tiled_32x64_f32 dropout_f32 softmax_f32 softmax_scaled_f32 softmax_grad_f32 log_softmax_grad_f32 log_softmax_f32 layernorm_f32 layernorm_grad_f32 rmsnorm_f32 rope_f32 attention_f32 attention_ragged_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
     private OPTIONAL = %w[matmul_atomic_f32 block_matmul_unordered_f32]
     private COLS     = 32
     # SIMD groups in each threadgroup of a quantised matmul on lanes.
@@ -84,7 +84,7 @@ module Tensomite
     private BAND_THREADS = 256
     private BAND_KERNELS = {Op::BandStats => "band_stats_f32", Op::BandAttention => "band_attention_f32",
                             Op::BandRowGrad => "band_row_grad_f32", Op::BandQueryGrad => "band_query_grad_f32",
-                            Op::BandKeyValueGrad => "band_key_value_grad_f32"}
+                            Op::BandKeyValueGrad => "band_key_value_grad_f32", Op::FlashAttention => "flash_attention_f32"}
 
     # How `MatMul` divides its work.
     enum MatMulMode
@@ -184,6 +184,12 @@ module Tensomite
     # `Serial` or `Atomic`, for heads up to `BAND_WIDTH` wide.
     def fuses_band_attention?(width : Int32, value_width : Int32) : Bool
       !matmul_mode.serial? && !matmul_mode.atomic? && width <= BAND_WIDTH && value_width <= BAND_WIDTH
+    end
+
+    # Flash attention keeps no other op's bits, so every matmul mode runs it,
+    # for heads up to `BAND_WIDTH` wide.
+    def fuses_flash_attention?(width : Int32, value_width : Int32) : Bool
+      width <= BAND_WIDTH && value_width <= BAND_WIDTH
     end
 
     # The block size of the tiled matmul; see `MatMulTile`.
@@ -403,7 +409,7 @@ module Tensomite
       when Op::MatMul                                      then encode_matmul(node, output)
       when Op::Kernel, Op::Dropout, Op::Rope               then encode_pointwise(node, output)
       when Op::Attention, Op::RaggedAttention, Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad,
-           Op::BandKeyValueGrad
+           Op::BandKeyValueGrad, Op::FlashAttention
         encode_attention(node, output)
       when Op::Softmax, Op::SoftmaxGrad, Op::LogSoftmax, Op::LogSoftmaxGrad, Op::LayerNorm, Op::LayerNormGrad, Op::RMSNorm then encode_row_op(node, output)
       else                                                                                                                      return encode_elementwise(node, output)
