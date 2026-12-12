@@ -25,6 +25,8 @@ flowchart LR
     training --> finetune["Fine-tuning"]
     finetune --> evaluate["Evaluating code"]
     training --> ready["Ready for autoresearch"]
+    training --> band["Band attention for training"]
+    order --> band
     style order stroke:#1971c2,stroke-width:3px
 ```
 
@@ -249,4 +251,27 @@ Question                                      |In one line
 [Q-DJ](q-dj-recovering-merges-from-ranks.md)  |How can a tiktoken file become a `tokenizer.json`? Replay its merging below each token's rank to find the token's merge.           
 [Q-DK](q-dk-one-module-or-many.md)            |Why does `-O3` rebuild fast but run the host slowly? One module inlines across types; a module per type rebuilds only what changed.
 
-Q-C and Q-P were labels on a decision and a list, not questions, so they have no page; nor do Q-BQ, Q-BS and Q-CD, which were decisions, recorded in `DECISIONS.md`. Q-CK, Q-CM, Q-CW and Q-CZ were questions about preferences or decisions, recorded in `DECISIONS.md` where they led to one. After Q-DE, the labels Q-DA to Q-DG were reused in conversation for requests to run checks and for choices of what came next, recorded in `DECISIONS.md` where they led to one; the pages continue from Q-DH.
+## Band attention for training
+
+The running example: a GPT-2 of 4 layers, 4 heads and width 256 training at 2,048 positions, batch 4, on the GB10 and the M5 Pro (`bench/attention.cr`), and one layer's attention, `[4, 4, T, 64]` (`bench/band_attention.cr`). Decision EJ.
+
+Question                                              |In one line                                                                                                             
+------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------
+[Q-EA](q-ea-same-seed-two-forms.md)                   |Would exact and FlashAttention-2 training give the same model? The same curves, not the same weights.                   
+[Q-DZ](q-dz-what-a-window-counts.md)                  |What does `window: W` count? Keys `p − W` through `p`, `W + 1` of them, as FlashAttention counts.                       
+[Q-EB](q-eb-more-arithmetic-no-slower.md)             |Why might more arithmetic be no slower? The composite pays in memory traffic; the band ops keep scores on chip.         
+[Q-ES](q-es-the-forward-that-wins.md)                 |Why does a three-sweep forward pass finish first? Its sweeps stay on chip; the composite moves about 1 GB a layer.      
+[Q-EM](q-em-why-decoding-keeps-its-mask.md)           |Why does decoding keep its mask? It keeps nothing for a backward pass, so a band would add sweeps and save nothing.     
+[Q-ER](q-er-why-the-band-is-opt-in.md)                |Why is band attention an opt-in? It was measured slower; it is for when memory, not time, binds.                        
+[Q-ET](q-et-stats-against-row-gradient.md)            |Why can the row gradient keep pace with `BandStats`? Stats computes each score twice, its exponentials on a few threads.
+[Q-EX](q-ex-fewer-passes-not-faster-ones.md)          |Why fewer passes rather than faster ones? Recomputing the scores is most of a pass; only removing passes removes it.    
+[Q-EW](q-ew-what-would-justify-a-third-turn.md)       |What would justify a third tuning turn? A per-sweep cost fixable without FlashAttention-2's own work.                   
+[Q-FA](q-fa-the-window-where-they-meet.md)            |At what window do the forms cost the same? About 300 keys on the M5 Pro, 700 on the GB10, by estimate.                  
+[Q-FB](q-fb-a-step-dilutes-the-gap.md)                |Why is the step's slowdown smaller than attention's? The rest of the step does not change.                              
+[Q-EK](q-ek-per-call-or-per-device.md)                |Per call or per device? Per call, set per model through the `Builder`; a device mode could not mix forms.               
+[Q-EO](q-eo-which-default.md)                         |Why default to exact when PyTorch defaults to fast? tensomite's specs compare bits, so a difference must be a bug.      
+[Q-EN](q-en-training-fast-decoding-exact.md)          |Train fast, decode exactly: does the first token match? Not bit for bit; the same token unless two are within 1e-6.     
+[Q-EP](q-ep-where-flashattentions-speed-comes-from.md)|Where would FlashAttention-2's speed come from? Three sweeps over the keys against the band's six.                      
+[Q-EV](q-ev-two-ways-to-the-row-gradient.md)          |Why do the two row gradients agree only in exact arithmetic? The same double sum in another order, from a rounded `o`.  
+
+Q-C and Q-P were labels on a decision and a list, not questions, so they have no page; nor do Q-BQ, Q-BS and Q-CD, which were decisions, recorded in `DECISIONS.md`. Q-CK, Q-CM, Q-CW and Q-CZ were questions about preferences or decisions, recorded in `DECISIONS.md` where they led to one. After Q-DE, the labels Q-DA to Q-DG were reused in conversation for requests to run checks and for choices of what came next, recorded in `DECISIONS.md` where they led to one; the pages continue from Q-DH. After Q-DK, the labels Q-DL to Q-DY, Q-EL, Q-EU, Q-EY and Q-EZ were requests to run checks and choices of what came next, and Q-EC to Q-EJ and Q-EQ were not used; the pages continue from Q-DZ.
