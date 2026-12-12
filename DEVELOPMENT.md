@@ -17,17 +17,17 @@ A guide for maintaining tensomite, fixing bugs and adding features. `DESIGN.md` 
 
 ## Everyday commands
 
-Task                  |Command                                                   |With `ops`                                              
-----------------------|----------------------------------------------------------|--------------------------------------------------------
-Run specs             |`crystal spec`                                            |`ops test_specs`                                        
-Run the apps' specs   |`crystal spec apps/server/spec apps/finetune/spec`        |`ops test_apps`                                         
-Lint                  |`bin/ameba src/ spec/ bench/ examples/ apps/`             |`ops lint` (all but `bench/`)                           
-Check formatting      |`crystal tool format --check src spec bench examples apps`|                                                        
-Fix formatting        |`crystal tool format src spec bench examples apps`        |                                                        
-Build the apps        |`shards build --release`, into `bin/`                     |`ops br` into `bin/release/`, `ops bd` into `bin/debug/`
-Build for this CPU    |`shards build --release --mcpu=native`, into `bin/`       |`ops bn` into `bin/native/`                             
-Run the server app    |`bin/release/server …`                                    |`ops run-server …` builds, then runs it                 
-Everything before a PR|all of the above but building                             |`ops test` (specs, apps' specs and lint)                
+Task                  |Command                                                                  |With `ops`                                              
+----------------------|-------------------------------------------------------------------------|--------------------------------------------------------
+Run specs             |`crystal spec`                                                           |`ops test_specs`                                        
+Run the apps' specs   |`crystal spec apps/server/spec apps/finetune/spec`                       |`ops test_apps`                                         
+Lint                  |`bin/ameba src/ spec/ bench/ examples/ apps/ .claude/skills/`            |`ops lint` (all but `bench/`)                           
+Check formatting      |`crystal tool format --check src spec bench examples apps .claude/skills`|                                                        
+Fix formatting        |`crystal tool format src spec bench examples apps .claude/skills`        |                                                        
+Build the apps        |`shards build --release`, into `bin/`                                    |`ops br` into `bin/release/`, `ops bd` into `bin/debug/`
+Build for this CPU    |`shards build --release --mcpu=native`, into `bin/`                      |`ops bn` into `bin/native/`                             
+Run the server app    |`bin/release/server …`                                                   |`ops run-server …` builds, then runs it                 
+Everything before a PR|all of the above but building                                            |`ops test` (specs, apps' specs and lint)                
 
 All three must be clean before a PR.
 
@@ -335,6 +335,6 @@ flowchart LR
   - `DEVELOPMENT.md` whenever a convention, command or gotcha is learned.
   - `DECISIONS.md` when a decision is taken or revised, with its line in `PLAN.md`'s index; `PLAN.md` when a milestone changes.
   - `GUIDE.md` whenever the public API changes, with every example run and its output shown; `TUTORIAL.md` and `examples/multiply.cr` together.
-  - The skills in `.claude/skills/` describe the public API and `apps/finetune` for Claude sessions. They ship with the shard, so a dependent project can link them from `lib/tensomite/.claude/skills/`. Update them in the same PR as any change that makes them wrong, and re-run `.claude/skills/train-a-model/example.cr`.
+  - The skills in `.claude/skills/` describe the public API and `apps/finetune` for Claude sessions. They ship with the shard, so a dependent project can link them from `lib/tensomite/.claude/skills/`. `use-tensomite` covers tensors, gradients and devices, `train-a-model` training, `run-a-model` inference and `finetune-a-model` the fine-tuning app. Update them in the same PR as any change that makes them wrong. CI type-checks each skill's `example.cr` with the checkout on `CRYSTAL_PATH` (`CRYSTAL_PATH="src:lib:$(crystal env CRYSTAL_PATH)" crystal build --no-codegen .claude/skills/use-tensomite/example.cr`), which catches API changes but not stale advice, so re-run the examples too.
   - `HANDOFF.md` at the end of each PR, rewritten rather than appended to: where things stand, working agreements, follow-ups, environment and concepts covered.
 - **AI use** follows `DISCLOSURE.md`: generated code is reviewed until it is understood as if written by hand.
