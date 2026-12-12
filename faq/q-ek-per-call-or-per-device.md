@@ -41,7 +41,7 @@ flowchart LR
 
 ### Where it shows up in tensomite
 
-`AttentionForm` in `Builder.new(attention_form:)`, passed down to `Tensor.attention` by the attention modules; FlashAttention-2 is to be its third value.
+`AttentionForm` in `Builder.new(attention_form:)`, passed down to `Tensor.attention` by the attention modules; FlashAttention-2 is its third value, `Flash` (Q-FD).
 
 </details>
 
