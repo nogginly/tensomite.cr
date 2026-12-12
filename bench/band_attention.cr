@@ -1,8 +1,9 @@
 # Times causal attention, forward and backward, as band ops (`Tensor.attention`
-# with `causal: true`) and as the composite under a causal mask, at growing
-# lengths, with each one's peak device memory: what fused training attention
-# (G-07, #163) saves, op by op. Band ops run where the device fuses them;
-# elsewhere both rows are the composite.
+# with `causal: true`), as FlashAttention-2 (`form: :flash`) and as the
+# composite under a causal mask, at growing lengths, with each one's peak
+# device memory: what fused training attention (G-07, #163) saves, op by op.
+# Band and flash ops run where the device fuses them; elsewhere band rows are
+# the composite and flash rows the band.
 #
 #     crystal run --release bench/band_attention.cr                 # CPU
 #     crystal run --release bench/band_attention.cr -- metal
@@ -71,13 +72,15 @@ def measure(device : Device, & : -> Nil) : {Float64, Int64}
   {times.sort[RUNS // 2], device.peak_live_bytes}
 end
 
-# Returns the attention of *q*, *k* and *v* as band ops or as the composite.
+FORMS = {"band", "flash", "composite"}
+
+# Returns the attention of *q*, *k* and *v* as band ops, flash or the composite.
 def attend(form : String, q : Tensor, k : Tensor, v : Tensor, mask : Tensor, window : Int32?) : Tensor
   scale = 1 / Math.sqrt(WIDTH)
-  if form == "band"
-    Tensor.attention(q, k, v, scale: scale, causal: true, window: window)
-  else
-    Tensor.attention(q, k, v, scale: scale, mask: mask)
+  case form
+  when "band"  then Tensor.attention(q, k, v, scale: scale, causal: true, window: window)
+  when "flash" then Tensor.attention(q, k, v, scale: scale, causal: true, window: window, form: :flash)
+  else              Tensor.attention(q, k, v, scale: scale, mask: mask)
   end
 end
 
@@ -88,7 +91,7 @@ def profile(device : Device, length : Int32, window : Int32?) : Nil
   q, k, v = (1..3).map { |seed| random(device, shape, seed) }
   weights = random(device, shape, 4)
   mask = Tensor.causal_mask(length, length, device, window: window).realize
-  {"band", "composite"}.each do |form|
+  FORMS.each do |form|
     pass = -> do
       output = attend(form, q, k, v, mask, window)
       Tensor.realize([output] + Tensomite.grad((output * weights).sum, [q, k, v]))
@@ -126,7 +129,8 @@ def profiled(device : Device, & : -> Nil) : Hash(String, {Int32, Float64})
 end
 
 puts "#{device.class.name.split("::").last}: [#{BATCH}, #{HEADS}, T, #{WIDTH}] F32, causal#{window ? ", window #{window}" : ""}, median of #{RUNS}"
-puts "band ops: #{device.fuses_band_attention?(WIDTH, WIDTH) ? "yes" : "no, both rows are the composite"}"
+puts "band ops: #{device.fuses_band_attention?(WIDTH, WIDTH) ? "yes" : "no, band rows are the composite"}"
+puts "flash op: #{device.fuses_flash_attention?(WIDTH, WIDTH) ? "yes" : "no, flash rows are the band's"}"
 puts
 if profile_at
   profile(device, profile_at, window)
@@ -139,7 +143,7 @@ lengths.each do |length|
   q, k, v = (1..3).map { |seed| random(device, shape, seed) }
   weights = random(device, shape, 4)
   mask = Tensor.causal_mask(length, length, device, window: window).realize
-  {"band", "composite"}.each do |form|
+  FORMS.each do |form|
     forward, _ = measure(device) { attend(form, q, k, v, mask, window).realize }
     both, peak = measure(device) do
       grads = Tensomite.grad((attend(form, q, k, v, mask, window) * weights).sum, [q, k, v])
