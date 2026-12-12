@@ -1,7 +1,7 @@
 require "./spec_helper"
 
 describe "Tensor.attention with form: :flash" do
-  [CPU.default, SimDiscrete.default, BLAS.default].each do |device|
+  [CPU.default, SimDiscrete.default].each do |device|
     context "on #{device.class}" do
       it "matches the composite within rounding, forward and gradient, with and without a window" do
         q, k, v = band_qkv(device, 2, 3, 37, 8, 1)
@@ -71,6 +71,12 @@ describe "Tensor.attention with form: :flash" do
     composite = Tensor.attention(q, k, v, scale: 0.5, causal: true, form: :composite)
     flash_graph_ops(composite).should_not contain Op::BandAttention
     band_results(q, k, v, true, 3, form: AttentionForm::Composite).should eq band_results(q, k, v, false, 3)
+  end
+
+  it "falls back to the composite on BLAS" do
+    q, k, v = band_qkv(BLAS.default, 1, 2, 12, 8, 12)
+    flash_graph_ops(Tensor.attention(q, k, v, scale: 0.5, causal: true, form: :flash)).should_not contain Op::FlashAttention
+    band_results(q, k, v, true, 3, form: AttentionForm::Flash).should eq band_results(q, k, v, false, 3)
   end
 
   it "refuses a form without causal" do
