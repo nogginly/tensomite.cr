@@ -81,7 +81,7 @@ Tensomite is a Crystal tensor library with lazy tensors, automatic gradients, op
 
 ## A complete program
 
-`.claude/skills/train-a-model/example.cr` (`lib/tensomite/.claude/skills/train-a-model/example.cr`) trains a classifier on the CPU in seconds, prints a falling loss, saves and reloads the model, and tests it. Copy it into the project and run `crystal run --release example.cr`.
+`skills/train-a-model/example.cr` (`lib/tensomite/skills/train-a-model/example.cr`) trains a classifier on the CPU in seconds, prints a falling loss, saves and reloads the model, and tests it. Copy it into the project and run `crystal run --release example.cr`.
 
 ## Limits
 
@@ -105,4 +105,4 @@ Tensomite is a Crystal tensor library with lazy tensors, automatic gradients, op
 - `GUIDE.md` (`lib/tensomite/GUIDE.md`): the whole API with examples; start with "Neural-network building blocks", "Gradients", "Training", "Models from modules" and "Devices".
 - `TUTORIAL.md` (`lib/tensomite/TUTORIAL.md`): a walk through `examples/multiply.cr`.
 - `examples/shakespeare.cr` (`lib/tensomite/examples/shakespeare.cr`): a character-level GPT with batching, a schedule and validation.
-- The `use-tensomite` skill: tensors, gradients and devices on their own; `run-a-model`: loading and running pretrained models; `finetune-a-model`: fine-tuning a pretrained GPT-2.
+- `skills/use-tensomite/SKILL.md`: tensors, gradients and devices on their own; `skills/run-a-model/SKILL.md`: loading and running pretrained models; `skills/finetune-a-model/SKILL.md`: fine-tuning a pretrained GPT-2.

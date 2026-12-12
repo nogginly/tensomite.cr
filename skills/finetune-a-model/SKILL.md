@@ -89,4 +89,4 @@ description: Use when asked to fine-tune a pretrained GPT-2 (small, medium, larg
 - `apps/finetune/README.md` (`lib/tensomite/apps/finetune/README.md`): a run in detail, exact resuming, fine-tuning on code.
 - `apps/server/README.md` (`lib/tensomite/apps/server/README.md`): serving, the HTTP API, chat.
 - `GUIDE.md` (`lib/tensomite/GUIDE.md`), "Pretrained models: GPT-2": loading, generating and fine-tuning from Crystal code.
-- The `train-a-model` skill: defining and training a network of your own.
+- `skills/train-a-model/SKILL.md`: defining and training a network of your own.

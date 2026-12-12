@@ -313,6 +313,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EI](DECISIONS.md#decision-ei): a device memory high-water mark (decided).
 - [EJ](DECISIONS.md#decision-ej): fused attention for training, with the composite's bits first (decided).
 - [EK](DECISIONS.md#decision-ek): FlashAttention-2 chosen per call, set per model (decided).
+- [EL](DECISIONS.md#decision-el): task guides at the root, for people and any agent (decided).
 
 ## Risks
 

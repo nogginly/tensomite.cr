@@ -80,7 +80,7 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
 
 ## A complete program
 
-`.claude/skills/run-a-model/example.cr` loads a GPT-2 directory, a Llama-family directory or a GGUF file, prints a greedy continuation and streams a sampled one: `crystal run --release example.cr -- models/gpt2 "The meaning of life is"`.
+`skills/run-a-model/example.cr` loads a GPT-2 directory, a Llama-family directory or a GGUF file, prints a greedy continuation and streams a sampled one: `crystal run --release example.cr -- models/gpt2 "The meaning of life is"`.
 
 ## Limits
 
@@ -93,4 +93,4 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
 
 - `GUIDE.md`: "Pretrained models: GPT-2" and "Pretrained models: Llama family", including tokenisers, the batch cache and quantisation.
 - `apps/server/README.md`: the server's options, HTTP API and chat handling.
-- The `finetune-a-model` skill: fine-tune GPT-2 and serve the result.
+- `skills/finetune-a-model/SKILL.md`: fine-tune GPT-2 and serve the result.

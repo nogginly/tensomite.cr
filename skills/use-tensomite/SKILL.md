@@ -54,7 +54,7 @@ Tensomite is a Crystal tensor library. Its tensors are lazy: arithmetic records 
 
 ## A complete program
 
-`.claude/skills/use-tensomite/example.cr` fits a circle's centre and radius to 200 noisy points by gradient descent on the CPU, with plain tensors and AdamW. Copy it into the project and run `crystal run --release example.cr`.
+`skills/use-tensomite/example.cr` fits a circle's centre and radius to 200 noisy points by gradient descent on the CPU, with plain tensors and AdamW. Copy it into the project and run `crystal run --release example.cr`.
 
 ## When something goes wrong
 
@@ -77,4 +77,4 @@ Tensomite is a Crystal tensor library. Its tensors are lazy: arithmetic records 
 
 - `GUIDE.md`: the whole API with examples, from "The idea: describe now, compute later" to "Devices", "Fused kernels" and "Errors".
 - `TUTORIAL.md`: a walk through `examples/multiply.cr`.
-- The `train-a-model` and `run-a-model` skills.
+- `skills/train-a-model/SKILL.md` and `skills/run-a-model/SKILL.md`.
