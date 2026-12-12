@@ -87,9 +87,10 @@ Tensomite is a Crystal tensor library with lazy tensors, automatic gradients, op
 
 - Computation is in `F32`, with `I32` for ids. `F16` and `BF16` weights widen to `F32` when loaded.
 - Quantised weights (`Q8_0`, `Q4_0`, `Q4_1`) cannot be trained: gradients do not pass through them. Train in `F32`, then `model.quantize(DType::Q8_0)`.
+- A transformer's attention keeps `[batch, heads, length, length]` weights per layer for the backward pass, so memory grows with the square of the context. When it binds, `Builder.new(attention_form: :band)` (or `model.attention_form = :band` on `GPT2` and `Llama`) keeps a few numbers per row instead, with the same results bit for bit, at some cost in speed on the GPUs (`GUIDE.md`, "Pretrained models: GPT-2").
 - There is no tokeniser training. A text model uses characters, as `examples/shakespeare.cr` does, or an existing vocabulary loaded with `BPE.from_files` or `BPE.from_json`.
 - Batching, shuffling, validation and learning-rate schedules are written by the user. `examples/shakespeare.cr` samples random windows and sets a warm-up and cosine decay through `optimizer.lr`; `apps/finetune/src/trainer.cr` adds validation, checkpoints and early stopping.
-- Numbers go on the right of an operator (`x * 2`, not `2 * x`); both operands have the same dtype; a tensor holds at most about 2 GB.
+- Numbers go on the right of an operator (`x * 2`, not `2 * x`); both operands have the same dtype; a tensor holds at most 2³¹ − 1 elements, 8 GiB in `F32`.
 
 ## Where to read more
 
