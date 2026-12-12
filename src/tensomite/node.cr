@@ -139,6 +139,13 @@ module Tensomite
     # `[..., positions, width + value width]`, from the same sources as
     # `BandQueryGrad`.
     BandKeyValueGrad
+    # FlashAttention-2's forward pass over each row's band, from q, k and v
+    # (sources 0 to 2): the output, then the row's maximum score and the sum
+    # of its exponentials less it, `[..., rows, value width + 2]`, from one
+    # sweep of the keys with an online softmax. The stats are those
+    # `BandStats` would give, rounded differently, so `BandQueryGrad` and
+    # `BandKeyValueGrad` take them for its gradients.
+    FlashAttention
 
     # Returns true for the ops that write into their first source's buffer.
     def in_place? : Bool

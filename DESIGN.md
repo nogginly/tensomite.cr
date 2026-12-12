@@ -641,6 +641,24 @@ Each op recomputes the scores of the band it needs and adds in the composite's o
 - **Modules.** `CausalSelfAttention` and `GroupedQueryAttention` take an `AttentionBand` where they take a mask, and attend with `causal: true` under it; under dropout on the weights, `CausalSelfAttention` builds the band's mask instead, as the weights must exist to be dropped. `GPT2#forward` and `Llama#forward` pass a band when their `attention_form` is `Band`, from the `Builder` or set on the model, and GPT-2 has no dropout; `Composite`, the default, passes the mask, as the band ops are slower than the composite on the GPUs. Decoding and prefill through a cache keep their masks, so the fused decode op (`Op::Attention`) still serves them.
 - **Specs.** `spec/band_attention_spec.cr` compares outputs and gradients with the composite's, bit for bit, for windows, grouped heads, cached positions and strided inputs, and the modules under a band against the same modules under its mask.
 
+### Flash attention
+
+`Tensor.attention(..., causal: true, form: :flash)` is FlashAttention-2 over the same bands (Decision EJ (b)): one op forward and the band's two gradient ops backward, three sweeps of the keys against the band's six.
+
+```mermaid
+flowchart LR
+    q & k & v --> flash["FlashAttention: o, then max and Σ, per row"]
+    flash --> o["o (a slice)"] & st["stats (a slice)"]
+    o -. backward .-> rows["(g · o).sum(-1)"]
+    rows & st --> dq["BandQueryGrad"] & dkv["BandKeyValueGrad"]
+```
+
+- **Forward.** `Op::FlashAttention` sweeps each row's band once in key order with an online softmax: when a score exceeds the running maximum, it scales the running sum and output by `exp(old - new)`. It writes `[..., rows, value width + 2]`, the output and then the final maximum and sum; `Tensor.attention` returns the output as a slice, and autograd slices the stats from the same buffer, so no node needs two outputs.
+- **Backward.** The rows' `Σ (g · v) · w` equals `Σ g · o` over the value width, an elementwise product and a sum with no sweep of the keys. `BandQueryGrad` and `BandKeyValueGrad` take flash's stats and that sum in place of `BandStats`' and `BandRowGrad`'s: they rebuild each weight as `exp(s - max) / Σ` from whatever stats they are given, and the online softmax ends with such a pair.
+- **Rounding.** The rescaling and `Σ g · o` add in other orders than the composite's, so flash matches it within rounding: about 3e-7 of each tensor's largest value at 256 positions and width 64 on the CPU, against the specs' 1e-5. Its order is fixed, so it gives the same bits run after run.
+- **Devices.** Every host device runs it, `BLAS` too, which cannot run the band's ops as they would not have its matmul's bits (`Device#fuses_flash_attention?`); elsewhere `form: :flash` falls back to the band's ops.
+- **Specs.** `spec/flash_attention_spec.cr` compares outputs and gradients with the composite's within 1e-5 of each tensor's largest value, for windows, grouped heads, cached positions, strided inputs and a maximum that keeps rising, and checks that two runs agree bit for bit.
+
 ## Dropout
 
 `Tensor#dropout(rate, seed:)` zeroes a share *rate* of a tensor's elements and divides the rest by `1 - rate`, one primitive, `Op::Dropout` (Decision BY). Its mask comes from no random numbers at all: element *i* is kept when a hash of `(seed, i)`, two rounds of `lowbias32` in wrapping 32-bit integer arithmetic, is at least `rate · 2³²`. Integer arithmetic is exact on every device, so the CPU, Metal and CUDA make the same mask from the same seed, with nothing generated on the host or uploaded, and `gpu_spec` checks it bit for bit. The gradient is the same op, mask and scale on `g`. `Tensomite::Dropout` gives each use within a forward pass a seed of its own, mixed from one seed and a count of uses, so a forward pass that applies it in the same order makes the same masks. GPT-2 applies it where Hugging Face's does: after the embeddings, to each block's attention weights, and after each attention and MLP; only when given one, so inference never drops anything. `apps/finetune` seeds each step's from the run's seed and the step, so resumed runs keep their bits.

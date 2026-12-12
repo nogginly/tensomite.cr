@@ -35,6 +35,9 @@ module Tensomite
   # 3. Adds what the op needs in key order, or, for the key and value
   #    gradients, adds each row's share into every key it sees, row by row.
   #
+  # `Op::FlashAttention` instead sweeps the scores once in key order with a
+  # running maximum, rescaling its sum and output whenever the maximum rises.
+  #
   # Sources missing for an op stand in as q, which it does not read.
   private struct BandKernel
     @op : Op
@@ -67,7 +70,7 @@ module Tensomite
       @count, @width, @positions = srcs[0].shape[-2], srcs[0].shape[-1], srcs[1].shape[-2]
       @out_width = srcs[2]?.try(&.shape[-1]) || 0
       @scores = Slice(Float32).new(@positions)
-      @dw = Slice(Float32).new(@op.band_stats? || @op.band_attention? ? 0 : @positions)
+      @dw = Slice(Float32).new(@op.band_stats? || @op.band_attention? || @op.flash_attention? ? 0 : @positions)
       @batches = srcs[0].shape[0...-2].product(1)
     end
 
@@ -77,7 +80,11 @@ module Tensomite
         @count.times do |row|
           first, last = @band.keys(row, @positions)
           score(batch, row, first, last)
-          @op.band_stats? ? stats(batch * @count + row, first, last) : apply(batch, row, first, last)
+          case @op
+          when .band_stats?      then stats(batch * @count + row, first, last)
+          when .flash_attention? then flash(batch, batch * @count + row, first, last)
+          else                        apply(batch, row, first, last)
+          end
         end
       end
     end
@@ -99,6 +106,28 @@ module Tensomite
       total = 0f32
       (first..last).each { |key| total += Maths.exp(@scores[key] - top) }
       @dst[2 * item], @dst[2 * item + 1] = top, total
+    end
+
+    # Writes the row's output, then its maximum score and the sum of its
+    # exponentials less it.
+    private def flash(batch : Int32, item : Int32, first : Int32, last : Int32) : Nil
+      out = @dst.to_unsafe + item * (@out_width + 2)
+      @out_width.times { |col| out[col] = 0f32 }
+      top, total = @scores[first], 0f32
+      (first..last).each do |key|
+        x = @scores[key]
+        if x > top
+          factor = Maths.exp(top - x)
+          total *= factor
+          @out_width.times { |col| out[col] *= factor }
+          top = x
+        end
+        weight, pv = Maths.exp(x - top), @v.start(batch, key)
+        total += weight
+        @out_width.times { |col| out[col] += weight * @v.xs[pv + col * @v.col_stride] }
+      end
+      @out_width.times { |col| out[col] /= total }
+      out[@out_width], out[@out_width + 1] = top, total
     end
 
     private def apply(batch : Int32, row : Int32, first : Int32, last : Int32) : Nil

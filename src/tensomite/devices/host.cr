@@ -48,6 +48,11 @@ module Tensomite
       true
     end
 
+    # Every host device runs the flash kernel, BLAS too: it keeps no other op's bits.
+    def fuses_flash_attention?(width : Int32, value_width : Int32) : Bool
+      true
+    end
+
     # Returns a buffer from the pool when one of *bytesize* is free, otherwise a
     # new one. Its contents are undefined: kernels write every element.
     def alloc(bytesize : Int) : Buffer
@@ -149,7 +154,7 @@ module Tensomite
       in Op::Dropout         then dropout(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::Attention       then attention(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::RaggedAttention then raise Error.new("ragged attention runs only on GPUs")
-      in Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyValueGrad
+      in Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyValueGrad, Op::FlashAttention
         band(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::Kernel
         kernel = node.kernel || raise Error.new("kernel node without a kernel")
@@ -449,7 +454,7 @@ module Tensomite
     end
 
     # Computes a band op (`Op::BandStats` and the others) with the host
-    # composite's bits; see `BandKernel`.
+    # composite's bits, or `Op::FlashAttention`; see `BandKernel`.
     private def band(node : Node, dst : Slice(Float32)) : Nil
       BandKernel.new(node, node.srcs.map { |src| elements(Float32, src) }, dst).run
     end

@@ -11,6 +11,11 @@ module Tensomite
     # the composite on Metal and CUDA. Dropout on the weights needs them, so
     # under dropout a model attends as `Composite`.
     Band
+    # FlashAttention-2 (`Tensor.attention` with `form: :flash`), where the
+    # device fuses it, else `Band`: memory as `Band`'s, fewer sweeps of the
+    # keys, and results that match the composite within rounding, not bit for
+    # bit.
+    Flash
   end
 
   # Makes built-in modules that share a generator, a device and defaults, so a

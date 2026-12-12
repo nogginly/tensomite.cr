@@ -166,6 +166,8 @@ module Tensomite
       in Op::BandStats
         # The stats only normalise; `BandAttention`'s gradients account for them.
         [nil, nil] of Tensor?
+      in Op::FlashAttention
+        flash_backward(node, g, result)
       in Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyValueGrad
         raise Error.new("#{node.op} has no gradient")
       in Op::Rope
@@ -217,6 +219,24 @@ module Tensomite
       keys_values = band_grad.call(Op::BandKeyValueGrad, sources, k.shape[0...-1] + [width + v.shape[-1]])
       [band_grad.call(Op::BandQueryGrad, sources, q.shape), keys_values.slice(-1, 0, width),
        keys_values.slice(-1, width, width + v.shape[-1]), nil] of Tensor?
+    end
+
+    # Returns the gradients of a flash attention's queries, keys and values
+    # through the band's gradient ops, from the stats *result* holds beside
+    # its output and the rows' `Σ g · o` over the value width. The stats'
+    # gradient columns of *g* are ignored.
+    private def self.flash_backward(node : Node, g : Tensor, result : Tensor) : Array(Tensor?)
+      q, k, v = node.srcs
+      width, out_width = k.shape[-1], v.shape[-1]
+      grad = g.slice(-1, 0, out_width)
+      stats = result.slice(-1, out_width, out_width + 2)
+      rows = (grad * result.slice(-1, 0, out_width)).sum(-1)
+      band_grad = ->(op : Op, shape : Array(Int32)) do
+        Tensor.lazy(Node.new(op, [q, k, v, stats, grad, rows], shape, q.dtype, q.device, scale: node.scale, band: node.band))
+      end
+      keys_values = band_grad.call(Op::BandKeyValueGrad, k.shape[0...-1] + [width + out_width])
+      [band_grad.call(Op::BandQueryGrad, q.shape), keys_values.slice(-1, 0, width),
+       keys_values.slice(-1, width, width + out_width)] of Tensor?
     end
 
     # Returns the gradients of a fused layer norm's input, weight and bias, each
