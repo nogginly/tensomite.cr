@@ -81,13 +81,21 @@ Tensomite is a Crystal tensor library with lazy tensors, automatic gradients, op
 
 ## A complete program
 
-`.claude/skills/train-a-model/example.cr` (`lib/tensomite/.claude/skills/train-a-model/example.cr`) trains a classifier on the CPU in seconds, prints a falling loss, saves and reloads the model, and tests it. Copy it into the project and run `crystal run --release example.cr`.
+`skills/train-a-model/example.cr` (`lib/tensomite/skills/train-a-model/example.cr`) trains a classifier on the CPU in seconds, prints a falling loss, saves and reloads the model, and tests it. Copy it into the project and run `crystal run --release example.cr`.
 
 ## Limits
 
 - Computation is in `F32`, with `I32` for ids. `F16` and `BF16` weights widen to `F32` when loaded.
 - Quantised weights (`Q8_0`, `Q4_0`, `Q4_1`) cannot be trained: gradients do not pass through them. Train in `F32`, then `model.quantize(DType::Q8_0)`.
-- A transformer's attention keeps `[batch, heads, length, length]` weights per layer for the backward pass, so memory grows with the square of the context. When it binds, `Builder.new(attention_form: :band)` (or `model.attention_form = :band` on `GPT2` and `Llama`) keeps a few numbers per row instead, with the same results bit for bit, at some cost in speed on the GPUs (`GUIDE.md`, "Pretrained models: GPT-2").
+- A transformer's attention keeps `[batch, heads, length, length]` weights per layer for the backward pass, so memory grows with the square of the context. `Builder.new(attention_form: ...)`, or `model.attention_form = ...` on `GPT2` and `Llama`, picks how attention trains:
+
+  Form        |Memory                 |Results                                  |Choose it
+  ------------|-----------------------|-----------------------------------------|-------------------------------------------------------------
+  `:composite`|the weights (default)  |the reference                            |on Metal while memory allows; on `BLAS`
+  `:band`     |a few numbers per row  |the composite's, bit for bit             |with a sliding window much shorter than the context, on any device
+  `:flash`    |a few numbers per row  |within rounding, about 1e-7, not bit for bit|on CUDA; on Metal when the composite does not fit
+
+  At 2,048 positions a small GPT-2's step took 193 ms and 2.68 GB as the composite on a GB10 and 187 ms and 1.56 GB as flash; on an M5 Pro, 284 ms as the composite and 429 ms as flash. `BLAS` runs `:flash` and `:band` as the composite. Pick one form for a whole run: flash and the composite train equally well, but their weights drift apart in the last bits (`GUIDE.md`, "Pretrained models: GPT-2").
 - There is no tokeniser training. A text model uses characters, as `examples/shakespeare.cr` does, or an existing vocabulary loaded with `BPE.from_files` or `BPE.from_json`.
 - Batching, shuffling, validation and learning-rate schedules are written by the user. `examples/shakespeare.cr` samples random windows and sets a warm-up and cosine decay through `optimizer.lr`; `apps/finetune/src/trainer.cr` adds validation, checkpoints and early stopping.
 - Numbers go on the right of an operator (`x * 2`, not `2 * x`); both operands have the same dtype; a tensor holds at most 2³¹ − 1 elements, 8 GiB in `F32`.
@@ -97,4 +105,4 @@ Tensomite is a Crystal tensor library with lazy tensors, automatic gradients, op
 - `GUIDE.md` (`lib/tensomite/GUIDE.md`): the whole API with examples; start with "Neural-network building blocks", "Gradients", "Training", "Models from modules" and "Devices".
 - `TUTORIAL.md` (`lib/tensomite/TUTORIAL.md`): a walk through `examples/multiply.cr`.
 - `examples/shakespeare.cr` (`lib/tensomite/examples/shakespeare.cr`): a character-level GPT with batching, a schedule and validation.
-- The `finetune-a-model` skill: fine-tuning a pretrained GPT-2.
+- `skills/use-tensomite/SKILL.md`: tensors, gradients and devices on their own; `skills/run-a-model/SKILL.md`: loading and running pretrained models; `skills/finetune-a-model/SKILL.md`: fine-tuning a pretrained GPT-2.

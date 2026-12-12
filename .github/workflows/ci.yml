@@ -76,6 +76,7 @@ jobs:
           done
           for f in bench/gpt2.cr bench/gpt2_digest.cr apps/server/server.cr apps/finetune/finetune.cr; do crystal build --no-codegen -Dcuda "$f"; done
           for f in apps/server/server.cr apps/finetune/finetune.cr; do crystal build --no-codegen "$f"; done
+          for f in skills/*/example.cr; do CRYSTAL_PATH="src:lib:$(crystal env CRYSTAL_PATH)" crystal build --no-codegen "$f"; done
 
       # NVRTC needs no GPU, and the stand-in libcuda gives the CUDA device a GPU
       # in host memory that runs its kernels compiled as host C++: NVRTC compiles
@@ -95,7 +96,7 @@ jobs:
 
       - name: Check formatting (Linux)
         if: ${{ runner.os == 'Linux' }}
-        run: crystal tool format --check src spec bench examples apps
+        run: crystal tool format --check src spec bench examples apps skills
 
       - name: Build ameba when not cached (Linux)
         if: ${{ runner.os == 'Linux' }}
@@ -106,4 +107,4 @@ jobs:
 
       - name: Run static code analysis (Linux)
         if: ${{ runner.os == 'Linux' }}
-        run: bin/ameba src/ spec/ bench/ examples/ apps/
+        run: bin/ameba src/ spec/ bench/ examples/ apps/ skills/
