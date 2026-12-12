@@ -235,6 +235,8 @@ flowchart LR
     Step -- "new params" --> Forward
 ```
 
+Nothing in the loop needs a neural network: any computation built from tensors can be fitted this way. `examples/fit_trajectory.cr` simulates six throws of a ball, 120 time steps each, and recovers its drag coefficient and launch speed from noisy sightings by differentiating through every step. AdamW moves each parameter by about `lr` a step, whatever its scale, so it fits `log(drag)` and the speed in tens of metres a second, unknowns that change by similar amounts.
+
 A long training run should call `GC.collect` once per step. Freed device memory goes back to a pool when the collector runs, so collecting once per step lets the next step reuse the last one's buffers.
 
 ## Models from modules
