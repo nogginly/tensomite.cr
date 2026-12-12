@@ -167,6 +167,40 @@ describe "GPU devices against the CPU" do
         band_results(q, k, v, true).should eq band_results(q, k, v, false)
       end
 
+      it "builds flash attention as one op where it fuses it" do
+        q, k, v = (1..3).map { |seed| random(gpu, [2, 12, 8], seed) }
+        flash = Tensor.attention(q, k, v, scale: 0.5, causal: true, window: 4, form: :flash)
+        (flash.node.op == Op::FlashAttention).should eq gpu.fuses_flash_attention?(8, 8)
+        within_rounding([flash.to_a(Float32)], [Tensor.attention(q, k, v, scale: 0.5, causal: true, window: 4).to_a(Float32)])
+      end
+
+      it "gives flash attention the composite's results within rounding, forward and gradient" do
+        q, k, v = band_qkv(gpu, 2, 2, 100, 8, 1)
+        [nil, 0, 20, 70].each do |window|
+          within_rounding(band_results(q, k, v, true, window, form: AttentionForm::Flash), band_results(q, k, v, false, window))
+        end
+      end
+
+      it "gives flash attention over grouped heads, cached positions and wide heads the composite's results within rounding" do
+        q = Tensor.from(random_values(2 * 3 * 40 * 16, 2), [2, 3 * 40, 16], gpu)
+        k = Tensor.from(random_values(2 * 50 * 16, 3), [2, 50, 16], gpu)
+        v = Tensor.from(random_values(2 * 50 * 24, 4), [2, 50, 24], gpu)
+        [nil, 9].each do |window|
+          within_rounding(band_results(q, k, v, true, window, 3, AttentionForm::Flash), band_results(q, k, v, false, window, 3))
+        end
+        q, k, v = band_qkv(gpu, 1, 1, 70, 128, 5)
+        within_rounding(band_results(q, k, v, true, 33, form: AttentionForm::Flash), band_results(q, k, v, false, 33))
+      end
+
+      it "gives flash attention a rising maximum and the same bits run after run" do
+        q = Tensor.from(Array.new(80 * 4, 1f32), [80, 4], gpu)
+        k = Tensor.from((0...80 * 4).map { |i| (i // 4).to_f32 / 8 }, [80, 4], gpu)
+        v = Tensor.from(random_values(80 * 4, 8), [80, 4], gpu)
+        first = band_results(q, k, v, true, form: AttentionForm::Flash)
+        within_rounding(first, band_results(q, k, v, false))
+        band_results(q, k, v, true, form: AttentionForm::Flash).should eq first
+      end
+
       EXACT.each do |name, build|
         it "matches #{name} exactly" do
           actual = build.call(gpu)

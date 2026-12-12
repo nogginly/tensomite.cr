@@ -2080,6 +2080,85 @@ kernel void band_attention_f32(BAND_ARGUMENTS) {
     }
 }
 
+// FlashAttention-2's forward pass (Op::FlashAttention), as cuda/kernels.cu
+// computes it: one sweep of the rows' bands in key tiles, raising each row's
+// running maximum to the tile's, scaling its sum and outputs by exp(old -
+// new) when it rose, then adding the tile's exp(x - max) and `Σ p · v`.
+// Writes `[..., rows, out_width + 2]`: the output divided by the sum, then
+// the maximum and the sum. Thread t takes row t / 16 and columns t % 16, t %
+// 16 + 16 and so on.
+kernel void flash_attention_f32(BAND_ARGUMENTS) {
+    threadgroup float qs[BAND_ROWS * BAND_PAD];
+    threadgroup float kvs[BAND_KEYS * BAND_PAD];
+    threadgroup float ps[BAND_ROWS * BAND_SCORES];
+    threadgroup float tops[BAND_ROWS];
+    threadgroup float totals[BAND_ROWS];
+    threadgroup float factors[BAND_ROWS];
+    threadgroup int firsts[BAND_ROWS];
+    threadgroup int lasts[BAND_ROWS];
+    BAND_QUERY_BLOCK
+    BandMatrix mv = band_matrix(vv, batch, positions, out_width);
+    if (t < BAND_ROWS) {
+        tops[t] = -INFINITY;
+        totals[t] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int lo, hi;
+    band_extent(firsts, lasts, BAND_ROWS, lo, hi);
+    uint i = t / 16, lane = t % 16;
+    float out[BAND_COLS];
+    for (uint u = 0; u < BAND_COLS; u++) out[u] = 0.0f;
+    for (int k0 = lo / BAND_KEYS * BAND_KEYS; k0 <= hi; k0 += BAND_KEYS) {
+        band_load(kvs, k, mk, uint(k0), BAND_KEYS, positions, width, t);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        band_scores(qs, kvs, ps, BAND_ROWS, width, scale, t);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < BAND_ROWS) {
+            float top = tops[t];
+            for (uint j = 0; j < BAND_KEYS; j++) {
+                float x = ps[t * BAND_SCORES + j];
+                if (band_sees(firsts, lasts, t, k0 + int(j)) && x > top) top = x;
+            }
+            factors[t] = top > tops[t] ? precise::exp(tops[t] - top) : 1.0f;
+            tops[t] = top;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = t; s < BAND_ROWS * BAND_KEYS; s += BAND_THREADS) {
+            uint r = s / BAND_KEYS, j = s % BAND_KEYS;
+            float e = precise::exp(ps[r * BAND_SCORES + j] - tops[r]);
+            ps[r * BAND_SCORES + j] = band_sees(firsts, lasts, r, k0 + int(j)) ? e : 0.0f;
+        }
+        band_load(kvs, v, mv, uint(k0), BAND_KEYS, positions, out_width, t);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < BAND_ROWS) {
+            float acc = 0.0f;
+            for (uint j = 0; j < BAND_KEYS; j++) acc = acc + ps[t * BAND_SCORES + j];
+            totals[t] = totals[t] * factors[t] + acc;
+        }
+        for (uint u = 0; u < BAND_COLS; u++) {
+            uint col = lane + 16 * u;
+            if (col >= out_width) break;
+            float acc = out[u] * factors[i];
+            for (uint j = 0; j < BAND_KEYS; j++) {
+                float product = ps[i * BAND_SCORES + j] * kvs[j * BAND_PAD + col];
+                acc = acc + product;
+            }
+            out[u] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r0 + i >= rows) return;
+    device float* row = dst + (batch * rows + r0 + i) * (out_width + 2);
+    for (uint u = 0; u < BAND_COLS; u++) {
+        uint col = lane + 16 * u;
+        if (col < out_width) row[col] = out[u] / totals[i];
+    }
+    if (lane == 0) {
+        row[out_width] = tops[i];
+        row[out_width + 1] = totals[i];
+    }
+}
+
 // Each query row's `Σ (g · v) · w` over its band, `[..., rows]`, as
 // softmax_grad_f32's ROW_SUM adds it: every thread computes products of a
 // tile, then thread t < BAND_ROWS adds row t's in key order. Keys a row does

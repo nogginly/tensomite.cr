@@ -116,7 +116,7 @@ module Tensomite
     private BAND_THREADS = 256
     private BAND_KERNELS = {Op::BandStats => "band_stats_f32", Op::BandAttention => "band_attention_f32",
                             Op::BandRowGrad => "band_row_grad_f32", Op::BandQueryGrad => "band_query_grad_f32",
-                            Op::BandKeyValueGrad => "band_key_value_grad_f32"}
+                            Op::BandKeyValueGrad => "band_key_value_grad_f32", Op::FlashAttention => "flash_attention_f32"}
 
     # How `MatMul` divides its work; the kernels are Metal's (see `Metal::MatMulMode`).
     enum MatMulMode
@@ -255,6 +255,12 @@ module Tensomite
     # `Serial`, for heads up to `BAND_WIDTH` wide.
     def fuses_band_attention?(width : Int32, value_width : Int32) : Bool
       !matmul_mode.serial? && width <= BAND_WIDTH && value_width <= BAND_WIDTH
+    end
+
+    # Flash attention keeps no other op's bits, so every matmul mode runs it,
+    # for heads up to `BAND_WIDTH` wide.
+    def fuses_flash_attention?(width : Int32, value_width : Int32) : Bool
+      width <= BAND_WIDTH && value_width <= BAND_WIDTH
     end
 
     # The block size of the tiled matmul; see `MatMulTile`.
@@ -514,7 +520,7 @@ module Tensomite
       when Op::Softmax, Op::SoftmaxGrad, Op::LogSoftmax, Op::LogSoftmaxGrad, Op::LayerNorm, Op::LayerNormGrad, Op::RMSNorm then launch_row_op(kernels, node, output)
       when Op::Kernel, Op::Dropout, Op::Rope                                                                               then launch_pointwise(kernels, node, output)
       when Op::Attention, Op::RaggedAttention, Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad,
-           Op::BandKeyValueGrad
+           Op::BandKeyValueGrad, Op::FlashAttention
         launch_attention(kernels, node, output)
       else return launch_elementwise(kernels, node, output)
       end

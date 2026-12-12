@@ -1458,6 +1458,86 @@ extern "C" __global__ void band_attention_f32(const float* q, const float* k, co
     }
 }
 
+// FlashAttention-2's forward pass (Op::FlashAttention): one sweep of the
+// rows' bands in key tiles. Per tile, thread t < BAND_ROWS raises row t's
+// running maximum to the tile's, every thread turns a share of the scores
+// into exp(x - max), thread t adds row t's in key order to its running sum,
+// scaled by exp(old - new) when the maximum rose, and each output is scaled
+// so too before it adds the tile's `Σ p · v`. Writes `[..., rows, out_width
+// + 2]`: the output divided by the sum, then the maximum and the sum. Thread
+// t takes row t / 8 and columns t % 8, t % 8 + 8 and so on.
+extern "C" __global__ void flash_attention_f32(const float* q, const float* k, const float* v, const float* stats,
+                                  const float* g, const float* sums, float* dst, View vq, View vk, View vv, View vs,
+                                  View vg, View vd, unsigned int rows, unsigned int positions, unsigned int width,
+                                  unsigned int out_width, unsigned int length, int window, float scale) {
+    __shared__ float qs[BAND_ROWS * BAND_PAD];
+    __shared__ float kvs[BAND_KEYS * BAND_PAD];
+    __shared__ float ps[BAND_ROWS * BAND_SCORES];
+    __shared__ float tops[BAND_ROWS], totals[BAND_ROWS], factors[BAND_ROWS];
+    __shared__ int firsts[BAND_ROWS], lasts[BAND_ROWS];
+    BAND_QUERY_BLOCK
+    BandMatrix mv = band_matrix(vv, batch, positions, out_width);
+    if (t < BAND_ROWS) {
+        tops[t] = NEGATIVE_INFINITY;
+        totals[t] = 0.0f;
+    }
+    __syncthreads();
+    int lo, hi;
+    band_extent(firsts, lasts, BAND_ROWS, &lo, &hi);
+    unsigned int i = t / 8, lane = t % 8;
+    float out[BAND_WIDTH / 8];
+    for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) out[u] = 0.0f;
+    for (int k0 = lo / BAND_KEYS * BAND_KEYS; k0 <= hi; k0 += BAND_KEYS) {
+        band_load(kvs, k, mk, k0, BAND_KEYS, positions, width, t);
+        __syncthreads();
+        band_scores(qs, kvs, ps, BAND_ROWS, width, scale, t);
+        __syncthreads();
+        if (t < BAND_ROWS) {
+            float top = tops[t];
+            for (unsigned int j = 0; j < BAND_KEYS; j++) {
+                float x = ps[t * BAND_SCORES + j];
+                if (band_sees(firsts, lasts, t, k0 + int(j)) && x > top) top = x;
+            }
+            factors[t] = top > tops[t] ? expf(tops[t] - top) : 1.0f;
+            tops[t] = top;
+        }
+        __syncthreads();
+        for (unsigned int s = t; s < BAND_ROWS * BAND_KEYS; s += BAND_THREADS) {
+            unsigned int r = s / BAND_KEYS, j = s % BAND_KEYS;
+            float e = expf(ps[r * BAND_SCORES + j] - tops[r]);
+            ps[r * BAND_SCORES + j] = band_sees(firsts, lasts, r, k0 + int(j)) ? e : 0.0f;
+        }
+        band_load(kvs, v, mv, k0, BAND_KEYS, positions, out_width, t);
+        __syncthreads();
+        if (t < BAND_ROWS) {
+            float acc = 0.0f;
+            for (unsigned int j = 0; j < BAND_KEYS; j++) acc = acc + ps[t * BAND_SCORES + j];
+            totals[t] = totals[t] * factors[t] + acc;
+        }
+        for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) {
+            unsigned int col = lane + 8 * u;
+            if (col >= out_width) break;
+            float acc = out[u] * factors[i];
+            for (unsigned int j = 0; j < BAND_KEYS; j++) {
+                float product = ps[i * BAND_SCORES + j] * kvs[j * BAND_PAD + col];
+                acc = acc + product;
+            }
+            out[u] = acc;
+        }
+        __syncthreads();
+    }
+    if (r0 + i >= rows) return;
+    float* row = dst + (batch * rows + r0 + i) * (out_width + 2);
+    for (unsigned int u = 0; u < BAND_WIDTH / 8; u++) {
+        unsigned int col = lane + 8 * u;
+        if (col < out_width) row[col] = out[u] / totals[i];
+    }
+    if (lane == 0) {
+        row[out_width] = tops[i];
+        row[out_width + 1] = totals[i];
+    }
+}
+
 // The scores' gradients of a tile, w · (g · v - Σ) · scale, as softmax_grad_f32
 // computes them from the weights in ws, the queries' gradients in gs and the
 // values in vs; 0 for keys a row does not see.
