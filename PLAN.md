@@ -179,12 +179,12 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [A](DECISIONS.md#decision-a): own backends or bind ggml (decided).
 - [B](DECISIONS.md#decision-b): Linux GPU (decided, then superseded by Decision AT).
 - [C](DECISIONS.md#decision-c): first model (decided).
-- [D](DECISIONS.md#decision-d): CPU parallelism (open).
+- [D](DECISIONS.md#decision-d): CPU parallelism (partly decided: quantised products share their outputs among threads, Decision DD; other host ops run on one).
 - [E](DECISIONS.md#decision-e): execution model (decided).
 - [F](DECISIONS.md#decision-f): tensor typing (decided).
 - [G](DECISIONS.md#decision-g): Metal plus Vulkan, or Vulkan everywhere via MoltenVK (decided).
 - [H](DECISIONS.md#decision-h): Vulkan shader compilation (decided).
-- [I](DECISIONS.md#decision-i): fused kernels on Vulkan (open).
+- [I](DECISIONS.md#decision-i): fused kernels on Vulkan (settled by Decisions J and V).
 - [J](DECISIONS.md#decision-j): how kernels are fused (decided).
 - [K](DECISIONS.md#decision-k): determinism (decided).
 - [L](DECISIONS.md#decision-l): level 2 on CPU (decided, lands in M3).
@@ -196,7 +196,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [T](DECISIONS.md#decision-t): how row ops are fused (decided).
 - [U](DECISIONS.md#decision-u): how buffers are reused (decided).
 - [V](DECISIONS.md#decision-v): when kernel macros emit GLSL (decided).
-- [W](DECISIONS.md#decision-w): if M7's training is still too slow (open).
+- [W](DECISIONS.md#decision-w): if M7's training is still too slow (settled: Decision Y's vectorised host loops met M7's training exit, Decision Z).
 - [X](DECISIONS.md#decision-x): Metal reductions against the CPU's bits (decided).
 - [Y](DECISIONS.md#decision-y): transcendental functions on host devices (decided).
 - [Z](DECISIONS.md#decision-z): after part 6's speed-up (decided).
