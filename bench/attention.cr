@@ -8,6 +8,7 @@
 #     crystal run --release -Dcuda bench/attention.cr -- cuda
 #     crystal run --release bench/attention.cr -- cuda 4 256,512,1024   # batch, contexts
 #     crystal run --release bench/attention.cr -- metal --band         # band attention
+#     crystal run --release bench/attention.cr -- metal --flash        # FlashAttention-2
 #
 # Each context runs WARMUP steps, then RUNS; the table gives the median step,
 # tokens a second, the peak of live device bytes over the timed steps
@@ -31,7 +32,7 @@ HEADS  =    4
 WIDTH  =  256
 VOCAB  = 8192
 
-band = !ARGV.delete("--band").nil?
+form = ARGV.delete("--flash") ? AttentionForm::Flash : ARGV.delete("--band") ? AttentionForm::Band : AttentionForm::Composite
 device = case ARGV.first?
          when "cpu" then CPU.default.as(Device)
          when "metal"
@@ -53,7 +54,7 @@ batch = (ARGV[1]? || "4").to_i
 contexts = (ARGV[2]? || "256,512,1024,2048").split(",").map(&.to_i)
 
 config = GPT2::Config.new(LAYERS, HEADS, WIDTH, contexts.max, VOCAB)
-model = GPT2.new(config, Builder.new(device: device, rng: Random.new(1), attention_form: band ? AttentionForm::Band : AttentionForm::Composite))
+model = GPT2.new(config, Builder.new(device: device, rng: Random.new(1), attention_form: form))
 optimizer = AdamW.new(model.params, lr: 1e-4)
 rng = Random.new(2)
 
@@ -76,6 +77,6 @@ contexts.each do |context|
     (Time.instant - started).total_milliseconds
   end
   ms = times.sort[RUNS // 2]
-  kept = band ? 0_i64 : LAYERS.to_i64 * batch * HEADS * context * context * 4
+  kept = form.composite? ? LAYERS.to_i64 * batch * HEADS * context * context * 4 : 0_i64
   puts "#{context}|#{ms.round(1)}|#{(batch * context / (ms / 1000)).round(0)}|#{(device.peak_live_bytes / 1e9).round(2)}|#{(kept / 1e9).round(2)}"
 end

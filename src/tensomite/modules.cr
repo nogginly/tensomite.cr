@@ -247,9 +247,10 @@ module Tensomite
 
     # Returns the attention of *x*, `[batch * length, width]`, under *mask*,
     # `[length, positions]`, such as `Tensor.causal_mask(length, length)`, or
-    # under a band, such as `AttentionBand.new(length)`, which attends as band
-    # ops where the device fuses them (see `Tensor.attention`), keeping no
-    # weights for the backward pass, with the mask's bits.
+    # under a band, such as `AttentionBand.new(length)`, which attends in the
+    # band's form where the device fuses it (see `Tensor.attention`), keeping
+    # no weights for the backward pass: as band ops with the mask's bits, or
+    # as flash within rounding.
     #
     # With a *cache*, the new keys and values are appended to it and *x*'s
     # positions attend to every position it holds, so *mask* covers them all:
@@ -307,7 +308,7 @@ module Tensomite
       k, v = cache.append(k, v) if cache
       scale = 1 / Math.sqrt(head_width)
       attended = if mask.is_a?(AttentionBand) && dropout.nil?
-                   Tensor.attention(q, k, v, scale: scale, causal: true, window: mask.window)
+                   Tensor.attention(q, k, v, scale: scale, causal: true, window: mask.window, form: mask.form)
                  else
                    mask = Tensor.causal_mask(length, k.shape[-2], q.device, window: mask.window) if mask.is_a?(AttentionBand)
                    weights = q.matmul(k.transpose).softmax(scale: scale, mask: mask)
@@ -482,7 +483,7 @@ module Tensomite
       grouped = q.reshape([batch, kv_heads, group * length, head_width])
       scale = 1 / Math.sqrt(head_width)
       attended = if mask.is_a?(AttentionBand)
-                   Tensor.attention(grouped, k, v, scale: scale, causal: true, window: mask.window, group: group)
+                   Tensor.attention(grouped, k, v, scale: scale, causal: true, window: mask.window, group: group, form: mask.form)
                  else
                    masks = group == 1 ? mask : mask.expand([group] + mask.shape).reshape([group * length, mask.shape[1]])
                    Tensor.attention(grouped, k, v, scale: scale, mask: masks)

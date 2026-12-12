@@ -63,11 +63,13 @@ module Tensomite
     getter device : Device
     # How `#forward` attends: `Composite` (the default) keeps each layer's
     # attention weights for the backward pass; `Band` keeps a few numbers per
-    # row instead, with the same bits, where the device fuses band ops (see
+    # row instead, with the same bits, where the device fuses band ops; `Flash`
+    # keeps as few, in fewer sweeps, within rounding of them (see
     # `AttentionForm`). Dropout on the weights needs them, so `#forward` with a `Dropout` attends as `Composite` either way. Cached forward passes attend as they always do.
     #
     # ```
-    # model.attention_form = :band # train at long contexts in less memory
+    # model.attention_form = :band  # train at long contexts in less memory
+    # model.attention_form = :flash # the same, faster, within rounding
     # ```
     property attention_form : AttentionForm
     @wte : Embedding
@@ -149,8 +151,8 @@ module Tensomite
         (@wte.call(ids) + positions(0, length)).reshape([batch * length, config.width])
       end
       x = dropout.call(x) if dropout
-      mask = if attention_form.band? && dropout.nil?
-               AttentionBand.new(length)
+      mask = if !attention_form.composite? && dropout.nil?
+               AttentionBand.new(length, form: attention_form)
              else
                Tensor.causal_mask(length, length, device).named("causal mask")
              end
