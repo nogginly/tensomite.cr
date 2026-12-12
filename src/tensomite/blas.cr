@@ -41,6 +41,11 @@ module Tensomite
       false
     end
 
+    # The scalar flash kernel is far slower than BLAS's matmul, so flash falls back to the composite.
+    def fuses_flash_attention?(width : Int32, value_width : Int32) : Bool
+      false
+    end
+
     def execute(node : Node, output : Buffer) : Nil
       if node.op == Op::MatMul && node.dtype.f32?
         timed(node) { sgemm(node, own(output).memory.unsafe_slice_of(Float32)) }
