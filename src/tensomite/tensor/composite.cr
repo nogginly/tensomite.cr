@@ -199,6 +199,19 @@ module Tensomite
     # gradients), which keep no `[rows, positions]` array and skip keys outside
     # each band; they add in the composite's orders, so they have its bits.
     #
+    # *form* picks how a causal attention is computed: `Band`, the default, as
+    # above; `Composite`, as the composite under the band's mask; or `Flash`,
+    # FlashAttention-2, on a device that `Device#fuses_flash_attention?` for
+    # these widths, else as `Band`. Flash is one sweep of each band forward
+    # (`Op::FlashAttention`) and the band's query, key and value gradient ops
+    # backward, keeping as little as the band; its online softmax rounds
+    # differently, so it matches the composite within rounding, not bit for
+    # bit, and gives the same bits run after run.
+    #
+    # ```
+    # Tensor.attention(q, k, v, scale: 0.125, causal: true, form: :flash)
+    # ```
+    #
     # On a device that `Device#fuses_attention?`, with `F32` data, at most
     # `ATTENTION_ROWS` rows per head, `ATTENTION_POSITIONS` positions and
     # `ATTENTION_COLUMNS` value columns, as decoding has, it is one op
@@ -207,12 +220,13 @@ module Tensomite
     # composite's bits. Otherwise it is the composite: a matmul, a fused
     # softmax and a matmul.
     def self.attention(q : Tensor, k : Tensor, v : Tensor, *, scale : Number, mask : Tensor? = nil,
-                       causal : Bool = false, window : Int32? = nil, group : Int32 = 1) : Tensor
+                       causal : Bool = false, window : Int32? = nil, group : Int32 = 1, form : AttentionForm? = nil) : Tensor
       if causal
         raise ArgumentError.new("attention takes a mask or causal, not both") if mask
-        return band_attention(q, k, v, scale.to_f32, window, group)
+        return band_attention(q, k, v, scale.to_f32, window, group, form || AttentionForm::Band)
       end
       raise ArgumentError.new("a window needs causal attention") if window
+      raise ArgumentError.new("a form needs causal attention") if form
       if attention_fusable?(q, k, v, mask)
         q.check_compatible("attention", mask ? [k, v, mask] : [k, v])
         scores = q.shape[0...-1] + [k.shape[-2]]
@@ -223,18 +237,21 @@ module Tensomite
       q.matmul(k.transpose).softmax(scale: scale, mask: mask).matmul(v)
     end
 
-    # Returns causal attention, as band ops where the device fuses them, else
-    # as `.attention` under the band's mask.
-    private def self.band_attention(q : Tensor, k : Tensor, v : Tensor, scale : Float32, window : Int32?, group : Int32) : Tensor
-      unless attention_shapes?(q, k, v) && group > 0 && q.shape[-2] % group == 0
-        raise ShapeError.new("attention of #{q.shape} against #{k.shape} and #{v.shape} in groups of #{group}")
-      end
+    # Returns causal attention in *form*: flash or band ops where the device
+    # fuses them, else `.attention` under the band's mask.
+    private def self.band_attention(q : Tensor, k : Tensor, v : Tensor, scale : Float32, window : Int32?, group : Int32,
+                                    form : AttentionForm) : Tensor
+      check_band(q, k, v, window, group)
       length, positions = q.shape[-2] // group, k.shape[-2]
-      raise ShapeError.new("#{length} queries need at least as many keys, not #{positions}") if positions < length
-      raise ArgumentError.new("window #{window} is negative") if window.try(&.negative?)
-      q.check_compatible("attention", [k, v])
       band = AttentionBand.new(length, window)
-      if q.device.fuses_band_attention?(q.shape[-1], v.shape[-1]) && {q, k, v}.all?(&.dtype.f32?) && positions > 0
+      fusable = {q, k, v}.all?(&.dtype.f32?) && positions > 0
+      width, out_width = q.shape[-1], v.shape[-1]
+      if form.flash? && fusable && q.device.fuses_flash_attention?(width, out_width)
+        packed = Tensor.lazy(Node.new(Op::FlashAttention, [q, k, v], q.shape[0...-1] + [out_width + 2], q.dtype, q.device,
+          scale: scale, band: band))
+        return packed.slice(-1, 0, out_width)
+      end
+      if !form.composite? && fusable && q.device.fuses_band_attention?(width, out_width)
         stats = Tensor.lazy(Node.new(Op::BandStats, [q, k], q.shape[0...-1] + [2], q.dtype, q.device, scale: scale, band: band))
         return Tensor.lazy(Node.new(Op::BandAttention, [q, k, v, stats], q.shape[0...-1] + [v.shape[-1]], q.dtype, q.device,
           scale: scale, band: band))
@@ -242,6 +259,18 @@ module Tensomite
       mask = causal_mask(length, positions, q.device, window: window)
       mask = mask.expand([group, length, positions]).reshape([group * length, positions]) if group > 1
       attention(q, k, v, scale: scale, mask: mask)
+    end
+
+    # Raises unless *q*, *k* and *v* make a causal attention in groups of
+    # *group* under *window*.
+    private def self.check_band(q : Tensor, k : Tensor, v : Tensor, window : Int32?, group : Int32) : Nil
+      unless attention_shapes?(q, k, v) && group > 0 && q.shape[-2] % group == 0
+        raise ShapeError.new("attention of #{q.shape} against #{k.shape} and #{v.shape} in groups of #{group}")
+      end
+      length, positions = q.shape[-2] // group, k.shape[-2]
+      raise ShapeError.new("#{length} queries need at least as many keys, not #{positions}") if positions < length
+      raise ArgumentError.new("window #{window} is negative") if window.try(&.negative?)
+      q.check_compatible("attention", [k, v])
     end
 
     # Returns the attention of packed queries *q*, `[tokens, heads, width]`,

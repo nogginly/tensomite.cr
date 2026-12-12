@@ -93,12 +93,13 @@ def band_qkv(device : Device, batch : Int32, heads : Int32, length : Int32, widt
 end
 
 # Returns the outputs and the gradients of q, k and v, as flat arrays, of
-# attention under *band*, fused when *causal* and as the composite with the
-# band's mask otherwise, for a loss of the output times fixed weights.
-def band_results(q : Tensor, k : Tensor, v : Tensor, causal : Bool, window : Int32? = nil, group : Int32 = 1) : Array(Array(Float32))
+# attention under *band*, in *form* when *causal* and as the composite with
+# the band's mask otherwise, for a loss of the output times fixed weights.
+def band_results(q : Tensor, k : Tensor, v : Tensor, causal : Bool, window : Int32? = nil, group : Int32 = 1,
+                 form : AttentionForm = AttentionForm::Band) : Array(Array(Float32))
   scale = 1 / Math.sqrt(q.shape[-1])
   output = if causal
-             Tensor.attention(q, k, v, scale: scale, causal: true, window: window, group: group)
+             Tensor.attention(q, k, v, scale: scale, causal: true, window: window, group: group, form: form)
            else
              length = q.shape[-2] // group
              mask = Tensor.causal_mask(length, k.shape[-2], q.device, window: window)
@@ -108,4 +109,15 @@ def band_results(q : Tensor, k : Tensor, v : Tensor, causal : Bool, window : Int
   weights = Tensor.from(random_values(output.size, 99), output.shape, q.device)
   grads = Tensomite.grad((output * weights).sum, [q, k, v])
   [output.to_a(Float32)] + grads.map(&.to_a(Float32))
+end
+
+# Checks that each of *actual* is within *tolerance* of the largest magnitude
+# in its counterpart in *expected*, element by element.
+def within_rounding(actual : Array(Array(Float32)), expected : Array(Array(Float32)), tolerance = 1e-5) : Nil
+  actual.size.should eq expected.size
+  actual.zip(expected) do |got, want|
+    got.size.should eq want.size
+    bound = tolerance * want.max_of(&.abs)
+    got.zip(want) { |a, e| (a - e).abs.should be <= bound }
+  end
 end
