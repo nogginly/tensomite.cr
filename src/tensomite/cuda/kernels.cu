@@ -76,7 +76,16 @@ struct f16 { unsigned short bits; };
 
 __device__ float element(const float* p, int i) { return p[i]; }
 __device__ float element(const bf16* p, int i) { return bits_to_float(unsigned(p[i].bits) << 16); }
-__device__ float element(const f16* p, int i) { return half_to_float(p[i].bits); }
+// Reads a half with the hardware conversion under NVRTC, which is exact.
+__device__ float element(const f16* p, int i) {
+#ifdef __CUDACC_RTC__
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(p[i].bits));
+    return x;
+#else
+    return half_to_float(p[i].bits);
+#endif
+}
 
 // Returns x rounded to the nearest bfloat16, ties to even; a NaN stays a NaN.
 __device__ bf16 to_bf16(float x) {
