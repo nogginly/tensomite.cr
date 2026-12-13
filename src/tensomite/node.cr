@@ -25,6 +25,9 @@ module Tensomite
     Max
     # Row-major copy of one source.
     Copy
+    # Source 0 converted elementwise to the node's dtype, rounded to nearest,
+    # ties to even. Converts between `F32`, `BF16` and `F16`.
+    Convert
     # All sources joined along `Node#axis`, in order.
     Cat
     # Rows of source 0, a 2-D table, selected by the `I32` indices in source 1.
@@ -227,7 +230,9 @@ module Tensomite
     #
     # Raises `DTypeError` when the result is in a block format, which no op
     # makes, or when a source is, except `BlockMatMul`'s weight and `Gather`'s
-    # table (Decision N).
+    # table (Decision N); and when an op other than those that only move
+    # elements (`Convert`, `Copy`, `Cat`, `Gather`, `Write`, `WriteRows`)
+    # makes or reads `BF16` or `F16` values.
     def initialize(@op : Op, @srcs : Array(Tensor), @shape, @dtype, @device, @axis = nil, @source_view = nil, @kernel = nil, @epsilon = nil, @scale = nil, @dropout = nil, @ignore = nil, @band = nil)
       raise DTypeError.new("#{op} cannot make #{dtype} tensors") if dtype.block?
       srcs.each_with_index do |src, i|
@@ -236,7 +241,14 @@ module Tensomite
         next if i == 0 && op == Op::Gather
         raise DTypeError.new("#{op} cannot read #{src.dtype} tensors")
       end
+      unless MOVES_ONLY.includes?(op)
+        if half = ([dtype] + srcs.map(&.dtype)).find(&.float16?)
+          raise DTypeError.new("#{op} does not compute #{half} values; convert them with `to(DType::F32)`")
+        end
+      end
     end
+
+    private MOVES_ONLY = {Op::Convert, Op::Copy, Op::Cat, Op::Gather, Op::Write, Op::WriteRows}
 
     # Returns true when a source is in a block format.
     def reads_blocks? : Bool
@@ -244,10 +256,10 @@ module Tensomite
     end
 
     # Returns true when a GPU kernel may compute this node: an `F32` result,
-    # no source in a block format, and no source of more than *max_dims*
-    # dimensions. Others run on the host.
+    # no source in a block format or a 16-bit float, and no source of more
+    # than *max_dims* dimensions. Others run on the host.
     def gpu_eligible?(max_dims : Int32) : Bool
-      dtype.f32? && srcs.none?(&.dtype.block?) && srcs.all? { |src| src.ndim <= max_dims }
+      dtype.f32? && srcs.none? { |src| src.dtype.block? || src.dtype.float16? } && srcs.all? { |src| src.ndim <= max_dims }
     end
 
     # Returns the options of a `Softmax` or `SoftmaxGrad` node as the GPU kernels

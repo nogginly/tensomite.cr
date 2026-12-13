@@ -199,6 +199,8 @@ module Tensomite
       in .q8_0? then Kind::Q8_0
       in .q4_0? then Kind::Q4_0
       in .q4_1? then Kind::Q4_1
+      in .bf16? then Kind::BF16
+      in .f16?  then Kind::F16
       in .i32?  then nil
       end
     end

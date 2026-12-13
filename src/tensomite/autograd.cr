@@ -118,7 +118,8 @@ module Tensomite
       in Op::Max
         mask = a.greater_equal(spread(result, a.shape, node.axis))
         [spread(g, a.shape, node.axis) * mask / spread(mask.sum(node.axis), a.shape, node.axis)] of Tensor?
-      in Op::Copy then [g] of Tensor?
+      in Op::Copy    then [g] of Tensor?
+      in Op::Convert then [g.to(a.dtype)] of Tensor?
       in Op::Cat
         axis = node.axis || raise Error.new("cat needs an axis")
         start = 0

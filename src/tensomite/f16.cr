@@ -1,7 +1,7 @@
 module Tensomite
   # An IEEE 754 half-precision number: 5 bits of exponent and 10 of fraction,
   # as GGUF files store weights and quantised blocks store their scales.
-  # tensomite computes in `Float32`, so it only converts, both ways.
+  # A tensor holds it as `DType::F16` (see `Tensor#to`).
   #
   # ```
   # F16.new(1.0_f32).bits        # => 0x3c00
@@ -16,6 +16,11 @@ module Tensomite
     end
 
     private def initialize(@bits : UInt16)
+    end
+
+    # Returns positive zero.
+    def self.zero : F16
+      new(0_u16)
     end
 
     # Returns *value* rounded to the nearest half, ties to even. Values beyond
