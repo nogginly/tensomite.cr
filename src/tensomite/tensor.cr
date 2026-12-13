@@ -49,6 +49,7 @@ module Tensomite
       in .i32?
         raise DTypeError.new("#{value} is not an integer") unless value.to_i32 == value
         from([value.to_i32], [] of Int32, device)
+      in .bf16?, .f16? then scalar(value, DType::F32, device).to(dtype)
       in .q8_0?, .q4_0?, .q4_1?
         raise DTypeError.new("cannot make a #{dtype} scalar; quantize an F32 tensor instead")
       end
@@ -59,6 +60,8 @@ module Tensomite
       case dtype
       in .f32? then from(Array.new(shape.product(1), value.to_f32), shape, device)
       in .i32? then from(Array.new(shape.product(1), value.to_i32), shape, device)
+      in .bf16?, .f16?
+        full(shape, value, DType::F32, device).to(dtype).realize
       in .q8_0?, .q4_0?, .q4_1?
         full(shape, value, DType::F32, device).quantize(dtype)
       end
@@ -204,6 +207,24 @@ module Tensomite
       buffer = device.alloc(dtype.bytes_for(src.size))
       device.upload(buffer, src.host_memory[0, buffer.bytesize])
       Tensor.new(Node.new(buffer, shape, dtype, device), View.contiguous(shape))
+    end
+
+    # Returns this tensor's elements converted to *dtype*, rounded to nearest,
+    # ties to even, or `self` when it is already in *dtype*. Converts between
+    # `F32`, `BF16` and `F16`, and its gradient converts back.
+    #
+    # ```
+    # x = Tensor.from([1.0_f32, 1.00390625_f32], [2])
+    # x.to(DType::BF16).to(DType::F32).to_a(Float32) # => [1.0, 1.0]
+    # ```
+    #
+    # Raises `DTypeError` for any other pair of dtypes.
+    def to(dtype : DType) : Tensor
+      return self if dtype == self.dtype
+      unless {self.dtype, dtype}.all? { |type| type.f32? || type.float16? }
+        raise DTypeError.new("cannot convert #{self.dtype} to #{dtype}")
+      end
+      Tensor.lazy(Node.new(Op::Convert, [self], shape, dtype, device))
     end
 
     protected def self.lazy(node : Node) : Tensor

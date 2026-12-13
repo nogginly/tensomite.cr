@@ -5,12 +5,17 @@ module Tensomite
   # consecutive elements of a row is stored as integers sharing an `F16` scale
   # (and, for `Q4_1`, an `F16` minimum). Tensors in them are leaves, read from
   # files or made by `Tensor#quantize` (Decision N).
+  #
+  # `BF16` and `F16` are 16-bit floats (see `BF16` and `F16`), stored and
+  # converted to and from `F32` with `Tensor#to`; ops that compute need `F32`.
   enum DType
     F32
     I32
     Q8_0
     Q4_0
     Q4_1
+    BF16
+    F16
 
     # Returns the number of bytes that hold *count* elements.
     #
@@ -22,7 +27,8 @@ module Tensomite
     def bytes_for(count : Int) : Index
       count = count.to_i64
       case self
-      in F32, I32 then count * 4
+      in F32, I32  then count * 4
+      in BF16, F16 then count * 2
       in Q8_0, Q4_0, Q4_1
         raise ShapeError.new("#{count} elements are not whole blocks of #{DType.block_size} for #{self}") unless count % DType.block_size == 0
         count // DType.block_size * block_bytes
@@ -38,10 +44,10 @@ module Tensomite
     # its 32 quantised elements.
     def block_bytes : Int32
       case self
-      in Q8_0     then 2 + 32
-      in Q4_0     then 2 + 16
-      in Q4_1     then 4 + 16
-      in F32, I32 then raise DTypeError.new("#{self} is not a block format")
+      in Q8_0                then 2 + 32
+      in Q4_0                then 2 + 16
+      in Q4_1                then 4 + 16
+      in F32, I32, BF16, F16 then raise DTypeError.new("#{self} is not a block format")
       end
     end
 
@@ -56,6 +62,11 @@ module Tensomite
       f32?
     end
 
+    # Returns true for the 16-bit floats, `BF16` and `F16`.
+    def float16? : Bool
+      bf16? || f16?
+    end
+
     # Returns the `DType` matching a Crystal type, e.g. `DType.of(Float32) # => DType::F32`.
     def self.of(type : Float32.class) : DType
       F32
@@ -64,6 +75,16 @@ module Tensomite
     # :ditto:
     def self.of(type : Int32.class) : DType
       I32
+    end
+
+    # :ditto:
+    def self.of(type : Tensomite::BF16.class) : DType
+      BF16
+    end
+
+    # :ditto:
+    def self.of(type : Tensomite::F16.class) : DType
+      F16
     end
   end
 end

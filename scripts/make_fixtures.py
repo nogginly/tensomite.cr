@@ -8,6 +8,7 @@
     python scripts/make_fixtures.py tiny_gguf           # spec/fixtures/tiny_llama/*.gguf
     python scripts/make_fixtures.py quant               # spec/fixtures/quant/
     python scripts/make_fixtures.py tiktoken            # spec/fixtures/tiktoken/
+    python scripts/make_fixtures.py rounding            # spec/fixtures/rounding/
 
 `tokenizer` needs only `tokenizers`: it trains a small byte-level BPE with
 SmolLM2's pre-tokeniser (digits split, then GPT-2's pattern) and ChatML's
@@ -24,6 +25,10 @@ as llama.cpp's converter does, with each head's query and key rows reordered.
 it trains a small BPE with tiktoken's reference trainer and the GPT-4-style
 split pattern autoresearch uses, adds four reserved special tokens, converts
 it with scripts/tiktoken_to_json.py, and records the ids tiktoken gives.
+`rounding` needs `numpy` and `ml_dtypes`, whose float16 and bfloat16 round
+to nearest, ties to even, as PyTorch's do: it records the bits each gives
+for F32 values chosen at ties, subnormals and overflow, and for random bit
+patterns.
 `tiny_llama` builds a randomly initialised 2-layer Llama, with grouped queries
 and an untied head, over `tokenizer`'s vocabulary, and records its logits.
 
@@ -397,6 +402,34 @@ def quant():
     (out / "expected.json").write_text(json.dumps(expected))
 
 
+def rounding():
+    import ml_dtypes
+    import numpy as np
+
+    out = FIXTURES / "rounding"
+    out.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(0)
+    chosen = [
+        0.0, -0.0, 1.0, -2.5, np.inf, -np.inf,
+        1 + 2**-8, 1 + 3 * 2**-8, 1 + 2**-8 + 2**-20, 1 + 2**-8 - 2**-20,
+        1 + 2**-11, 1 + 3 * 2**-11, 1 + 2**-11 + 2**-20,
+        65504.0, 65519.0, 65520.0, -65520.0, 1e10,
+        2**-14, 2**-14 - 2**-24, 2**-24, 2**-25, 3 * 2**-25, 2**-26, -(2**-25) * 1.5,
+        float(np.finfo(np.float32).max), float(np.finfo(np.float32).tiny), 2**-149, 2**-133,
+    ]
+    values = np.array(chosen, dtype=np.float32)
+    scaled = (rng.normal(0, 1, 1000) * 10.0 ** rng.uniform(-9, 6, 1000)).astype(np.float32)
+    random_bits = rng.integers(0, 2**32, 1000, dtype=np.uint64).astype(np.uint32).view(np.float32)
+    values = np.concatenate([values, scaled, random_bits[~np.isnan(random_bits)]])
+    expected = {
+        "f32": values.view(np.uint32).tolist(),
+        "bf16": values.astype(ml_dtypes.bfloat16).view(np.uint16).tolist(),
+    }
+    with np.errstate(over="ignore"):
+        expected["f16"] = values.astype(np.float16).view(np.uint16).tolist()
+    (out / "expected.json").write_text(json.dumps(expected))
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["tiny"]:
         tiny()
@@ -414,5 +447,7 @@ if __name__ == "__main__":
         quant()
     elif sys.argv[1:2] == ["tiktoken"]:
         tiktoken_fixture()
+    elif sys.argv[1:2] == ["rounding"]:
+        rounding()
     else:
         sys.exit(__doc__)

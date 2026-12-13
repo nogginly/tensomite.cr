@@ -1,7 +1,7 @@
 module Tensomite
   # A bfloat16 number: the top 16 bits of a `Float32`, with the same exponent
   # range and 8 bits of precision. Most small instruct models ship their weights
-  # in it. tensomite computes in `Float32`, so it only converts, both ways.
+  # in it. A tensor holds it as `DType::BF16` (see `Tensor#to`).
   #
   # ```
   # BF16.new(1.0_f32).bits        # => 0x3f80
@@ -16,6 +16,11 @@ module Tensomite
     end
 
     private def initialize(@bits : UInt16)
+    end
+
+    # Returns positive zero.
+    def self.zero : BF16
+      new(0_u16)
     end
 
     # Returns *value* rounded to the nearest bfloat16, ties to even, as PyTorch

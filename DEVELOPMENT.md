@@ -224,7 +224,7 @@ flowchart LR
 
 1. **Add the member to `DType`** and its `bytes_for`. A block format returns the bytes for whole blocks, and follows Decision N's rules: block tensors are leaves only, sliced by whole rows, and read only by `BlockMatMul` (as the weight) and `Gather` (as the table).
 2. **Add a `DType.of` overload** for the Crystal type.
-3. **Add a dispatch branch** to each device's `execute(node, output)`.
+3. **Add a dispatch branch** to each device's `execute(node, output)`, and a conversion to `Convert` if it is a float type. `BF16` and `F16` run only the ops that move elements, which `Node` checks; the host runs them as `UInt16`.
 4. **Add specs** that run existing ops in the new dtype.
 
 ### Adding a device

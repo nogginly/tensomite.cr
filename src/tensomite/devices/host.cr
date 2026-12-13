@@ -79,9 +79,11 @@ module Tensomite
 
     def execute(node : Node, output : Buffer) : Nil
       timed(node) do
+        next convert(node, output) if node.op == Op::Convert
         case node.dtype
-        in .f32? then execute(Float32, node, output)
-        in .i32? then execute(Int32, node, output)
+        in .f32?         then execute(Float32, node, output)
+        in .i32?         then execute(Int32, node, output)
+        in .bf16?, .f16? then execute(UInt16, node, output)
         in .q8_0?, .q4_0?, .q4_1?
           raise DTypeError.new("no op computes #{node.dtype} values")
         end
@@ -137,6 +139,7 @@ module Tensomite
       in Op::Sum          then reduce(T, node, dst, T.zero) { |acc, x| acc + x }
       in Op::Max          then reduce(T, node, dst, nil) { |acc, x| x > acc ? x : acc }
       in Op::Copy         then copy(T, node, dst)
+      in Op::Convert      then raise Error.new("convert runs through #convert")
       in Op::Cat          then cat(T, node, dst)
       in Op::Write        then copy_into(T, node.srcs.last, node.source_view || raise(Error.new("write needs a region")), dst)
       in Op::WriteRows    then write_rows(T, node, dst)
@@ -269,6 +272,40 @@ module Tensomite
 
     private def copy(type : T.class, node : Node, dst : Slice(T)) : Nil forall T
       unary(T, node, dst) { |x| x }
+    end
+
+    # Converts each element of a `Convert` node's source to the node's dtype.
+    # Between `BF16` and `F16`, it goes through `Float32`, which holds both
+    # exactly, so it rounds once.
+    private def convert(node : Node, output : Buffer) : Nil
+      from, to = node.srcs.first.dtype, node.dtype
+      case {from, to}
+      when {DType::F32, DType::BF16} then convert(Float32, UInt16, node, output) { |x| BF16.new(x).bits }
+      when {DType::F32, DType::F16}  then convert(Float32, UInt16, node, output) { |x| F16.new(x).bits }
+      when {DType::BF16, DType::F32} then convert(UInt16, Float32, node, output) { |x| BF16.from_bits(x).to_f32 }
+      when {DType::F16, DType::F32}  then convert(UInt16, Float32, node, output) { |x| F16.from_bits(x).to_f32 }
+      when {DType::BF16, DType::F16} then convert(UInt16, UInt16, node, output) { |x| F16.new(BF16.from_bits(x).to_f32).bits }
+      when {DType::F16, DType::BF16} then convert(UInt16, UInt16, node, output) { |x| BF16.new(F16.from_bits(x).to_f32).bits }
+      else                                raise DTypeError.new("cannot convert #{from} to #{to}")
+      end
+    end
+
+    # Applies the block to each element of the source, of type *S*, writing
+    # type *D*, walking in runs as `#unary` does.
+    private def convert(s : S.class, d : D.class, node : Node, output : Buffer, & : S -> D) : Nil forall S, D
+      dst = elements(D, output)
+      return if dst.empty?
+      src = node.srcs.first
+      xs = elements(S, src)
+      run = View.run_length(dst.size, {src.view})
+      stride = src.view.run_stride
+      (dst.size // run).times do |run_index|
+        base = run_index * run
+        pos = src.view.offset_of(base)
+        HostDevice.check_run(pos, run, stride, xs.size) { describe(node) }
+        input, out = xs.to_unsafe + pos, dst.to_unsafe + base
+        run.times { |j| out[j] = yield input[j * stride] }
+      end
     end
 
     # Adds each source element into the output position the inverted view reads it
