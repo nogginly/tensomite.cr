@@ -201,16 +201,19 @@ module Finetune
 
     # Writes the weights to *dir* with the pretrained model's tokeniser files and
     # config, as a directory `apps/server` serves; with `Settings#quantize`,
-    # also `model.gguf`, a quantised copy, which the server prefers. The model
-    # being trained stays as it is: the copy is read back from the file just
-    # written and quantised on the host.
+    # also `model.gguf`, a quantised copy, which the server prefers. Its
+    # matrices take that format and its embeddings `Q8_0`: GPT-2's token table
+    # is also its output head, and at 4 bits it ruins the model. The model being
+    # trained stays as it is: the copy is read back from the file just written
+    # and quantised on the host.
     def export(dir : String) : Nil
       Dir.mkdir_p(dir)
       weights = File.join(dir, "model.safetensors")
       model.save(weights)
       if format = settings.quantize
         copy = Tensomite::GPT2.load(weights, heads: model.config.heads)
-        copy.quantize(Tensomite::DType.parse(format), embeddings: true).save_gguf(File.join(dir, "model.gguf"))
+        copy.modules.each { |_, part| part.quantize(Tensomite::DType::Q8_0) if part.is_a?(Tensomite::Embedding) }
+        copy.quantize(Tensomite::DType.parse(format)).save_gguf(File.join(dir, "model.gguf"))
       end
       %w[vocab.json merges.txt config.json].each do |name|
         source = File.join(settings.model, name)

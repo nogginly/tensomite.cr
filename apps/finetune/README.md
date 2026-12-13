@@ -50,7 +50,16 @@ bin/release/finetune --out runs/mine --data my-text.txt --steps 2000 --quantize 
 bin/release/server --model runs/mine/best                # serves best/model.gguf
 ```
 
-At Q8_0 GPT-2's predictions stay close to F32's; Q4_0 is about a seventh of the size, at more cost to quality (see "Quantised models" in `GUIDE.md` to measure it with `bench/perplexity.cr`).
+The matrices take the format given and the embeddings `Q8_0`: GPT-2's token table is also its output head, and at 4 bits it ruins the model. Measured on GPT-2 small against its F32 predictions, on the last 8% of Tiny Shakespeare:
+
+`--quantize`                         |Size  |KL divergence from F32, nats/token
+-------------------------------------|------|----------------------------------
+none (F32)                           |548 MB|0                                 
+`Q8_0`                               |132 MB|0.001                             
+`Q4_0`                               |90 MB |0.128                             
+`Q4_0`, embeddings too (not exported)|      |3.31                              
+
+Q8_0 is close to free; Q4_0 costs noticeably more. `bench/perplexity.cr --reference` measures a model's own (see "Quantised models" in `GUIDE.md`).
 
 ## Resuming exactly
 
@@ -58,19 +67,19 @@ A checkpoint holds the weights, AdamW's `m` and `v`, and the step. The rest of w
 
 ## Settings
 
-Option                          |Default         |Meaning                                                                                
---------------------------------|----------------|---------------------------------------------------------------------------------------
-`--model`                       |`models/gpt2`   |the pretrained GPT-2; its heads come from its `config.json`                            
-`--data`                        |Tiny Shakespeare|the text to fine-tune on                                                               
-`--batch`, `--context`          |8, 256          |sequences per step, and tokens per sequence                                            
-`--steps`                       |1000            |training steps                                                                         
-`--lr`, `--min-lr`, `--warmup`  |1e-4, 1e-5, 50  |a linear warm-up to the peak, then a cosine decay to the minimum                       
-`--weight-decay`                |0.01            |AdamW's pull of the weights towards zero                                               
-`--dropout`                     |0.1             |the share of activations zeroed at each training step, as GPT-2 was trained; 0 for none
-`--eval-every`, `--eval-batches`|100, 8          |steps between validations, and batches in each                                         
-`--patience`                    |0               |validations without a new best before stopping; 0 never stops early                    
-`--prompt`                      |a newline       |what each validation's sample continues                                                
-`--quantize`                    |none            |also export `model.gguf` in this block format, `Q8_0`, `Q4_0` or `Q4_1`                
+Option                          |Default         |Meaning                                                                                                            
+--------------------------------|----------------|-------------------------------------------------------------------------------------------------------------------
+`--model`                       |`models/gpt2`   |the pretrained GPT-2; its heads come from its `config.json`                                                        
+`--data`                        |Tiny Shakespeare|the text to fine-tune on                                                                                           
+`--batch`, `--context`          |8, 256          |sequences per step, and tokens per sequence                                                                        
+`--steps`                       |1000            |training steps                                                                                                     
+`--lr`, `--min-lr`, `--warmup`  |1e-4, 1e-5, 50  |a linear warm-up to the peak, then a cosine decay to the minimum                                                   
+`--weight-decay`                |0.01            |AdamW's pull of the weights towards zero                                                                           
+`--dropout`                     |0.1             |the share of activations zeroed at each training step, as GPT-2 was trained; 0 for none                            
+`--eval-every`, `--eval-batches`|100, 8          |steps between validations, and batches in each                                                                     
+`--patience`                    |0               |validations without a new best before stopping; 0 never stops early                                                
+`--prompt`                      |a newline       |what each validation's sample continues                                                                            
+`--quantize`                    |none            |also export `model.gguf`, its matrices in this block format, `Q8_0`, `Q4_0` or `Q4_1`, and its embeddings in `Q8_0`
 
 **How long a run takes.** GPT-2 small at batch 8 × 256 trains at about 5,000 tokens/s on a GB10 and 2,700 on an M5 Pro, so a night is roughly 150M and 75M tokens. A small text is seen many times over: Tiny Shakespeare's 300K tokens would pass about 1,200 times in a night on the GB10. Set `--patience` so the run stops when validation stops improving, rather than memorising the text. On Tiny Shakespeare with GPT-2 small, the best validation loss came at step 200 without dropout and at step 500 with 0.1, which also kept validation loss nearly level for hundreds of steps after its best.
 

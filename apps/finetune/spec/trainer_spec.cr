@@ -129,4 +129,17 @@ describe Finetune::Trainer do
   ensure
     FileUtils.rm_rf(dir) if dir
   end
+
+  it "keeps the embeddings at Q8_0 when the matrices go to 4 bits" do
+    dir = workspace
+    run = File.join(dir, "run")
+    trainer = Finetune::Trainer.new(run, settings(dir).tap(&.quantize=("Q4_0")))
+    trainer.record(3.0)
+    quantised = GPT2.load(File.join(run, "best", "model.gguf"))
+    quantised.named_params["h.0.attn.c_attn.weight"].value.dtype.should eq DType::Q4_0
+    quantised.named_params["wte.weight"].value.dtype.should eq DType::Q8_0
+    quantised.named_params["wpe.weight"].value.dtype.should eq DType::Q8_0
+  ensure
+    FileUtils.rm_rf(dir) if dir
+  end
 end
