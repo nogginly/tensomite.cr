@@ -33,6 +33,91 @@ UNARY(tanh_f32, tanhf(x))
 UNARY(sqrt_f32, sqrtf(x))
 UNARY(copy_f32, x)
 
+// 16-bit floats, converted by hand as the host's `BF16` and `F16` convert
+// them, so that NVRTC needs no header and the stand-in driver runs the same
+// code. bf16 and f16 hold the bits; element() reads any operand as a float.
+
+__device__ float bits_to_float(unsigned int bits) {
+    union { unsigned int u; float f; } value;
+    value.u = bits;
+    return value.f;
+}
+
+__device__ unsigned int float_to_bits(float x) {
+    union { float f; unsigned int u; } value;
+    value.f = x;
+    return value.u;
+}
+
+// Returns the half with bits `h` as a float, exactly.
+__device__ float half_to_float(unsigned int h) {
+    unsigned int sign = (h & 0x8000u) << 16, exponent = (h >> 10) & 0x1fu, fraction = h & 0x3ffu;
+    if (exponent == 0) {
+        float magnitude = float(fraction) * 5.9604645e-8f;
+        return sign ? -magnitude : magnitude;
+    }
+    if (exponent == 31) return bits_to_float(sign | 0x7f800000u | (fraction << 13));
+    return bits_to_float(sign | ((exponent + 112) << 23) | (fraction << 13));
+}
+
+// Returns x rounded to the nearest half, ties to even, as a float.
+__device__ float round_to_half(float x) {
+    unsigned int word = float_to_bits(x);
+    unsigned int sign = (word >> 16) & 0x8000u, magnitude = word & 0x7fffffffu, h;
+    if (magnitude >= 0x7f800000u) h = sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u);
+    else if (magnitude >= 0x477ff000u) h = sign | 0x7c00u;
+    else if (magnitude < 0x38800000u) h = sign | (unsigned int)rintf(bits_to_float(magnitude) * 16777216.0f);
+    else h = sign | ((magnitude - 0x38000000u + 0xfffu + ((magnitude >> 13) & 1u)) >> 13);
+    return half_to_float(h);
+}
+
+struct bf16 { unsigned short bits; };
+struct f16 { unsigned short bits; };
+
+__device__ float element(const float* p, int i) { return p[i]; }
+__device__ float element(const bf16* p, int i) { return bits_to_float(unsigned(p[i].bits) << 16); }
+__device__ float element(const f16* p, int i) { return half_to_float(p[i].bits); }
+
+// Returns x rounded to the nearest bfloat16, ties to even; a NaN stays a NaN.
+__device__ bf16 to_bf16(float x) {
+    unsigned int word = float_to_bits(x);
+    bf16 out;
+    if ((word & 0x7fffffffu) > 0x7f800000u) out.bits = (unsigned short)((word >> 16) | 0x40u);
+    else out.bits = (unsigned short)((word + 0x7fffu + ((word >> 16) & 1u)) >> 16);
+    return out;
+}
+
+// Returns x rounded to the nearest half, ties to even.
+__device__ f16 to_f16(float x) {
+    unsigned int word = float_to_bits(x);
+    unsigned int sign = (word >> 16) & 0x8000u, magnitude = word & 0x7fffffffu;
+    f16 out;
+    if (magnitude >= 0x7f800000u) out.bits = (unsigned short)(sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    else if (magnitude >= 0x477ff000u) out.bits = (unsigned short)(sign | 0x7c00u);
+    else if (magnitude < 0x38800000u) out.bits = (unsigned short)(sign | (unsigned int)rintf(bits_to_float(magnitude) * 16777216.0f));
+    else out.bits = (unsigned short)(sign | ((magnitude - 0x38000000u + 0xfffu + ((magnitude >> 13) & 1u)) >> 13));
+    return out;
+}
+
+__device__ void store(float* p, int i, float x) { p[i] = x; }
+__device__ void store(bf16* p, int i, float x) { p[i] = to_bf16(x); }
+__device__ void store(f16* p, int i, float x) { p[i] = to_f16(x); }
+
+// Convert: element i of src, through its view, as the destination's type.
+template <typename S, typename D>
+__device__ void convert(const S* src, D* dst, const View& v, unsigned int n) {
+    unsigned int i = thread_index();
+    if (i >= n) return;
+    store(dst, i, element(src, offset_of(v, i)));
+}
+
+extern "C" __global__ void convert_f32_bf16(const float* src, bf16* dst, View v, unsigned int n) { convert(src, dst, v, n); }
+extern "C" __global__ void convert_f32_f16(const float* src, f16* dst, View v, unsigned int n) { convert(src, dst, v, n); }
+extern "C" __global__ void convert_bf16_f32(const bf16* src, float* dst, View v, unsigned int n) { convert(src, dst, v, n); }
+extern "C" __global__ void convert_f16_f32(const f16* src, float* dst, View v, unsigned int n) { convert(src, dst, v, n); }
+extern "C" __global__ void convert_bf16_f16(const bf16* src, f16* dst, View v, unsigned int n) { convert(src, dst, v, n); }
+extern "C" __global__ void convert_f16_bf16(const f16* src, bf16* dst, View v, unsigned int n) { convert(src, dst, v, n); }
+
 // The hash dropout masks are drawn from: two rounds of lowbias32 in wrapping
 // 32-bit arithmetic, as Tensomite.dropout_hash computes it on the host.
 __device__ unsigned int lowbias32(unsigned int x) {
@@ -62,10 +147,28 @@ extern "C" __global__ void copy_into_f32(const float* src, float* dst, View vs, 
     dst[offset_of(vd, i)] = src[offset_of(vs, i)];
 }
 
+// copy_into_f32 for 16-bit elements, moved as their bits.
+extern "C" __global__ void copy_into_u16(const unsigned short* src, unsigned short* dst, View vs, View vd, unsigned int n) {
+    unsigned int i = thread_index();
+    if (i >= n) return;
+    dst[offset_of(vd, i)] = src[offset_of(vs, i)];
+}
+
 // WriteRows: element i of src, [tokens, heads, width], into dst, [rows, heads,
 // capacity, width], at its token's row and position, slot / capacity and slot
 // % capacity.
 extern "C" __global__ void write_rows_f32(const float* src, const int* slots, float* dst, View vs, View vslots,
+                                          unsigned int heads, unsigned int capacity, unsigned int width, unsigned int n) {
+    unsigned int i = thread_index();
+    if (i >= n) return;
+    unsigned int token = i / (heads * width), head = (i / width) % heads, column = i % width;
+    unsigned int slot = (unsigned int)slots[offset_of(vslots, token)];
+    unsigned int row = slot / capacity, position = slot % capacity;
+    dst[((row * heads + head) * capacity + position) * width + column] = src[offset_of(vs, i)];
+}
+
+// write_rows_f32 for 16-bit elements, moved as their bits.
+extern "C" __global__ void write_rows_u16(const unsigned short* src, const int* slots, unsigned short* dst, View vs, View vslots,
                                           unsigned int heads, unsigned int capacity, unsigned int width, unsigned int n) {
     unsigned int i = thread_index();
     if (i >= n) return;
@@ -208,6 +311,20 @@ extern "C" __global__ void gather_f32(const float* table, const int* ids, float*
     if (id < 0 || id >= rows) {
         report(errors, id, rows);
         dst[i] = 0.0f;
+        return;
+    }
+    dst[i] = table[offset_of(vt, id * width + i % width)];
+}
+
+// gather_f32 for 16-bit elements, moved as their bits.
+extern "C" __global__ void gather_u16(const unsigned short* table, const int* ids, unsigned short* dst, int* errors,
+                                      View vt, View vi, unsigned int width, int rows, unsigned int n) {
+    unsigned int i = thread_index();
+    if (i >= n) return;
+    int id = ids[offset_of(vi, i / width)];
+    if (id < 0 || id >= rows) {
+        report(errors, id, rows);
+        dst[i] = 0;
         return;
     }
     dst[i] = table[offset_of(vt, id * width + i % width)];
@@ -433,9 +550,13 @@ extern "C" __global__ void unview_chunks_f32(const float* src, float* out, View 
 // Each batch matrix's start comes from offset_of once; rows, columns and k then
 // step by the views' last two strides. The product and the sum are separate
 // statements, and NVRTC runs with fused multiply-adds off, so each rounds.
-extern "C" __global__ void matmul_f32(const float* a, const float* b, float* dst, View va, View vb,
-                                      const float* bias, unsigned int m, unsigned int k, unsigned int n,
-                                      unsigned int total) {
+//
+// Operands of type T, float or a 16-bit float, are read as floats; the
+// _f32, _bf16 and _f16 kernels below are the same code for each.
+template <typename T>
+__device__ void matmul_serial(const T* a, const T* b, float* dst, const View& va, const View& vb,
+                              const float* bias, unsigned int m, unsigned int k, unsigned int n,
+                              unsigned int total) {
     unsigned int i = thread_index();
     if (i >= total) return;
     unsigned int col = i % n;
@@ -447,11 +568,21 @@ extern "C" __global__ void matmul_f32(const float* a, const float* b, float* dst
     int sb = stride_of(vb, vb.ndim - 2);
     float acc = 0.0f;
     for (unsigned int s = 0; s < k; s++) {
-        float product = a[pa + int(s) * sa] * b[pb + int(s) * sb];
+        float product = element(a, pa + int(s) * sa) * element(b, pb + int(s) * sb);
         acc = acc + product;
     }
     dst[i] = with_bias(acc, bias, col);
 }
+
+#define MATMUL_SERIAL(name, T)                                                                         \
+    extern "C" __global__ void name(const T* a, const T* b, float* dst, View va, View vb, const float* bias, \
+                                    unsigned int m, unsigned int k, unsigned int n, unsigned int total) { \
+        matmul_serial(a, b, dst, va, vb, bias, m, k, n, total);                                        \
+    }
+
+MATMUL_SERIAL(matmul_f32, float)
+MATMUL_SERIAL(matmul_bf16, bf16)
+MATMUL_SERIAL(matmul_f16, f16)
 
 // Split-K matrix products, for when one thread per output leaves the GPU idle, as
 // in a matrix-vector product.
@@ -465,12 +596,13 @@ extern "C" __global__ void matmul_f32(const float* a, const float* b, float* dst
 #define CHUNK 64
 
 // Returns the sum of chunk c of the dot product for one output, in index order.
-__device__ float chunk_sum(const float* a, const float* b, int pa, int pb, int sa, int sb,
+template <typename T>
+__device__ float chunk_sum(const T* a, const T* b, int pa, int pb, int sa, int sb,
                            unsigned int k, unsigned int c) {
     float acc = 0.0f;
     unsigned int stop = min(k, (c + 1) * CHUNK);
     for (unsigned int s = c * CHUNK; s < stop; s++) {
-        float product = a[pa + int(s) * sa] * b[pb + int(s) * sb];
+        float product = element(a, pa + int(s) * sa) * element(b, pb + int(s) * sb);
         acc = acc + product;
     }
     return acc;
@@ -480,9 +612,9 @@ __device__ float chunk_sum(const float* a, const float* b, int pa, int pb, int s
 // consecutive chunks, and the first thread adds them to the column's total in
 // chunk order. The total is therefore ((c0 + c1) + c2) + ..., whatever the
 // block size; extra chunks past k add exact zeros.
-extern "C" __global__ void matmul_split_f32(const float* a, const float* b, float* dst, View va, View vb,
-                                            const float* bias, unsigned int m, unsigned int k,
-                                            unsigned int n) {
+template <typename T>
+__device__ void matmul_split(const T* a, const T* b, float* dst, const View& va, const View& vb,
+                             const float* bias, unsigned int m, unsigned int k, unsigned int n) {
     __shared__ float partial[SLICES][COLS];
     unsigned int lane = threadIdx.x, slice = threadIdx.y;
     unsigned int col = blockIdx.x * COLS + lane;
@@ -507,6 +639,16 @@ extern "C" __global__ void matmul_split_f32(const float* a, const float* b, floa
     if (slice == 0 && live) dst[out_row * n + col] = with_bias(total, bias, col);
 }
 
+#define MATMUL_SPLIT(name, T)                                                                          \
+    extern "C" __global__ void name(const T* a, const T* b, float* dst, View va, View vb, const float* bias, \
+                                    unsigned int m, unsigned int k, unsigned int n) {                  \
+        matmul_split(a, b, dst, va, vb, bias, m, k, n);                                                \
+    }
+
+MATMUL_SPLIT(matmul_split_f32, float)
+MATMUL_SPLIT(matmul_split_bf16, bf16)
+MATMUL_SPLIT(matmul_split_f16, f16)
+
 // Two-pass matrix products, for products of few rows, as in decoding one token,
 // where split-K has too few blocks and reads a transposed b across its rows.
 //
@@ -523,8 +665,9 @@ extern "C" __global__ void matmul_split_f32(const float* a, const float* b, floa
 #define DECODE_COLS 128u
 #define DECODE_ROWS 16u
 
-extern "C" __global__ void matmul_chunks_f32(const float* a, const float* b, float* scratch, View va, View vb,
-                                             unsigned int m, unsigned int k, unsigned int n) {
+template <typename T>
+__device__ void matmul_chunks(const T* a, const T* b, float* scratch, const View& va, const View& vb,
+                              unsigned int m, unsigned int k, unsigned int n) {
     __shared__ float as[DECODE_ROWS * CHUNK];
     __shared__ float bs[CHUNK * (DECODE_COLS + 1)];
     unsigned int t = threadIdx.x, col0 = blockIdx.x * DECODE_COLS, c = blockIdx.y;
@@ -538,13 +681,13 @@ extern "C" __global__ void matmul_chunks_f32(const float* a, const float* b, flo
     int sb = stride_of(vb, vb.ndim - 2), cb = stride_of(vb, vb.ndim - 1);
     for (unsigned int e = t; e < rows * CHUNK; e += DECODE_COLS) {
         unsigned int r = e / CHUNK, s = e % CHUNK;
-        as[e] = s < width ? a[pa + int(row0 + r) * ra + int(k0 + s) * sa] : 0.0f;
+        as[e] = s < width ? element(a, pa + int(row0 + r) * ra + int(k0 + s) * sa) : 0.0f;
     }
     for (unsigned int e = t; e < CHUNK * DECODE_COLS; e += DECODE_COLS) {
         unsigned int s = cb == 1 ? e / DECODE_COLS : e % CHUNK;
         unsigned int col = cb == 1 ? e % DECODE_COLS : e / CHUNK;
         bool inside = col0 + col < n && s < width;
-        bs[s * (DECODE_COLS + 1) + col] = inside ? b[pb + int(k0 + s) * sb + int(col0 + col) * cb] : 0.0f;
+        bs[s * (DECODE_COLS + 1) + col] = inside ? element(b, pb + int(k0 + s) * sb + int(col0 + col) * cb) : 0.0f;
     }
     __syncthreads();
     unsigned int col = col0 + t;
@@ -559,6 +702,16 @@ extern "C" __global__ void matmul_chunks_f32(const float* a, const float* b, flo
         scratch[((batch * chunks + c) * m + row0 + r) * n + col] = acc;
     }
 }
+
+#define MATMUL_CHUNKS(name, T)                                                                         \
+    extern "C" __global__ void name(const T* a, const T* b, float* scratch, View va, View vb,          \
+                                    unsigned int m, unsigned int k, unsigned int n) {                  \
+        matmul_chunks(a, b, scratch, va, vb, m, k, n);                                                 \
+    }
+
+MATMUL_CHUNKS(matmul_chunks_f32, float)
+MATMUL_CHUNKS(matmul_chunks_bf16, bf16)
+MATMUL_CHUNKS(matmul_chunks_f16, f16)
 
 extern "C" __global__ void matmul_chunk_sums_f32(const float* scratch, float* dst, const float* bias,
                                                  unsigned int m, unsigned int k, unsigned int n, unsigned int total) {
@@ -586,8 +739,8 @@ extern "C" __global__ void matmul_chunk_sums_f32(const float* scratch, float* ds
 // chunk sums to its total in chunk order, never reading past k; it then adds the
 // exact zero split-K adds for chunks past k when their number is not a multiple
 // of SLICES, which turns a total of -0 into +0 as split-K does.
-template <unsigned int BM, unsigned int BN, unsigned int BK, unsigned int TM, unsigned int TN>
-__device__ void matmul_tiled(const float* a, const float* b, float* dst, const View& va, const View& vb,
+template <typename T, unsigned int BM, unsigned int BN, unsigned int BK, unsigned int TM, unsigned int TN>
+__device__ void matmul_tiled(const T* a, const T* b, float* dst, const View& va, const View& vb,
                              const float* bias, unsigned int m, unsigned int k, unsigned int n) {
     constexpr unsigned int TX = BN / TN, TY = BM / TM, THREADS = TX * TY;
     // a's tile is stored k-major and b's row-major, each row padded by one, so
@@ -616,13 +769,13 @@ __device__ void matmul_tiled(const float* a, const float* b, float* dst, const V
             unsigned int r = sa == 1 ? e / BK : e % BM;
             unsigned int s = sa == 1 ? e % BK : e / BM;
             bool inside = row0 + r < m && s < width;
-            as[s * (BM + 1) + r] = inside ? a[pa + int(row0 + r) * ra + int(k0 + s) * sa] : 0.0f;
+            as[s * (BM + 1) + r] = inside ? element(a, pa + int(row0 + r) * ra + int(k0 + s) * sa) : 0.0f;
         }
         for (unsigned int e = t; e < BK * BN; e += THREADS) {
             unsigned int s = cb == 1 ? e / BN : e % BK;
             unsigned int c = cb == 1 ? e % BN : e / BK;
             bool inside = col0 + c < n && s < width;
-            bs[s * (BN + 1) + c] = inside ? b[pb + int(k0 + s) * sb + int(col0 + c) * cb] : 0.0f;
+            bs[s * (BN + 1) + c] = inside ? element(b, pb + int(k0 + s) * sb + int(col0 + c) * cb) : 0.0f;
         }
         __syncthreads();
         for (unsigned int s = 0; s < width; s++) {
@@ -661,15 +814,21 @@ __device__ void matmul_tiled(const float* a, const float* b, float* dst, const V
     }
 }
 
-#define TILED(name, BM, BN, BK)                                                         \
-    extern "C" __global__ void name(const float* a, const float* b, float* dst, View va, View vb, \
+#define TILED(name, T, BM, BN, BK)                                                      \
+    extern "C" __global__ void name(const T* a, const T* b, float* dst, View va, View vb, \
                                     const float* bias, unsigned int m, unsigned int k, unsigned int n) { \
-        matmul_tiled<BM, BN, BK, 4, 4>(a, b, dst, va, vb, bias, m, k, n);                  \
+        matmul_tiled<T, BM, BN, BK, 4, 4>(a, b, dst, va, vb, bias, m, k, n);               \
     }
 
-TILED(matmul_tiled_32x32_f32, 32, 32, 64)
-TILED(matmul_tiled_64x64_f32, 64, 64, 32)
-TILED(matmul_tiled_32x64_f32, 32, 64, 32)
+TILED(matmul_tiled_32x32_f32, float, 32, 32, 64)
+TILED(matmul_tiled_64x64_f32, float, 64, 64, 32)
+TILED(matmul_tiled_32x64_f32, float, 32, 64, 32)
+TILED(matmul_tiled_32x32_bf16, bf16, 32, 32, 64)
+TILED(matmul_tiled_64x64_bf16, bf16, 64, 64, 32)
+TILED(matmul_tiled_32x64_bf16, bf16, 32, 64, 32)
+TILED(matmul_tiled_32x32_f16, f16, 32, 32, 64)
+TILED(matmul_tiled_64x64_f16, f16, 64, 64, 32)
+TILED(matmul_tiled_32x64_f16, f16, 32, 64, 32)
 
 // Tiled products in two passes, for when there are too few blocks of outputs to
 // fill the GPU, as in a weight's gradient, [m, k]·[k, n] with long k and small m
@@ -683,8 +842,8 @@ TILED(matmul_tiled_32x64_f32, 32, 64, 32)
 //
 // Bit-identical to matmul_tiled, and so to matmul_split_f32: the same chunk
 // sums, added in the same order, with the same exact zero add at the end.
-template <unsigned int BM, unsigned int BN, unsigned int BK, unsigned int TM, unsigned int TN>
-__device__ void matmul_tiled_chunks(const float* a, const float* b, float* scratch, const View& va, const View& vb,
+template <typename T, unsigned int BM, unsigned int BN, unsigned int BK, unsigned int TM, unsigned int TN>
+__device__ void matmul_tiled_chunks(const T* a, const T* b, float* scratch, const View& va, const View& vb,
                                     unsigned int m, unsigned int k, unsigned int n, unsigned int run) {
     constexpr unsigned int TX = BN / TN, TY = BM / TM, THREADS = TX * TY;
     __shared__ float as[BK * (BM + 1)];
@@ -708,13 +867,13 @@ __device__ void matmul_tiled_chunks(const float* a, const float* b, float* scrat
             unsigned int r = sa == 1 ? e / BK : e % BM;
             unsigned int s = sa == 1 ? e % BK : e / BM;
             bool inside = row0 + r < m && s < width;
-            as[s * (BM + 1) + r] = inside ? a[pa + int(row0 + r) * ra + int(k0 + s) * sa] : 0.0f;
+            as[s * (BM + 1) + r] = inside ? element(a, pa + int(row0 + r) * ra + int(k0 + s) * sa) : 0.0f;
         }
         for (unsigned int e = t; e < BK * BN; e += THREADS) {
             unsigned int s = cb == 1 ? e / BN : e % BK;
             unsigned int c = cb == 1 ? e % BN : e / BK;
             bool inside = col0 + c < n && s < width;
-            bs[s * (BN + 1) + c] = inside ? b[pb + int(k0 + s) * sb + int(col0 + c) * cb] : 0.0f;
+            bs[s * (BN + 1) + c] = inside ? element(b, pb + int(k0 + s) * sb + int(col0 + c) * cb) : 0.0f;
         }
         __syncthreads();
         for (unsigned int s = 0; s < width; s++) {
@@ -743,10 +902,15 @@ __device__ void matmul_tiled_chunks(const float* a, const float* b, float* scrat
     }
 }
 
-extern "C" __global__ void matmul_tiled_chunks_64x64_f32(const float* a, const float* b, float* scratch, View va, View vb,
-                                                         unsigned int m, unsigned int k, unsigned int n, unsigned int run) {
-    matmul_tiled_chunks<64, 64, 32, 4, 4>(a, b, scratch, va, vb, m, k, n, run);
-}
+#define TILED_CHUNKS(name, T)                                                                          \
+    extern "C" __global__ void name(const T* a, const T* b, float* scratch, View va, View vb,          \
+                                    unsigned int m, unsigned int k, unsigned int n, unsigned int run) { \
+        matmul_tiled_chunks<T, 64, 64, 32, 4, 4>(a, b, scratch, va, vb, m, k, n, run);                 \
+    }
+
+TILED_CHUNKS(matmul_tiled_chunks_64x64_f32, float)
+TILED_CHUNKS(matmul_tiled_chunks_64x64_bf16, bf16)
+TILED_CHUNKS(matmul_tiled_chunks_64x64_f16, f16)
 
 // Fused row ops: one block per row along the last axis. Each pass folds the
 // row's chunks of REDUCE_CHUNK at fixed offsets, a thread per chunk, and the
@@ -1751,42 +1915,7 @@ extern "C" __global__ void band_key_value_grad_f32(const float* q, const float* 
 // Block formats (Q8_0, Q4_0, Q4_1), as ggml stores them: per block of 32, an
 // F16 scale d (and for Q4_1 an F16 minimum m), then the quantised values. Each
 // kernel computes what the host's `Quant` computes, operation for operation.
-// Halves are converted by hand, as the host's `F16` does, so that NVRTC needs
-// no header and the stand-in driver runs the same code.
-
-__device__ float bits_to_float(unsigned int bits) {
-    union { unsigned int u; float f; } value;
-    value.u = bits;
-    return value.f;
-}
-
-__device__ unsigned int float_to_bits(float x) {
-    union { float f; unsigned int u; } value;
-    value.f = x;
-    return value.u;
-}
-
-// Returns the half with bits `h` as a float, exactly.
-__device__ float half_to_float(unsigned int h) {
-    unsigned int sign = (h & 0x8000u) << 16, exponent = (h >> 10) & 0x1fu, fraction = h & 0x3ffu;
-    if (exponent == 0) {
-        float magnitude = float(fraction) * 5.9604645e-8f;
-        return sign ? -magnitude : magnitude;
-    }
-    if (exponent == 31) return bits_to_float(sign | 0x7f800000u | (fraction << 13));
-    return bits_to_float(sign | ((exponent + 112) << 23) | (fraction << 13));
-}
-
-// Returns x rounded to the nearest half, ties to even, as a float.
-__device__ float round_to_half(float x) {
-    unsigned int word = float_to_bits(x);
-    unsigned int sign = (word >> 16) & 0x8000u, magnitude = word & 0x7fffffffu, h;
-    if (magnitude >= 0x7f800000u) h = sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u);
-    else if (magnitude >= 0x477ff000u) h = sign | 0x7c00u;
-    else if (magnitude < 0x38800000u) h = sign | (unsigned int)rintf(bits_to_float(magnitude) * 16777216.0f);
-    else h = sign | ((magnitude - 0x38000000u + 0xfffu + ((magnitude >> 13) & 1u)) >> 13);
-    return half_to_float(h);
-}
+// Halves are converted by the helpers under "16-bit floats".
 
 __device__ float block_half(const unsigned char* p) {
     return half_to_float(unsigned(p[0]) | unsigned(p[1]) << 8);
