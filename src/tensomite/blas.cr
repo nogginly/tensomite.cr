@@ -54,6 +54,10 @@ module Tensomite
       end
     end
 
+    protected def execute_f32(node : Node, output : Buffer) : Nil
+      node.op == Op::MatMul ? sgemm(node, own(output).memory.unsafe_slice_of(Float32)) : super
+    end
+
     # Computes each batch matrix with one `cblas_sgemm` call.
     #
     # 1. Describes each operand's batch matrix to BLAS as a pointer, a transpose

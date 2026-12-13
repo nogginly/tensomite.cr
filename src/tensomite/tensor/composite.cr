@@ -370,10 +370,10 @@ module Tensomite
       from(data, [rows, cols], device)
     end
 
-    # True when an op along *axis* can be fused: `F32` data, the last axis, and a
-    # row with at least one element.
+    # True when an op along *axis* can be fused: float data, the last axis, and
+    # a row with at least one element.
     private def fusable_row?(axis : Int32) : Bool
-      dtype.f32? && ndim > 0 && view.normalize_axis(axis) == ndim - 1 && shape[-1] > 0
+      dtype.float? && ndim > 0 && view.normalize_axis(axis) == ndim - 1 && shape[-1] > 0
     end
 
     private def row_op(op : Op) : Tensor

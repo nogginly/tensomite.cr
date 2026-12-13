@@ -87,7 +87,6 @@ module Tensomite
       first = inputs.first
       first.check_compatible("kernel #{kernel.name}", inputs)
       first.check_float("kernel #{kernel.name}")
-      raise DTypeError.new("kernel #{kernel.name} needs F32, not #{first.dtype}") unless first.dtype.f32?
       target = inputs.map(&.shape).reduce { |a, b| View.broadcast_shape(a, b) }
       Tensor.lazy(Node.new(Op::Kernel, inputs.map(&.expand(target)), target, first.dtype, first.device, kernel: kernel))
     end
@@ -120,7 +119,6 @@ module Tensomite
       raise ArgumentError.new("dropout rate #{rate} is not in [0, 1)") unless 0 <= rate < 1
       return self if rate == 0
       check_float("dropout")
-      raise DTypeError.new("dropout needs F32, not #{dtype}") unless dtype.f32?
       threshold = Math.min(rate * 4294967296.0, UInt32::MAX.to_f64).round.to_u32
       mask = DropoutMask.new((seed & 0xffffffff_u64).to_u32, (seed >> 32).to_u32, threshold)
       Tensor.lazy(Node.new(Op::Dropout, [self], shape, dtype, device, scale: (1 / (1 - rate)).to_f32, dropout: mask))
@@ -138,8 +136,8 @@ module Tensomite
     # Returns a scalar of *value* in this tensor's dtype on its device, shared
     # with every other use of the same value there in the current scope.
     private def scalar(value : Number) : Tensor
-      return Tensor.scalar(value, dtype, device) unless dtype.f32? || value.to_i64 == value
-      bits = dtype.f32? ? value.to_f32.unsafe_as(UInt32).to_i64 : value.to_i64
+      return Tensor.scalar(value, dtype, device) unless dtype.float? || value.to_i64 == value
+      bits = dtype.float? ? value.to_f32.unsafe_as(UInt32).to_i64 : value.to_i64
       key = {device.object_id, dtype, bits, Scope.current.try(&.object_id) || 0_u64}
       @@scalars[key]? || begin
         @@scalars.clear if @@scalars.size >= SCALARS

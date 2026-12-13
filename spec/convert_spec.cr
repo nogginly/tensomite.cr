@@ -73,13 +73,6 @@ describe "Tensor#to(dtype)" do
     end
   end
 
-  it "rejects arithmetic on 16-bit values when the op is called" do
-    x = Tensor.from([1.0_f32, 2.0_f32], [2]).to(DType::BF16)
-    expect_raises(DTypeError, /Add does not compute BF16 values/) { x + x }
-    expect_raises(DTypeError, /does not compute F16 values/) { x.to(DType::F16).sum }
-    expect_raises(DTypeError, /does not compute BF16 values/) { x.reshape([1, 2]).matmul(x.reshape([2, 1])) }
-  end
-
   it "rejects conversions other than among F32, BF16 and F16" do
     expect_raises(DTypeError, /cannot convert I32 to BF16/) { Tensor.from([1], [1]).to(DType::BF16) }
     expect_raises(DTypeError, /cannot convert F32 to Q8_0/) { Tensor.zeros([32]).to(DType::Q8_0) }
@@ -117,6 +110,6 @@ describe DType do
     DType::BF16.bytes_for(3).should eq 6
     DType::F16.float16?.should be_true
     DType::F32.float16?.should be_false
-    DType::BF16.float?.should be_false
+    DType::BF16.float?.should be_true
   end
 end
