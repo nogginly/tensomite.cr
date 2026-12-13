@@ -62,5 +62,5 @@ SHAPES.each do |name, (m, k, n)|
     w = random(device, [k, n], 99, dtype)
     time_products(x, w)
   end
-  puts "#{name}|" + times.map { |ms| "%.3f" % ms }.join("|") + "|%.2f×" % (times[0] / times[1])
+  puts "#{name}|" + times.map { |time| "%.3f" % time }.join("|") + "|%.2f×" % (times[0] / times[1])
 end
