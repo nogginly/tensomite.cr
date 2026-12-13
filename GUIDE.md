@@ -71,7 +71,7 @@ Tensor.from([1, 2, 3], [3]).dtype       # => Tensomite::DType::I32
 
 The dtype comes from the array's element type: `Float32` gives `F32`, and `Int32` gives `I32`. `to_a` takes the type you expect back, and raises `DTypeError` if it is the wrong one. Shape `[]` is a scalar, a tensor of one element.
 
-**16-bit floats.** `BF16` keeps `F32`'s range with 8 bits of precision; `F16` has 11 bits of precision and a range of ±65504. Each takes half the memory of `F32`. `to(dtype)` converts among the three, rounding to nearest with ties to even, as PyTorch does, and its gradient converts back. A 16-bit tensor can be copied, viewed, joined with `cat`, read by `gather` and saved; arithmetic on it raises `DTypeError` for now, so convert to `F32` first.
+**16-bit floats.** `BF16` keeps `F32`'s range with 8 bits of precision; `F16` has 11 bits of precision and a range of ±65504. Each takes half the memory of `F32`. `to(dtype)` converts among the three, rounding to nearest with ties to even, as PyTorch does, and its gradient converts back. Ops on 16-bit tensors compute in `F32` and round each result once: a matrix product or a sum adds in `F32`, so long sums do not stall as they would in 8 bits of precision. A number in arithmetic, as in `x * 0.1`, is rounded to the tensor's dtype first. Both operands of an op share a dtype; convert one with `to` to mix them. On GPUs, 16-bit ops run on the host for now.
 
 ```crystal
 x = Tensor.from([1.0_f32, 1.00390625_f32], [2])
@@ -620,7 +620,7 @@ All of them are subclasses of `Tensomite::Error`.
 
 ## Current limits
 
-- **Two dtypes to compute in:** `F32` and `I32`. `BF16` and `F16` tensors can be stored and converted but not computed with, and `F16` and `BF16` weights widen to `F32` as they load, which doubles their memory; quantised weights stay in their block formats, but only `linear` and `gather` read them, and gradients do not pass through them.
+- **16-bit floats compute on the host:** `BF16` and `F16` ops widen their sources to `F32` on the CPU, even on a GPU device. `F16` and `BF16` weights widen to `F32` as they load, which doubles their memory; quantised weights stay in their block formats, but only `linear` and `gather` read them, and gradients do not pass through them.
 - **Numbers go on the right** of an operator: `x * 2` works, `2 * x` does not.
 - **One device per operation.** Move tensors with `to` first.
 - **A tensor holds at most 2³¹ − 1 elements,** 8 GiB in `F32`, because element counts are `Int32`. Safetensors and GGUF files load and save tensors of any byte size within that, quantised ones included. `Tensor#bytes` returns `Bytes`, which stop at 2 GiB; `Tensor#memory` copies a tensor of any size into `Memory`, a pointer and a 64-bit size.

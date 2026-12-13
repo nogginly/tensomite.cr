@@ -80,6 +80,7 @@ module Tensomite
     def execute(node : Node, output : Buffer) : Nil
       timed(node) do
         next convert(node, output) if node.op == Op::Convert
+        next widened(node, output) if node.computes_float16?
         case node.dtype
         in .f32?         then execute(Float32, node, output)
         in .i32?         then execute(Int32, node, output)
@@ -272,6 +273,39 @@ module Tensomite
 
     private def copy(type : T.class, node : Node, dst : Slice(T)) : Nil forall T
       unary(T, node, dst) { |x| x }
+    end
+
+    # Computes a node that computes with 16-bit floats as its `F32` twin
+    # computes it, from its 16-bit sources widened exactly to `F32`, then
+    # rounds each result once to the node's dtype.
+    private def widened(node : Node, output : Buffer) : Nil
+      srcs = node.srcs.map { |src| src.dtype.float16? ? widen(src) : src }
+      return execute_f32(node.with(srcs, node.dtype), output) unless node.dtype.float16?
+      wide = HostBuffer.new(self, Memory.allocate(DType::F32.bytes_for(node.size)))
+      execute_f32(node.with(srcs, DType::F32), wide)
+      values, dst = elements(Float32, wide), elements(UInt16, output)
+      if node.dtype.bf16?
+        values.each_with_index { |x, i| dst[i] = BF16.new(x).bits }
+      else
+        values.each_with_index { |x, i| dst[i] = F16.new(x).bits }
+      end
+    end
+
+    # Computes *node*, whose sources and output are host buffers of this
+    # device and whose 16-bit sources are widened, with the `F32` kernels. A
+    # subclass with faster `F32` kernels for some ops overrides it.
+    protected def execute_f32(node : Node, output : Buffer) : Nil
+      execute(Float32, node, output)
+    end
+
+    # Returns *src* read from an `F32` copy of its node's buffer, through the same view.
+    private def widen(src : Tensor) : Tensor
+      node = src.node
+      wide = HostBuffer.new(self, Memory.allocate(DType::F32.bytes_for(node.size)))
+      values = elements(Float32, wide)
+      bytes = own(node.buffer!).memory[0, node.bytesize]
+      node.dtype.bf16? ? BF16.widen(bytes, values) : F16.widen(bytes, values)
+      Tensor.new(Node.new(wide, node.shape, DType::F32, self), src.view)
     end
 
     # Converts each element of a `Convert` node's source to the node's dtype.

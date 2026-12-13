@@ -154,6 +154,11 @@ module Tensomite
     def in_place? : Bool
       write? || write_rows?
     end
+
+    # Returns true for the ops that only move elements, without computing with them.
+    def moves? : Bool
+      copy? || cat? || gather? || write? || write_rows?
+    end
   end
 
   # Which elements a `Dropout` node keeps: element *i* is kept when
@@ -230,9 +235,7 @@ module Tensomite
     #
     # Raises `DTypeError` when the result is in a block format, which no op
     # makes, or when a source is, except `BlockMatMul`'s weight and `Gather`'s
-    # table (Decision N); and when an op other than those that only move
-    # elements (`Convert`, `Copy`, `Cat`, `Gather`, `Write`, `WriteRows`)
-    # makes or reads `BF16` or `F16` values.
+    # table (Decision N).
     def initialize(@op : Op, @srcs : Array(Tensor), @shape, @dtype, @device, @axis = nil, @source_view = nil, @kernel = nil, @epsilon = nil, @scale = nil, @dropout = nil, @ignore = nil, @band = nil)
       raise DTypeError.new("#{op} cannot make #{dtype} tensors") if dtype.block?
       srcs.each_with_index do |src, i|
@@ -241,14 +244,20 @@ module Tensomite
         next if i == 0 && op == Op::Gather
         raise DTypeError.new("#{op} cannot read #{src.dtype} tensors")
       end
-      unless MOVES_ONLY.includes?(op)
-        if half = ([dtype] + srcs.map(&.dtype)).find(&.float16?)
-          raise DTypeError.new("#{op} does not compute #{half} values; convert them with `to(DType::F32)`")
-        end
-      end
     end
 
-    private MOVES_ONLY = {Op::Convert, Op::Copy, Op::Cat, Op::Gather, Op::Write, Op::WriteRows}
+    # Returns a node computing this node's op, with its settings, from *srcs*
+    # into *dtype*.
+    def with(srcs : Array(Tensor), dtype : DType) : Node
+      Node.new(op || raise(Error.new("leaf nodes have no op")), srcs, shape, dtype, device, axis, source_view, kernel, epsilon, scale, dropout, ignore, band)
+    end
+
+    # Returns true when this node computes with `BF16` or `F16` values, rather
+    # than converting or only moving them.
+    def computes_float16? : Bool
+      return false if op.try { |kind| kind.convert? || kind.moves? }
+      dtype.float16? || srcs.any?(&.dtype.float16?)
+    end
 
     # Returns true when a source is in a block format.
     def reads_blocks? : Bool

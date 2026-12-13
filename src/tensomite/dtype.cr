@@ -6,8 +6,8 @@ module Tensomite
   # (and, for `Q4_1`, an `F16` minimum). Tensors in them are leaves, read from
   # files or made by `Tensor#quantize` (Decision N).
   #
-  # `BF16` and `F16` are 16-bit floats (see `BF16` and `F16`), stored and
-  # converted to and from `F32` with `Tensor#to`; ops that compute need `F32`.
+  # `BF16` and `F16` are 16-bit floats (see `BF16` and `F16`). Ops on them
+  # compute in `Float32` and round each result once, to nearest, ties to even.
   enum DType
     F32
     I32
@@ -59,7 +59,7 @@ module Tensomite
     # Returns true for floating-point types. Block formats are not: no op
     # computes in them.
     def float? : Bool
-      f32?
+      f32? || float16?
     end
 
     # Returns true for the 16-bit floats, `BF16` and `F16`.
