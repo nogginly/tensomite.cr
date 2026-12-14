@@ -39,3 +39,45 @@ static float with_bias(float out, device const float* bias, uint col, uint biase
 static int run_stride(constant View& v) {
     return v.ndim > 0 ? v.strides[v.ndim - 1] : 0;
 }
+
+// 16-bit floats, held as their bits: a bfloat16 is the top half of a float, and
+// an F16 is an IEEE half.
+struct bf16 { ushort bits; };
+struct f16 { ushort bits; };
+
+// Returns element i of p as a float, exactly.
+static float element(device const float* p, int i) { return p[i]; }
+static float element(device const bf16* p, int i) { return as_type<float>(uint(p[i].bits) << 16); }
+static float element(device const f16* p, int i) { return float(as_type<half>(p[i].bits)); }
+
+// Returns x rounded to the nearest bfloat16, ties to even; a NaN stays a NaN.
+static bf16 to_bf16(float x) {
+    uint word = as_type<uint>(x);
+    bf16 out;
+    if ((word & 0x7fffffffu) > 0x7f800000u) out.bits = ushort((word >> 16) | 0x40u);
+    else out.bits = ushort((word + 0x7fffu + ((word >> 16) & 1u)) >> 16);
+    return out;
+}
+
+// Returns x rounded to the nearest half, ties to even; a NaN becomes the quiet
+// NaN of its sign, as on the host.
+static f16 to_f16(float x) {
+    uint word = as_type<uint>(x);
+    uint sign = (word >> 16) & 0x8000u, magnitude = word & 0x7fffffffu;
+    f16 out;
+    if (magnitude >= 0x7f800000u) out.bits = ushort(sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    else if (magnitude >= 0x477ff000u) out.bits = ushort(sign | 0x7c00u);
+    else if (magnitude < 0x38800000u) out.bits = ushort(sign | uint(rint(as_type<float>(magnitude) * 16777216.0f)));
+    else out.bits = ushort(sign | ((magnitude - 0x38000000u + 0xfffu + ((magnitude >> 13) & 1u)) >> 13));
+    return out;
+}
+
+// Writes x, rounded to p's type, as element i of p.
+static void store(device float* p, uint i, float x) { p[i] = x; }
+static void store(device bf16* p, uint i, float x) { p[i] = to_bf16(x); }
+static void store(device f16* p, uint i, float x) { p[i] = to_f16(x); }
+
+// Instantiates the kernel template `instance` under the name `name`.
+#define INSTANCE(name, ...)                                                    \
+    typedef decltype(__VA_ARGS__) name##_t;                                    \
+    template [[host_name(#name)]] kernel name##_t __VA_ARGS__;

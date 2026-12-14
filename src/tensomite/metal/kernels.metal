@@ -66,36 +66,63 @@ kernel void dropout_f32(device const float* a [[buffer(0)]],
 }
 
 // Copies source element i into output position offset_of(vd, i): Copy into a
-// region of the output, as Cat does for each source.
-kernel void copy_into_f32(device const float* src [[buffer(0)]],
-                          device float* dst [[buffer(1)]],
-                          constant View& vs [[buffer(2)]],
-                          constant View& vd [[buffer(3)]],
-                          constant uint& n [[buffer(4)]],
-                          uint i [[thread_position_in_grid]]) {
+// region of the output, as Cat does for each source. 16-bit floats move as
+// their bits, ushort.
+template <typename T>
+kernel void copy_into(device const T* src [[buffer(0)]],
+                      device T* dst [[buffer(1)]],
+                      constant View& vs [[buffer(2)]],
+                      constant View& vd [[buffer(3)]],
+                      constant uint& n [[buffer(4)]],
+                      uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
     dst[offset_of(vd, i)] = src[offset_of(vs, i)];
 }
 
+INSTANCE(copy_into_f32, copy_into<float>)
+INSTANCE(copy_into_u16, copy_into<ushort>)
+
+// Element i of src, through vs, converted to dst's type: Convert.
+template <typename S, typename D>
+kernel void convert_elements(device const S* src [[buffer(0)]],
+                             device D* dst [[buffer(1)]],
+                             constant View& vs [[buffer(2)]],
+                             constant uint& n [[buffer(3)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    store(dst, i, element(src, offset_of(vs, i)));
+}
+
+INSTANCE(convert_f32_bf16, convert_elements<float, bf16>)
+INSTANCE(convert_f32_f16, convert_elements<float, f16>)
+INSTANCE(convert_bf16_f32, convert_elements<bf16, float>)
+INSTANCE(convert_f16_f32, convert_elements<f16, float>)
+INSTANCE(convert_bf16_f16, convert_elements<bf16, f16>)
+INSTANCE(convert_f16_bf16, convert_elements<f16, bf16>)
+
 // WriteRows: element i of src, [tokens, heads, width], into dst, [rows, heads,
 // capacity, width], at its token's row and position, slot / capacity and slot
 // % capacity.
-kernel void write_rows_f32(device const float* src [[buffer(0)]],
-                           device const int* slots [[buffer(1)]],
-                           device float* dst [[buffer(2)]],
-                           constant View& vs [[buffer(3)]],
-                           constant View& vslots [[buffer(4)]],
-                           constant uint& heads [[buffer(5)]],
-                           constant uint& capacity [[buffer(6)]],
-                           constant uint& width [[buffer(7)]],
-                           constant uint& n [[buffer(8)]],
-                           uint i [[thread_position_in_grid]]) {
+template <typename T>
+kernel void write_rows(device const T* src [[buffer(0)]],
+                       device const int* slots [[buffer(1)]],
+                       device T* dst [[buffer(2)]],
+                       constant View& vs [[buffer(3)]],
+                       constant View& vslots [[buffer(4)]],
+                       constant uint& heads [[buffer(5)]],
+                       constant uint& capacity [[buffer(6)]],
+                       constant uint& width [[buffer(7)]],
+                       constant uint& n [[buffer(8)]],
+                       uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
     uint token = i / (heads * width), head = (i / width) % heads, column = i % width;
     uint slot = uint(slots[offset_of(vslots, token)]);
     uint row = slot / capacity, position = slot % capacity;
     dst[((row * heads + head) * capacity + position) * width + column] = src[offset_of(vs, i)];
 }
+
+INSTANCE(write_rows_f32, write_rows<float>)
+INSTANCE(write_rows_u16, write_rows<ushort>)
 
 // Reductions fold each output's run of `run` consecutive logical indices of `v`.
 //
@@ -250,25 +277,29 @@ static void report(device atomic_int* errors, int id, int rows) {
 }
 
 // Output element i is column i % width of table row ids[i / width].
-kernel void gather_f32(device const float* table [[buffer(0)]],
-                       device const int* ids [[buffer(1)]],
-                       device float* dst [[buffer(2)]],
-                       device atomic_int* errors [[buffer(3)]],
-                       constant View& vt [[buffer(4)]],
-                       constant View& vi [[buffer(5)]],
-                       constant uint& width [[buffer(6)]],
-                       constant int& rows [[buffer(7)]],
-                       constant uint& n [[buffer(8)]],
-                       uint i [[thread_position_in_grid]]) {
+template <typename T>
+kernel void gather_rows(device const T* table [[buffer(0)]],
+                        device const int* ids [[buffer(1)]],
+                        device T* dst [[buffer(2)]],
+                        device atomic_int* errors [[buffer(3)]],
+                        constant View& vt [[buffer(4)]],
+                        constant View& vi [[buffer(5)]],
+                        constant uint& width [[buffer(6)]],
+                        constant int& rows [[buffer(7)]],
+                        constant uint& n [[buffer(8)]],
+                        uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
     int id = ids[offset_of(vi, i / width)];
     if (id < 0 || id >= rows) {
         report(errors, id, rows);
-        dst[i] = 0.0f;
+        dst[i] = T(0);
         return;
     }
     dst[i] = table[offset_of(vt, id * width + i % width)];
 }
+
+INSTANCE(gather_f32, gather_rows<float>)
+INSTANCE(gather_u16, gather_rows<ushort>)
 
 // Output element r is table[r, ids[r]], or 0 where ignoring and ids[r] is ignore.
 kernel void pick_f32(device const float* table [[buffer(0)]],
@@ -537,15 +568,16 @@ kernel void unview_chunks_f32(device const float* src [[buffer(0)]],
 // Each batch matrix's start comes from offset_of once; rows, columns and k then
 // step by the views' last two strides. The product and the sum are separate
 // statements, so the compiler cannot fuse them into one rounding.
-kernel void matmul_f32(device const float* a [[buffer(0)]],
-                       device const float* b [[buffer(1)]],
-                       device float* dst [[buffer(2)]],
-                       device const float* bias [[buffer(3)]],
-                       constant View& va [[buffer(4)]],
-                       constant View& vb [[buffer(5)]],
-                       constant uint* dims [[buffer(6)]],
-                       constant uint& total [[buffer(7)]],
-                       uint i [[thread_position_in_grid]]) {
+template <typename T>
+kernel void matmul_serial(device const T* a [[buffer(0)]],
+                          device const T* b [[buffer(1)]],
+                          device float* dst [[buffer(2)]],
+                          device const float* bias [[buffer(3)]],
+                          constant View& va [[buffer(4)]],
+                          constant View& vb [[buffer(5)]],
+                          constant uint* dims [[buffer(6)]],
+                          constant uint& total [[buffer(7)]],
+                          uint i [[thread_position_in_grid]]) {
     if (i >= total) return;
     uint m = dims[0], k = dims[1], n = dims[2];
     uint col = i % n;
@@ -557,11 +589,15 @@ kernel void matmul_f32(device const float* a [[buffer(0)]],
     int sb = vb.strides[vb.ndim - 2];
     float acc = 0.0f;
     for (uint s = 0; s < k; s++) {
-        float product = a[pa + int(s) * sa] * b[pb + int(s) * sb];
+        float product = element(a, pa + int(s) * sa) * element(b, pb + int(s) * sb);
         acc = acc + product;
     }
     dst[i] = with_bias(acc, bias, col, dims[3]);
 }
+
+INSTANCE(matmul_f32, matmul_serial<float>)
+INSTANCE(matmul_bf16, matmul_serial<bf16>)
+INSTANCE(matmul_f16, matmul_serial<f16>)
 
 // Split-K matrix products, for when one thread per output leaves the GPU idle, as
 // in a matrix-vector product.
@@ -575,12 +611,13 @@ kernel void matmul_f32(device const float* a [[buffer(0)]],
 #define CHUNK 64
 
 // Returns the sum of chunk c of the dot product for one output, in index order.
-static float chunk_sum(device const float* a, device const float* b, int pa, int pb,
+template <typename T>
+static float chunk_sum(device const T* a, device const T* b, int pa, int pb,
                        int sa, int sb, uint k, uint c) {
     float acc = 0.0f;
     uint stop = min(k, (c + 1) * CHUNK);
     for (uint s = c * CHUNK; s < stop; s++) {
-        float product = a[pa + int(s) * sa] * b[pb + int(s) * sb];
+        float product = element(a, pa + int(s) * sa) * element(b, pb + int(s) * sb);
         acc = acc + product;
     }
     return acc;
@@ -590,15 +627,16 @@ static float chunk_sum(device const float* a, device const float* b, int pa, int
 // consecutive chunks, and the first thread adds them to the column's total in
 // chunk order. The total is therefore ((c0 + c1) + c2) + ..., whatever the
 // threadgroup size; extra chunks past k add exact zeros.
-kernel void matmul_split_f32(device const float* a [[buffer(0)]],
-                             device const float* b [[buffer(1)]],
-                             device float* dst [[buffer(2)]],
-                             device const float* bias [[buffer(3)]],
-                             constant View& va [[buffer(4)]],
-                             constant View& vb [[buffer(5)]],
-                             constant uint* dims [[buffer(6)]],
-                             uint2 group [[threadgroup_position_in_grid]],
-                             uint2 tid [[thread_position_in_threadgroup]]) {
+template <typename T>
+kernel void matmul_split(device const T* a [[buffer(0)]],
+                         device const T* b [[buffer(1)]],
+                         device float* dst [[buffer(2)]],
+                         device const float* bias [[buffer(3)]],
+                         constant View& va [[buffer(4)]],
+                         constant View& vb [[buffer(5)]],
+                         constant uint* dims [[buffer(6)]],
+                         uint2 group [[threadgroup_position_in_grid]],
+                         uint2 tid [[thread_position_in_threadgroup]]) {
     threadgroup float partial[SLICES][COLS];
     uint m = dims[0], k = dims[1], n = dims[2];
     uint lane = tid.x, slice = tid.y;
@@ -624,6 +662,10 @@ kernel void matmul_split_f32(device const float* a [[buffer(0)]],
     if (slice == 0 && live) dst[out_row * n + col] = with_bias(total, bias, col, dims[3]);
 }
 
+INSTANCE(matmul_split_f32, matmul_split<float>)
+INSTANCE(matmul_split_bf16, matmul_split<bf16>)
+INSTANCE(matmul_split_f16, matmul_split<f16>)
+
 // Tiled matrix products, for when there are enough rows to share operands.
 //
 // A threadgroup owns a BM x BN block of outputs of one batch matrix, and each of
@@ -633,14 +675,14 @@ kernel void matmul_split_f32(device const float* a [[buffer(0)]],
 // a BM x BK tile of a and a BK x BN tile of b into threadgroup memory, each
 // element once, then every thread reads its operands from there.
 //
-// Bit-identical to matmul_split_f32, so the two can be chosen by speed alone:
+// Bit-identical to matmul_split, so the two can be chosen by speed alone:
 // each output sums every chunk of CHUNK in index order from zero, and adds the
 // chunk sums to its total in chunk order, never reading past k; it then adds the
 // exact zero split-K adds for chunks past k when their number is not a multiple
 // of SLICES, which turns a total of -0 into +0 as split-K does.
-template <uint BM, uint BN, uint BK, uint TM, uint TN>
-kernel void matmul_tiled(device const float* a [[buffer(0)]],
-                         device const float* b [[buffer(1)]],
+template <typename T, uint BM, uint BN, uint BK, uint TM, uint TN>
+kernel void matmul_tiled(device const T* a [[buffer(0)]],
+                         device const T* b [[buffer(1)]],
                          device float* dst [[buffer(2)]],
                          device const float* bias [[buffer(3)]],
                          constant View& va [[buffer(4)]],
@@ -676,13 +718,13 @@ kernel void matmul_tiled(device const float* a [[buffer(0)]],
             uint r = sa == 1 ? e / BK : e % BM;
             uint s = sa == 1 ? e % BK : e / BM;
             bool inside = row0 + r < m && s < width;
-            as[s * (BM + 1) + r] = inside ? a[pa + int(row0 + r) * ra + int(k0 + s) * sa] : 0.0f;
+            as[s * (BM + 1) + r] = inside ? element(a, pa + int(row0 + r) * ra + int(k0 + s) * sa) : 0.0f;
         }
         for (uint e = t; e < BK * BN; e += THREADS) {
             uint s = cb == 1 ? e / BN : e % BK;
             uint c = cb == 1 ? e % BN : e / BK;
             bool inside = col0 + c < n && s < width;
-            bs[s * (BN + 1) + c] = inside ? b[pb + int(k0 + s) * sb + int(col0 + c) * cb] : 0.0f;
+            bs[s * (BN + 1) + c] = inside ? element(b, pb + int(k0 + s) * sb + int(col0 + c) * cb) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint s = 0; s < width; s++) {
@@ -731,11 +773,11 @@ kernel void matmul_tiled(device const float* a [[buffer(0)]],
 // [batch][chunk][row][column]. The second pass, matmul_chunk_sums_f32, adds each
 // output's chunk sums in chunk order from zero.
 //
-// Bit-identical to matmul_tiled, and so to matmul_split_f32: the same chunk
+// Bit-identical to matmul_tiled, and so to matmul_split: the same chunk
 // sums, added in the same order, with the same exact zero add at the end.
-template <uint BM, uint BN, uint BK, uint TM, uint TN>
-kernel void matmul_tiled_chunks(device const float* a [[buffer(0)]],
-                                device const float* b [[buffer(1)]],
+template <typename T, uint BM, uint BN, uint BK, uint TM, uint TN>
+kernel void matmul_tiled_chunks(device const T* a [[buffer(0)]],
+                                device const T* b [[buffer(1)]],
                                 device float* scratch [[buffer(2)]],
                                 constant View& va [[buffer(3)]],
                                 constant View& vb [[buffer(4)]],
@@ -765,13 +807,13 @@ kernel void matmul_tiled_chunks(device const float* a [[buffer(0)]],
             uint r = sa == 1 ? e / BK : e % BM;
             uint s = sa == 1 ? e % BK : e / BM;
             bool inside = row0 + r < m && s < width;
-            as[s * (BM + 1) + r] = inside ? a[pa + int(row0 + r) * ra + int(k0 + s) * sa] : 0.0f;
+            as[s * (BM + 1) + r] = inside ? element(a, pa + int(row0 + r) * ra + int(k0 + s) * sa) : 0.0f;
         }
         for (uint e = t; e < BK * BN; e += THREADS) {
             uint s = cb == 1 ? e / BN : e % BK;
             uint c = cb == 1 ? e % BN : e / BK;
             bool inside = col0 + c < n && s < width;
-            bs[s * (BN + 1) + c] = inside ? b[pb + int(k0 + s) * sb + int(col0 + c) * cb] : 0.0f;
+            bs[s * (BN + 1) + c] = inside ? element(b, pb + int(k0 + s) * sb + int(col0 + c) * cb) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint s = 0; s < width; s++) {
@@ -820,15 +862,16 @@ kernel void matmul_chunk_sums_f32(device const float* scratch [[buffer(0)]],
     dst[i] = with_bias(out, bias, col, dims[3]);
 }
 
-typedef decltype(matmul_tiled_chunks<64, 64, 32, 4, 4>) matmul_tiled_chunks_64_t;
-template [[host_name("matmul_tiled_chunks_64x64_f32")]] kernel matmul_tiled_chunks_64_t matmul_tiled_chunks<64, 64, 32, 4, 4>;
+// The tiled kernels for each operand type, as matmul_tiled_{BM}x{BN}_{type}.
+#define TILED_KERNELS(T, type)                                                         \
+    INSTANCE(matmul_tiled_chunks_64x64_##type, matmul_tiled_chunks<T, 64, 64, 32, 4, 4>) \
+    INSTANCE(matmul_tiled_32x32_##type, matmul_tiled<T, 32, 32, 64, 4, 4>)             \
+    INSTANCE(matmul_tiled_64x64_##type, matmul_tiled<T, 64, 64, 32, 4, 4>)             \
+    INSTANCE(matmul_tiled_32x64_##type, matmul_tiled<T, 32, 64, 32, 4, 4>)
 
-typedef decltype(matmul_tiled<32, 32, 64, 4, 4>) matmul_tiled_32_t;
-typedef decltype(matmul_tiled<64, 64, 32, 4, 4>) matmul_tiled_64_t;
-typedef decltype(matmul_tiled<32, 64, 32, 4, 4>) matmul_tiled_32x64_t;
-template [[host_name("matmul_tiled_32x32_f32")]] kernel matmul_tiled_32_t matmul_tiled<32, 32, 64, 4, 4>;
-template [[host_name("matmul_tiled_64x64_f32")]] kernel matmul_tiled_64_t matmul_tiled<64, 64, 32, 4, 4>;
-template [[host_name("matmul_tiled_32x64_f32")]] kernel matmul_tiled_32x64_t matmul_tiled<32, 64, 32, 4, 4>;
+TILED_KERNELS(float, f32)
+TILED_KERNELS(bf16, bf16)
+TILED_KERNELS(f16, f16)
 
 // Block formats (Q8_0, Q4_0, Q4_1), as ggml stores them: per block of 32, an
 // F16 scale d (and for Q4_1 an F16 minimum m), then the quantised values. Each

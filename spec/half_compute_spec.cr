@@ -27,9 +27,6 @@ private def host_ops(device : Device) : Int32
   0
 end
 
-# The GPUs whose devices have 16-bit kernels.
-HALF_GPUS = GPUS.select { |gpu| {% if flag?(:cuda) %} gpu.is_a?(CUDA) {% else %} false {% end %} }
-
 describe "16-bit compute" do
   {DType::BF16, DType::F16}.each do |dtype|
     (DEVICES + GPUS).each do |device|
@@ -96,7 +93,7 @@ describe "16-bit compute" do
       end
     end
 
-    HALF_GPUS.each do |gpu|
+    GPUS.each do |gpu|
       it "runs #{dtype} ops on #{gpu.class}'s kernels, with the F32 kernels' sums" do
         before = host_ops(gpu)
         {[1, 256, 96], [3, 200, 70], [32, 128, 64], [40, 640, 48]}.each do |(m, k, n)|

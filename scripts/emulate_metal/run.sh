@@ -14,7 +14,7 @@ root=$(cd "$here/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 
-# The prelude, then the kernels from the serial matmul to the Metal 3 section.
+# The prelude, then the kernels from the serial matmul to the block formats.
 python3 - "$root/src/tensomite/metal" "$work/kernels.inc" <<'PY'
 import pathlib, sys
 metal, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -22,7 +22,7 @@ prelude = (metal / "prelude.metal").read_text()
 prelude = prelude.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
 source = (metal / "kernels.metal").read_text()
 start = source.index("// Output element i of a batched matrix product")
-end = source.index("#if __METAL_VERSION__ >= 300")
+end = source.index("// Block formats (Q8_0")
 out.write_text(prelude + "\n" + source[start:end])
 PY
 
