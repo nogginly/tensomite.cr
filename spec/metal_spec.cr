@@ -241,6 +241,47 @@ require "./spec_helper"
         t = Tensor.from(f32(1, 2), [2], metal)
         metal.map(t.node.buffer!).should_not be_nil
       end
+
+      describe "matmul of 16-bit operands" do
+        shapes = [{[3, 200], [200, 70], false}, {[70, 129], [129, 65], false}, {[2, 37, 577], [2, 577, 33], false}, {[33, 100], [97, 100], true}]
+        operands = ->(a_shape : Array(Int32), b_shape : Array(Int32), b_transposed : Bool, dtype : DType) do
+          rng = Random.new(a_shape.sum + b_shape.sum)
+          a = Tensor.from(Array(Float32).new(a_shape.product) { rng.rand(-1f32...1f32) }, a_shape, metal).to(dtype)
+          b = Tensor.from(Array(Float32).new(b_shape.product) { rng.rand(-1f32...1f32) }, b_shape, metal).to(dtype)
+          b = b.transpose if b_transposed
+          bias = Tensor.from(Array(Float32).new(b.shape[-1]) { rng.rand(-1f32...1f32) }, [b.shape[-1]], metal).to(dtype)
+          {a, b, bias}
+        end
+
+        Metal::MatMulMode.values.reject(&.atomic?).each do |mode|
+          Metal::MatMulTile.each do |tile|
+            {DType::BF16, DType::F16}.each do |dtype|
+              it "under #{mode} with #{tile} tiles, in #{dtype}, rounds the F32 kernels' sums of the same values" do
+                metal.matmul_mode, metal.matmul_tile = mode, tile
+                shapes.each do |(a_shape, b_shape, b_transposed)|
+                  a, b, bias = operands.call(a_shape, b_shape, b_transposed, dtype)
+                  expected = a.to(DType::F32).matmul(b.to(DType::F32), bias.to(DType::F32)).to(dtype).to(DType::F32).to_a(Float32)
+                  a.matmul(b, bias).to(DType::F32).to_a(Float32).should eq expected
+                end
+              ensure
+                metal.matmul_mode, metal.matmul_tile = Metal::MatMulMode::Auto, Metal::MatMulTile::T64x64
+              end
+            end
+          end
+        end
+
+        it "gives split's bits under Atomic, which has no 16-bit kernel" do
+          shapes.each do |(a_shape, b_shape, b_transposed)|
+            a, b, bias = operands.call(a_shape, b_shape, b_transposed, DType::BF16)
+            metal.matmul_mode = Metal::MatMulMode::Split
+            split = a.matmul(b, bias).to(DType::F32).to_a(Float32)
+            metal.matmul_mode = Metal::MatMulMode::Atomic
+            a.matmul(b, bias).to(DType::F32).to_a(Float32).should eq split
+          end
+        ensure
+          metal.matmul_mode = Metal::MatMulMode::Auto
+        end
+      end
     end
   end
 {% end %}

@@ -62,6 +62,8 @@ module Tensomite
       Op::Exp => "exp_f32", Op::Log => "log_f32", Op::Tanh => "tanh_f32", Op::Sqrt => "sqrt_f32",
       Op::Copy => "copy_f32",
     }
+    private FLOAT16 = %w[copy_into_u16 write_rows_u16 gather_u16 convert_f32_bf16 convert_f32_f16 convert_bf16_f32 convert_f16_f32 convert_bf16_f16 convert_f16_bf16] +
+                      %w[bf16 f16].flat_map { |kind| %w[matmul matmul_split matmul_tiled_chunks_64x64 matmul_tiled_32x32 matmul_tiled_64x64 matmul_tiled_32x64].map { |name| "#{name}_#{kind}" } }
     private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 matmul_f32 matmul_split_f32 matmul_tiled_chunks_64x64_f32 matmul_chunk_sums_f32 matmul_tiled_32x32_f32 matmul_tiled_64x64_f32 matmul_tiled_32x64_f32 dropout_f32 softmax_f32 softmax_scaled_f32 softmax_grad_f32 log_softmax_grad_f32 log_softmax_f32 layernorm_f32 layernorm_grad_f32 rmsnorm_f32 rope_f32 attention_f32 attention_ragged_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
     private OPTIONAL = %w[matmul_atomic_f32 block_matmul_unordered_f32]
     private COLS     = 32
@@ -96,6 +98,7 @@ module Tensomite
       Split
       # As `Split`, but each thread adds its chunks into the output atomically, in
       # whatever order threads finish. Not deterministic; for measurement only.
+      # Needs Metal 3; 16-bit operands use `Split`.
       Atomic
       # Blocks of outputs per threadgroup, with tiles of both operands shared
       # through threadgroup memory (`#matmul_tile`): bit-identical to `Split`, and
@@ -128,9 +131,9 @@ module Tensomite
         end
       end
 
-      protected def kernel : String
+      protected def kernel(kind : String = "f32") : String
         rows, cols = block
-        "matmul_tiled_#{rows}x#{cols}_f32"
+        "matmul_tiled_#{rows}x#{cols}_#{kind}"
       end
     end
 
@@ -395,11 +398,18 @@ module Tensomite
     end
 
     # Encodes *node* as GPU work and returns true, or returns false when it has no
-    # Metal kernel: an op not yet ported, a dtype other than `F32`, a block-format source, a view of more
-    # than 8 dimensions, or a view `Unview` cannot invert.
+    # Metal kernel: an op not yet ported, a dtype other than `F32`, `BF16` or
+    # `F16`, a block-format source, a view of more than 8 dimensions, or a view
+    # `Unview` cannot invert.
     private def encode(node : Node, output : MetalBuffer) : Bool
+      return encode_float16(node, output) if node.float16?
       return encode_blocks(node, output) if node.reads_blocks?
       return false unless node.gpu_eligible?(MAX_DIMS)
+      encode_f32(node, output)
+    end
+
+    # Encodes an `F32` node, as `#encode` does.
+    private def encode_f32(node : Node, output : MetalBuffer) : Bool
       case node.op
       when Op::Sum, Op::Max                                then encode_reduce(node, output)
       when Op::Cat                                         then encode_cat(node, output)
@@ -415,6 +425,81 @@ module Tensomite
       else                                                                                                                      return encode_elementwise(node, output)
       end
       true
+    end
+
+    # Encodes a node that makes or reads `BF16` or `F16` values and returns
+    # true, or returns false when it has no kernels. `Convert` has its own
+    # kernels, and the ops that only move elements move their bits. `MatMul`
+    # reads 16-bit operands in its kernels, which sum in `F32` as for `F32`
+    # operands. Every other op widens its 16-bit sources to `F32` copies, runs
+    # its `F32` kernels, and rounds its result once, as the host does.
+    private def encode_float16(node : Node, output : MetalBuffer) : Bool
+      return false unless node.srcs.all? { |src| src.ndim <= MAX_DIMS }
+      case node.op
+      when Op::Convert
+        src = node.srcs.first
+        dispatch("convert_#{kind(src.dtype)}_#{kind(node.dtype)}", node.size, [mtl(src), output.mtl], [view_args(src.view), u32(node.size)])
+      when Op::Copy
+        src = node.srcs.first
+        dispatch("copy_into_u16", node.size, [mtl(src), output.mtl], [view_args(src.view), view_args(View.contiguous(node.shape)), u32(node.size)])
+      when Op::Cat       then encode_cat(node, output, "copy_into_u16")
+      when Op::Write     then encode_write(node, output, "copy_into_u16")
+      when Op::WriteRows then encode_write_rows(node, output, "write_rows_u16")
+      when Op::Gather    then encode_rows(node, output, "gather_u16")
+      when Op::MatMul    then encode_matmul_float16(node, output)
+      else                    return encode_widened(node, output)
+      end
+      true
+    end
+
+    # A `MatMul` of 16-bit operands, with an `F32` bias or a 16-bit one
+    # widened, into the output or, for a 16-bit result, an `F32` copy rounded
+    # into it.
+    private def encode_matmul_float16(node : Node, output : MetalBuffer) : Nil
+      temps = [] of MetalBuffer
+      srcs = node.srcs.map_with_index { |src, i| i == 2 && src.dtype.float16? ? widen(src, temps) : src }
+      target = node.dtype.float16? ? temp(node.size, temps) : output
+      encode_matmul(node.with(srcs, DType::F32), target, kind(node.srcs.first.dtype))
+      narrow(target, output, node) if node.dtype.float16?
+      temps.each(&.release)
+    end
+
+    # Any other op: its `F32` kernels on widened sources, into the output or an
+    # `F32` copy rounded into it; false when the op has no kernel.
+    private def encode_widened(node : Node, output : MetalBuffer) : Bool
+      temps = [] of MetalBuffer
+      srcs = node.srcs.map { |src| src.dtype.float16? ? widen(src, temps) : src }
+      target = node.dtype.float16? ? temp(node.size, temps) : output
+      encoded = encode(node.with(srcs, node.dtype.float16? ? DType::F32 : node.dtype), target)
+      narrow(target, output, node) if encoded && node.dtype.float16?
+      temps.each(&.release)
+      encoded
+    end
+
+    # Returns *src* read from an `F32` copy of its node's buffer, through the
+    # same view; the copy is added to *temps*.
+    private def widen(src : Tensor, temps : Array(MetalBuffer)) : Tensor
+      node = src.node
+      wide = temp(node.size, temps)
+      dispatch("convert_#{kind(node.dtype)}_f32", node.size, [mtl(src), wide.mtl], [view_args(View.contiguous(node.shape)), u32(node.size)])
+      Tensor.new(Node.new(wide, node.shape, DType::F32, self), src.view)
+    end
+
+    # Rounds *wide*, *node*'s result in `F32`, into *output* in *node*'s dtype.
+    private def narrow(wide : MetalBuffer, output : MetalBuffer, node : Node) : Nil
+      dispatch("convert_f32_#{kind(node.dtype)}", node.size, [wide.mtl, output.mtl], [view_args(View.contiguous(node.shape)), u32(node.size)])
+    end
+
+    # Returns a buffer for *count* `F32` values, added to *temps*, which are
+    # released once their kernels are encoded: a released buffer goes back to
+    # the pool only when no GPU work is pending.
+    private def temp(count : Int32, temps : Array(MetalBuffer)) : MetalBuffer
+      alloc(DType::F32.bytes_for(Math.max(count, 1))).as(MetalBuffer).tap { |buffer| temps << buffer }
+    end
+
+    # Returns the suffix of the kernels for *dtype*'s elements.
+    private def kind(dtype : DType) : String
+      dtype.to_s.downcase
     end
 
     # The elementwise primitives: one thread per element. Returns false for an op
@@ -463,7 +548,7 @@ module Tensomite
     # `COLS` columns, with `SLICES` threads per column, each summing chunks of `k`.
     # `Tiled` launches one threadgroup per block of `#matmul_tile` outputs of each
     # batch matrix, with a thread per `TILE_PATCH` x `TILE_PATCH` patch.
-    private def encode_matmul(node : Node, output : MetalBuffer) : Nil
+    private def encode_matmul(node : Node, output : MetalBuffer, kind : String = "f32") : Nil
       a, b, bias = node.srcs[0], node.srcs[1], node.srcs[2]?
       m, k, n = a.shape[-2], a.shape[-1], b.shape[-1]
       dims = Slice[m.to_u32, k.to_u32, n.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
@@ -471,17 +556,19 @@ module Tensomite
       buffers = [mtl(a), mtl(b), output.mtl, bias ? mtl(bias) : output.mtl]
       constants = [view_args(a.view), view_args(b.view), dims]
       return if node.size == 0
-      case resolved_mode(node, m, k, n)
+      mode = resolved_mode(node, m, k, n)
+      mode = MatMulMode::Split if mode.atomic? && kind != "f32"
+      case mode
       in .serial?
-        dispatch("matmul_f32", node.size, buffers, constants << u32(node.size))
+        dispatch("matmul_#{kind}", node.size, buffers, constants << u32(node.size))
       in .tiled_two_pass?
-        encode_tiled_two_pass(node, output, m, k, n)
+        encode_tiled_two_pass(node, output, m, k, n, kind)
       in .tiled?
         rows, cols = matmul_tile.block
         groups = {(n + cols - 1) // cols, (m + rows - 1) // rows, node.size // (m * n)}
-        dispatch_groups(matmul_tile.kernel, groups, {cols // TILE_PATCH, rows // TILE_PATCH}, buffers, constants)
+        dispatch_groups(matmul_tile.kernel(kind), groups, {cols // TILE_PATCH, rows // TILE_PATCH}, buffers, constants)
       in .split?, .auto?
-        dispatch_groups("matmul_split_f32", {(n + COLS - 1) // COLS, node.size // n}, {COLS, SLICES}, buffers, constants)
+        dispatch_groups("matmul_split_#{kind}", {(n + COLS - 1) // COLS, node.size // n}, {COLS, SLICES}, buffers, constants)
       in .atomic?
         raise DeviceError.new("atomic matmul needs Metal 3") unless @pipelines.has_key?("matmul_atomic_f32")
         # The atomic adds start from the bias, or from zero.
@@ -510,7 +597,7 @@ module Tensomite
 
     # TiledTwoPass: one threadgroup per 64 x 64 outputs of each batch matrix and
     # run of chunks of `k`, then one thread per output.
-    private def encode_tiled_two_pass(node : Node, output : MetalBuffer, m : Int32, k : Int32, n : Int32) : Nil
+    private def encode_tiled_two_pass(node : Node, output : MetalBuffer, m : Int32, k : Int32, n : Int32, kind : String) : Nil
       a, b, bias = node.srcs[0], node.srcs[1], node.srcs[2]?
       chunks = (k + 63) // 64
       blocks = {(n + 63) // 64, (m + 63) // 64, node.size // (m * n)}
@@ -520,7 +607,7 @@ module Tensomite
       scratch = scratch(node.size * chunks * 4)
       dims = Slice[m.to_u32, k.to_u32, n.to_u32, run.to_u32].to_unsafe_bytes
       if runs > 0
-        dispatch_groups("matmul_tiled_chunks_64x64_f32", {blocks[0], blocks[1], blocks[2] * runs}, {64 // TILE_PATCH, 64 // TILE_PATCH},
+        dispatch_groups("matmul_tiled_chunks_64x64_#{kind}", {blocks[0], blocks[1], blocks[2] * runs}, {64 // TILE_PATCH, 64 // TILE_PATCH},
           [mtl(a), mtl(b), scratch.mtl], [view_args(a.view), view_args(b.view), dims])
       end
       sums = Slice[m.to_u32, k.to_u32, n.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
@@ -603,30 +690,30 @@ module Tensomite
     end
 
     # Cat: one dispatch per source, copying it into its slice of the output.
-    private def encode_cat(node : Node, output : MetalBuffer) : Nil
+    private def encode_cat(node : Node, output : MetalBuffer, name : String = "copy_into_f32") : Nil
       axis = node.axis || raise Error.new("cat needs an axis")
       out_view = View.contiguous(node.shape)
       start = 0
       node.srcs.each do |src|
         stop = start + src.shape[axis]
         region = out_view.slice(axis, start, stop)
-        dispatch("copy_into_f32", src.size, [mtl(src), output.mtl], [view_args(src.view), view_args(region), u32(src.size)])
+        dispatch(name, src.size, [mtl(src), output.mtl], [view_args(src.view), view_args(region), u32(src.size)])
         start = stop
       end
     end
 
     # Write: one thread per element written, into the target's own buffer.
-    private def encode_write(node : Node, output : MetalBuffer) : Nil
+    private def encode_write(node : Node, output : MetalBuffer, name : String = "copy_into_f32") : Nil
       return encode_write_rows(node, output) if node.op.try(&.write_rows?)
       value = node.srcs.last
       region = node.source_view || raise Error.new("write needs a region")
-      dispatch("copy_into_f32", value.size, [mtl(value), output.mtl], [view_args(value.view), view_args(region), u32(value.size)])
+      dispatch(name, value.size, [mtl(value), output.mtl], [view_args(value.view), view_args(region), u32(value.size)])
     end
 
     # WriteRows: one thread per element written.
-    private def encode_write_rows(node : Node, output : MetalBuffer) : Nil
+    private def encode_write_rows(node : Node, output : MetalBuffer, name : String = "write_rows_f32") : Nil
       value, slots = node.srcs[1], node.srcs[2]
-      dispatch("write_rows_f32", value.size, [mtl(value), mtl(slots), output.mtl],
+      dispatch(name, value.size, [mtl(value), mtl(slots), output.mtl],
         [view_args(value.view), view_args(slots.view), u32(node.shape[1]), u32(node.shape[2]), u32(node.shape[3]), u32(value.size)])
     end
 
@@ -634,14 +721,14 @@ module Tensomite
     # element to zero it and then one per column, or for one column one per id.
     # Both report an id out of range through the error buffer (see `#flush`).
     # Pick and Place go to `#encode_pick`.
-    private def encode_rows(node : Node, output : MetalBuffer) : Nil
+    private def encode_rows(node : Node, output : MetalBuffer, gather : String = "gather_f32") : Nil
       return encode_pick(node, output) if node.op.in?(Op::Pick, Op::Place)
       rows_src, ids = node.srcs
       rows, width = node.op == Op::Gather ? rows_src.shape : node.shape
       buffers = [mtl(rows_src), mtl(ids), output.mtl, errors.mtl]
       constants = [view_args(rows_src.view), view_args(ids.view), u32(width), i32(rows)]
       if node.op == Op::Gather
-        dispatch("gather_f32", node.size, buffers, constants << u32(node.size))
+        dispatch(gather, node.size, buffers, constants << u32(node.size))
       else
         dispatch("fill_zero_f32", node.size, [output.mtl], [u32(node.size)])
         name, threads = width == 1 ? {"scatter_add_column_f32", ids.size} : {"scatter_add_f32", width}
@@ -726,7 +813,7 @@ module Tensomite
 
     # Compiles the hand-written kernels and builds a compute pipeline for each.
     private def compile : Nil
-      build(SOURCE, BINARY.values + UNARY.values + OTHER, OPTIONAL)
+      build(SOURCE, BINARY.values + UNARY.values + OTHER + FLOAT16, OPTIONAL)
     end
 
     # Compiles *source*, with fast math off, and adds a pipeline to the cache for
