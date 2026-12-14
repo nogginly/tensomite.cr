@@ -350,4 +350,33 @@ require "./spec_helper"
       end
     end
   end
+
+  describe "CUDA matmul of 16-bit operands" do
+    pending "no CUDA GPU that runs kernels on this machine" unless CUDA.available? && CUDA.default.kernels
+
+    if CUDA.available? && CUDA.default.kernels
+      cuda = CUDA.default
+      shapes = [{[3, 200], [200, 70], false}, {[70, 129], [129, 65], false}, {[2, 37, 577], [2, 577, 33], false}, {[33, 100], [97, 100], true}]
+      CUDA::MatMulMode.each do |mode|
+        CUDA::MatMulTile.each do |tile|
+          {DType::BF16, DType::F16}.each do |dtype|
+            it "under #{mode} with #{tile} tiles, in #{dtype}, rounds the F32 kernels' sums of the same values" do
+              cuda.matmul_mode, cuda.matmul_tile = mode, tile
+              shapes.each do |(a_shape, b_shape, b_transposed)|
+                rng = Random.new(a_shape.sum + b_shape.sum)
+                a = Tensor.from(Array(Float32).new(a_shape.product) { rng.rand(-1f32...1f32) }, a_shape, cuda).to(dtype)
+                b = Tensor.from(Array(Float32).new(b_shape.product) { rng.rand(-1f32...1f32) }, b_shape, cuda).to(dtype)
+                b = b.transpose if b_transposed
+                bias = Tensor.from(Array(Float32).new(b.shape[-1]) { rng.rand(-1f32...1f32) }, [b.shape[-1]], cuda).to(dtype)
+                expected = a.to(DType::F32).matmul(b.to(DType::F32), bias.to(DType::F32)).to(dtype).to(DType::F32).to_a(Float32)
+                a.matmul(b, bias).to(DType::F32).to_a(Float32).should eq expected
+              end
+            ensure
+              cuda.matmul_mode, cuda.matmul_tile = CUDA::MatMulMode::Auto, CUDA::MatMulTile::T64x64
+            end
+          end
+        end
+      end
+    end
+  end
 {% end %}

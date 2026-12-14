@@ -252,11 +252,16 @@ module Tensomite
       Node.new(op || raise(Error.new("leaf nodes have no op")), srcs, shape, dtype, device, axis, source_view, kernel, epsilon, scale, dropout, ignore, band)
     end
 
+    # Returns true when this node makes or reads `BF16` or `F16` values.
+    def float16? : Bool
+      dtype.float16? || srcs.any?(&.dtype.float16?)
+    end
+
     # Returns true when this node computes with `BF16` or `F16` values, rather
     # than converting or only moving them.
     def computes_float16? : Bool
       return false if op.try { |kind| kind.convert? || kind.moves? }
-      dtype.float16? || srcs.any?(&.dtype.float16?)
+      float16?
     end
 
     # Returns true when a source is in a block format.

@@ -161,9 +161,9 @@ module Tensomite
         end
       end
 
-      protected def kernel : String
+      protected def kernel(kind : String = "f32") : String
         rows, cols = block
-        "matmul_tiled_#{rows}x#{cols}_f32"
+        "matmul_tiled_#{rows}x#{cols}_#{kind}"
       end
     end
 
@@ -508,8 +508,14 @@ module Tensomite
     # none: an op not yet ported, a dtype other than `F32`, a block-format source, a view of more than 8
     # dimensions, or a view `Unview` cannot invert.
     private def launch(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
+      return launch_float16(kernels, node, output) if node.float16?
       return launch_blocks(kernels, node, output) if node.reads_blocks?
       return false unless node.gpu_eligible?(MAX_DIMS)
+      launch_f32(kernels, node, output)
+    end
+
+    # Queues the kernel of an `F32` node, as `#launch` does.
+    private def launch_f32(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
       case node.op
       when Op::Sum, Op::Max                                                                                                then launch_reduce(kernels, node, output)
       when Op::Cat                                                                                                         then launch_cat(kernels, node, output)
@@ -525,6 +531,81 @@ module Tensomite
       else return launch_elementwise(kernels, node, output)
       end
       true
+    end
+
+    # Queues the kernels of a node that makes or reads `BF16` or `F16` values
+    # and returns true, or returns false when they have none. `Convert` has its
+    # own kernels, and the ops that only move elements move their bits.
+    # `MatMul` reads 16-bit operands in its kernels, which sum in `F32` as for
+    # `F32` operands. Every other op widens its 16-bit sources to `F32` copies,
+    # runs its `F32` kernels, and rounds its result once, as the host does.
+    private def launch_float16(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
+      return false unless node.srcs.all? { |src| src.ndim <= MAX_DIMS }
+      case node.op
+      when Op::Convert
+        src = node.srcs.first
+        run(kernels["convert_#{kind(src.dtype)}_#{kind(node.dtype)}"], node.size, pointer(src), output.pointer, view_args(src.view), node.size.to_u32)
+      when Op::Copy
+        src = node.srcs.first
+        run(kernels["copy_into_u16"], node.size, pointer(src), output.pointer, view_args(src.view), view_args(View.contiguous(node.shape)), node.size.to_u32)
+      when Op::Cat       then launch_cat(kernels, node, output, "copy_into_u16")
+      when Op::Write     then launch_write(kernels, node, output, "copy_into_u16")
+      when Op::WriteRows then launch_write_rows(kernels, node, output, "write_rows_u16")
+      when Op::Gather    then launch_rows(kernels, node, output, "gather_u16")
+      when Op::MatMul    then launch_matmul_float16(kernels, node, output)
+      else                    return launch_widened(kernels, node, output)
+      end
+      true
+    end
+
+    # A `MatMul` of 16-bit operands, with an `F32` bias or a 16-bit one
+    # widened, into the output or, for a 16-bit result, an `F32` copy rounded
+    # into it.
+    private def launch_matmul_float16(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
+      temps = [] of CUDABuffer
+      srcs = node.srcs.map_with_index { |src, i| i == 2 && src.dtype.float16? ? widen(kernels, src, temps) : src }
+      target = node.dtype.float16? ? temp(node.size, temps) : output
+      launch_matmul(kernels, node.with(srcs, DType::F32), target, kind(node.srcs.first.dtype))
+      narrow(kernels, target, output, node) if node.dtype.float16?
+      temps.each(&.release)
+    end
+
+    # Any other op: its `F32` kernels on widened sources, into the output or an
+    # `F32` copy rounded into it; false when the op has no kernel.
+    private def launch_widened(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
+      temps = [] of CUDABuffer
+      srcs = node.srcs.map { |src| src.dtype.float16? ? widen(kernels, src, temps) : src }
+      target = node.dtype.float16? ? temp(node.size, temps) : output
+      launched = launch(kernels, node.with(srcs, node.dtype.float16? ? DType::F32 : node.dtype), target)
+      narrow(kernels, target, output, node) if launched && node.dtype.float16?
+      temps.each(&.release)
+      launched
+    end
+
+    # Returns *src* read from an `F32` copy of its node's buffer, through the
+    # same view; the copy is added to *temps*.
+    private def widen(kernels : Kernels, src : Tensor, temps : Array(CUDABuffer)) : Tensor
+      node = src.node
+      wide = temp(node.size, temps)
+      run(kernels["convert_#{kind(node.dtype)}_f32"], node.size, pointer(src), wide.pointer, view_args(View.contiguous(node.shape)), node.size.to_u32)
+      Tensor.new(Node.new(wide, node.shape, DType::F32, self), src.view)
+    end
+
+    # Rounds *wide*, *node*'s result in `F32`, into *output* in *node*'s dtype.
+    private def narrow(kernels : Kernels, wide : CUDABuffer, output : CUDABuffer, node : Node) : Nil
+      run(kernels["convert_f32_#{kind(node.dtype)}"], node.size, wide.pointer, output.pointer, view_args(View.contiguous(node.shape)), node.size.to_u32)
+    end
+
+    # Returns device memory for *count* `F32` values, added to *temps*, which
+    # are released once their kernels are queued: memory released goes back
+    # to the pool only when the device next waits for the GPU.
+    private def temp(count : Int32, temps : Array(CUDABuffer)) : CUDABuffer
+      alloc(DType::F32.bytes_for(Math.max(count, 1))).as(CUDABuffer).tap { |buffer| temps << buffer }
+    end
+
+    # Returns the suffix of the kernels for *dtype*'s elements.
+    private def kind(dtype : DType) : String
+      dtype.to_s.downcase
     end
 
     # Fused attention: one block of `ATTENTION_THREADS` per query row of a
@@ -644,30 +725,30 @@ module Tensomite
     end
 
     # Cat: one launch per source, copying it into its slice of the output.
-    private def launch_cat(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
+    private def launch_cat(kernels : Kernels, node : Node, output : CUDABuffer, name : String = "copy_into_f32") : Nil
       axis = node.axis || raise Error.new("cat needs an axis")
       out_view = View.contiguous(node.shape)
       start = 0
       node.srcs.each do |src|
         stop = start + src.shape[axis]
         region = out_view.slice(axis, start, stop)
-        run(kernels["copy_into_f32"], src.size, pointer(src), output.pointer, view_args(src.view), view_args(region), src.size.to_u32)
+        run(kernels[name], src.size, pointer(src), output.pointer, view_args(src.view), view_args(region), src.size.to_u32)
         start = stop
       end
     end
 
     # Write: one thread per element written, into the target's own buffer.
-    private def launch_write(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
+    private def launch_write(kernels : Kernels, node : Node, output : CUDABuffer, name : String = "copy_into_f32") : Nil
       return launch_write_rows(kernels, node, output) if node.op.try(&.write_rows?)
       value = node.srcs.last
       region = node.source_view || raise Error.new("write needs a region")
-      run(kernels["copy_into_f32"], value.size, pointer(value), output.pointer, view_args(value.view), view_args(region), value.size.to_u32)
+      run(kernels[name], value.size, pointer(value), output.pointer, view_args(value.view), view_args(region), value.size.to_u32)
     end
 
     # WriteRows: one thread per element written.
-    private def launch_write_rows(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
+    private def launch_write_rows(kernels : Kernels, node : Node, output : CUDABuffer, name : String = "write_rows_f32") : Nil
       value, slots = node.srcs[1], node.srcs[2]
-      run(kernels["write_rows_f32"], value.size, pointer(value), pointer(slots), output.pointer, view_args(value.view),
+      run(kernels[name], value.size, pointer(value), pointer(slots), output.pointer, view_args(value.view),
         view_args(slots.view), node.shape[1].to_u32, node.shape[2].to_u32, node.shape[3].to_u32, value.size.to_u32)
     end
 
@@ -675,14 +756,14 @@ module Tensomite
     # element to zero it and then one per column, or for one column one per id.
     # Both report an id out of range through the error buffer (see `#sync`).
     # Pick and Place go to `#launch_pick`.
-    private def launch_rows(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
+    private def launch_rows(kernels : Kernels, node : Node, output : CUDABuffer, gather : String = "gather_f32") : Nil
       return launch_pick(kernels, node, output) if node.op.in?(Op::Pick, Op::Place)
       rows_src, ids = node.srcs
       rows, width = node.op == Op::Gather ? rows_src.shape : node.shape
       @errors_pending = true
       args = {pointer(rows_src), pointer(ids), output.pointer, errors, view_args(rows_src.view), view_args(ids.view), width.to_u32, rows}
       if node.op == Op::Gather
-        run(kernels["gather_f32"], node.size, *args, node.size.to_u32)
+        run(kernels[gather], node.size, *args, node.size.to_u32)
       else
         run(kernels["fill_zero_f32"], node.size, output.pointer, node.size.to_u32)
         if width == 1
@@ -744,40 +825,40 @@ module Tensomite
     # `TILE_PATCH` x `TILE_PATCH` patch. `TwoPass` launches one block per
     # `DECODE_COLS` columns, chunk of `k` and `DECODE_ROWS` rows of each batch
     # matrix, then one thread per output.
-    private def launch_matmul(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
+    private def launch_matmul(kernels : Kernels, node : Node, output : CUDABuffer, kind : String = "f32") : Nil
       a, b = node.srcs[0], node.srcs[1]
       m, k, n = a.shape[-2], a.shape[-1], b.shape[-1]
       return if node.size == 0
       args = {pointer(a), pointer(b), output.pointer, view_args(a.view), view_args(b.view), bias_pointer(node), m.to_u32, k.to_u32, n.to_u32}
       case matmul_mode
       in .serial?
-        run(kernels["matmul_f32"], node.size, *args, node.size.to_u32)
+        run(kernels["matmul_#{kind}"], node.size, *args, node.size.to_u32)
       in .tiled_two_pass?
-        launch_tiled_two_pass(kernels, node, output, m, k, n)
+        launch_tiled_two_pass(kernels, node, output, m, k, n, kind)
       in .split?, .tiled?, .auto?
         if matmul_mode.auto? && m >= TILED_ROWS && two_pass?(node, m, k, n)
-          launch_tiled_two_pass(kernels, node, output, m, k, n)
+          launch_tiled_two_pass(kernels, node, output, m, k, n, kind)
         elsif matmul_mode.tiled? || (matmul_mode.auto? && m >= TILED_ROWS)
           rows, cols = matmul_tile.block
           grid = {(n + cols - 1) // cols, (m + rows - 1) // rows, node.size // (m * n)}
-          context.launch(kernels[matmul_tile.kernel], grid, {cols // TILE_PATCH, rows // TILE_PATCH}, *args)
+          context.launch(kernels[matmul_tile.kernel(kind)], grid, {cols // TILE_PATCH, rows // TILE_PATCH}, *args)
         elsif matmul_mode.split? || b.view.strides.last == 1
-          context.launch(kernels["matmul_split_f32"], {(n + COLS - 1) // COLS, node.size // n, 1}, {COLS, SLICES}, *args)
+          context.launch(kernels["matmul_split_#{kind}"], {(n + COLS - 1) // COLS, node.size // n, 1}, {COLS, SLICES}, *args)
         else
-          launch_two_pass(kernels, node, output, m, k, n)
+          launch_two_pass(kernels, node, output, m, k, n, kind)
         end
       in .two_pass?
-        launch_two_pass(kernels, node, output, m, k, n)
+        launch_two_pass(kernels, node, output, m, k, n, kind)
       end
     end
 
-    private def launch_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32) : Nil
+    private def launch_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32, kind : String) : Nil
       a, b = node.srcs[0], node.srcs[1]
       chunks = (k + CHUNK - 1) // CHUNK
       scratch = scratch(node.size * chunks * 4)
       if chunks > 0
         grid = {(n + DECODE_COLS - 1) // DECODE_COLS, chunks, node.size // (m * n) * ((m + DECODE_ROWS - 1) // DECODE_ROWS)}
-        context.launch(kernels["matmul_chunks_f32"], grid, {DECODE_COLS, 1}, pointer(a), pointer(b), scratch,
+        context.launch(kernels["matmul_chunks_#{kind}"], grid, {DECODE_COLS, 1}, pointer(a), pointer(b), scratch,
           view_args(a.view), view_args(b.view), m.to_u32, k.to_u32, n.to_u32)
       end
       run(kernels["matmul_chunk_sums_f32"], node.size, scratch, output.pointer, bias_pointer(node), m.to_u32, k.to_u32, n.to_u32, node.size.to_u32)
@@ -792,7 +873,7 @@ module Tensomite
 
     # TiledTwoPass: one block per 64 x 64 outputs of each batch matrix and run of
     # chunks of `k`, then one thread per output.
-    private def launch_tiled_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32) : Nil
+    private def launch_tiled_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32, kind : String) : Nil
       a, b = node.srcs[0], node.srcs[1]
       chunks = (k + CHUNK - 1) // CHUNK
       blocks = {(n + 63) // 64, (m + 63) // 64, node.size // (m * n)}
@@ -801,7 +882,7 @@ module Tensomite
       runs = (chunks + run - 1) // run
       scratch = scratch(node.size * chunks * 4)
       if runs > 0
-        context.launch(kernels["matmul_tiled_chunks_64x64_f32"], {blocks[0], blocks[1], blocks[2] * runs}, {64 // TILE_PATCH, 64 // TILE_PATCH},
+        context.launch(kernels["matmul_tiled_chunks_64x64_#{kind}"], {blocks[0], blocks[1], blocks[2] * runs}, {64 // TILE_PATCH, 64 // TILE_PATCH},
           pointer(a), pointer(b), scratch, view_args(a.view), view_args(b.view), m.to_u32, k.to_u32, n.to_u32, run.to_u32)
       end
       run(kernels["matmul_chunk_sums_f32"], node.size, scratch, output.pointer, bias_pointer(node), m.to_u32, k.to_u32, n.to_u32, node.size.to_u32)

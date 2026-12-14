@@ -16,6 +16,20 @@ private def same_bits(pair : {Array(Float32), Array(Float32)}) : Nil
   actual.map(&.unsafe_as(UInt32)).should eq expected.map(&.unsafe_as(UInt32))
 end
 
+# Returns the number of ops *device* has run on the host instead of its own kernels.
+private def host_ops(device : Device) : Int32
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    return device.host_ops if device.is_a?(Metal)
+  {% end %}
+  {% if flag?(:cuda) %}
+    return device.host_ops if device.is_a?(CUDA)
+  {% end %}
+  0
+end
+
+# The GPUs whose devices have 16-bit kernels.
+HALF_GPUS = GPUS.select { |gpu| {% if flag?(:cuda) %} gpu.is_a?(CUDA) {% else %} false {% end %} }
+
 describe "16-bit compute" do
   {DType::BF16, DType::F16}.each do |dtype|
     (DEVICES + GPUS).each do |device|
@@ -79,6 +93,28 @@ describe "16-bit compute" do
           grad.dtype.should eq dtype
           grad.to(DType::F32).to_a(Float32).zip(expected).each { |(x, y)| x.should be_close(y, 0.05 * Math.max(y.abs, 1.0)) }
         end
+      end
+    end
+
+    HALF_GPUS.each do |gpu|
+      it "runs #{dtype} ops on #{gpu.class}'s kernels, with the F32 kernels' sums" do
+        before = host_ops(gpu)
+        {[1, 256, 96], [3, 200, 70], [32, 128, 64], [40, 640, 48]}.each do |(m, k, n)|
+          a, b = {random_values(m * k, m), [m, k]}, {random_values(k * n, n), [k, n]}
+          same_bits(in_half(dtype, gpu, [a, b]) { |(x, y)| x.matmul(y) })
+          bt = {random_values(n * k, k), [n, k]}
+          same_bits(in_half(dtype, gpu, [a, bt]) { |(x, y)| x.matmul(y.transpose) })
+          on_cpu = Tensor.from(a[0], a[1]).to(dtype).matmul(Tensor.from(b[0], b[1]).to(dtype)).to(DType::F32).to_a(Float32)
+          on_gpu = Tensor.from(a[0], a[1], gpu).to(dtype).matmul(Tensor.from(b[0], b[1], gpu).to(dtype)).to(DType::F32).to_a(Float32)
+          on_gpu.zip(on_cpu).each { |(x, y)| x.should be_close(y, 0.02 * Math.max(y.abs, 1.0)) }
+        end
+        table = Tensor.from(random_values(40, 12), [10, 4], gpu).to(dtype)
+        ids = Tensor.from([3, 0, 9], [3], gpu)
+        table.gather(ids).to(DType::F32).to_a(Float32).should eq table.to(DType::F32).gather(ids).to_a(Float32)
+        x = {random_values(24, 13), [4, 6]}
+        same_bits(in_half(dtype, gpu, [x]) { |(t)| t.softmax })
+        same_bits(in_half(dtype, gpu, [x, x]) { |(t, u)| Tensor.cat([t, u.transpose.contiguous.reshape([4, 6])], 0) })
+        host_ops(gpu).should eq before
       end
     end
 
