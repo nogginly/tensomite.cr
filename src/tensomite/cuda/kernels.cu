@@ -2,115 +2,56 @@
 // with fused multiply-adds off, so +, -, * and comparisons give the same bits as
 // the host kernels. Each is a port of the Metal kernel of the same name.
 
+// Elementwise kernels, one thread per element, reading each operand as a float
+// and rounding the float result once to the output's type. Each is defined for
+// float, bf16 and f16 elements, as name_f32, name_bf16 and name_f16.
+#define FOR_FLOATS(M, name) M(name, f32, float) M(name, bf16, bf16) M(name, f16, f16)
+
+#define BINARY_KERNEL(name, kind, T)                                                \
+    extern "C" __global__ void name##_##kind(const T* a, const T* b, T* dst,        \
+                                             View va, View vb, unsigned int n) {    \
+        name##_of(a, b, dst, va, vb, n);                                            \
+    }
+
 #define BINARY(name, expr)                                                          \
-    extern "C" __global__ void name(const float* a, const float* b, float* dst,    \
-                                    View va, View vb, unsigned int n) {             \
+    template <typename T>                                                           \
+    __device__ void name##_of(const T* a, const T* b, T* dst, const View& va,       \
+                              const View& vb, unsigned int n) {                     \
         unsigned int i = thread_index();                                            \
         if (i >= n) return;                                                         \
-        float x = a[offset_of(va, i)];                                              \
-        float y = b[offset_of(vb, i)];                                              \
-        dst[i] = (expr);                                                            \
+        float x = element(a, offset_of(va, i));                                     \
+        float y = element(b, offset_of(vb, i));                                     \
+        store(dst, i, (expr));                                                      \
+    }                                                                               \
+    FOR_FLOATS(BINARY_KERNEL, name)
+
+#define UNARY_KERNEL(name, kind, T)                                                 \
+    extern "C" __global__ void name##_##kind(const T* a, T* dst, View va, unsigned int n) { \
+        name##_of(a, dst, va, n);                                                   \
     }
 
 #define UNARY(name, expr)                                                           \
-    extern "C" __global__ void name(const float* a, float* dst, View va, unsigned int n) { \
+    template <typename T>                                                           \
+    __device__ void name##_of(const T* a, T* dst, const View& va, unsigned int n) { \
         unsigned int i = thread_index();                                            \
         if (i >= n) return;                                                         \
-        float x = a[offset_of(va, i)];                                              \
-        dst[i] = (expr);                                                            \
-    }
+        float x = element(a, offset_of(va, i));                                     \
+        store(dst, i, (expr));                                                      \
+    }                                                                               \
+    FOR_FLOATS(UNARY_KERNEL, name)
 
-BINARY(add_f32, x + y)
-BINARY(sub_f32, x - y)
-BINARY(mul_f32, x * y)
-BINARY(div_f32, x / y)
-BINARY(maximum_f32, x > y ? x : y)
-BINARY(greater_equal_f32, x >= y ? 1.0f : 0.0f)
+BINARY(add, x + y)
+BINARY(sub, x - y)
+BINARY(mul, x * y)
+BINARY(div, x / y)
+BINARY(maximum, x > y ? x : y)
+BINARY(greater_equal, x >= y ? 1.0f : 0.0f)
 
-UNARY(exp_f32, expf(x))
-UNARY(log_f32, logf(x))
-UNARY(tanh_f32, tanhf(x))
-UNARY(sqrt_f32, sqrtf(x))
-UNARY(copy_f32, x)
-
-// 16-bit floats, converted by hand as the host's `BF16` and `F16` convert
-// them, so that NVRTC needs no header and the stand-in driver runs the same
-// code. bf16 and f16 hold the bits; element() reads any operand as a float.
-
-__device__ float bits_to_float(unsigned int bits) {
-    union { unsigned int u; float f; } value;
-    value.u = bits;
-    return value.f;
-}
-
-__device__ unsigned int float_to_bits(float x) {
-    union { float f; unsigned int u; } value;
-    value.f = x;
-    return value.u;
-}
-
-// Returns the half with bits `h` as a float, exactly.
-__device__ float half_to_float(unsigned int h) {
-    unsigned int sign = (h & 0x8000u) << 16, exponent = (h >> 10) & 0x1fu, fraction = h & 0x3ffu;
-    if (exponent == 0) {
-        float magnitude = float(fraction) * 5.9604645e-8f;
-        return sign ? -magnitude : magnitude;
-    }
-    if (exponent == 31) return bits_to_float(sign | 0x7f800000u | (fraction << 13));
-    return bits_to_float(sign | ((exponent + 112) << 23) | (fraction << 13));
-}
-
-// Returns x rounded to the nearest half, ties to even, as a float.
-__device__ float round_to_half(float x) {
-    unsigned int word = float_to_bits(x);
-    unsigned int sign = (word >> 16) & 0x8000u, magnitude = word & 0x7fffffffu, h;
-    if (magnitude >= 0x7f800000u) h = sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u);
-    else if (magnitude >= 0x477ff000u) h = sign | 0x7c00u;
-    else if (magnitude < 0x38800000u) h = sign | (unsigned int)rintf(bits_to_float(magnitude) * 16777216.0f);
-    else h = sign | ((magnitude - 0x38000000u + 0xfffu + ((magnitude >> 13) & 1u)) >> 13);
-    return half_to_float(h);
-}
-
-struct bf16 { unsigned short bits; };
-struct f16 { unsigned short bits; };
-
-__device__ float element(const float* p, int i) { return p[i]; }
-__device__ float element(const bf16* p, int i) { return bits_to_float(unsigned(p[i].bits) << 16); }
-// Reads a half with the hardware conversion under NVRTC, which is exact.
-__device__ float element(const f16* p, int i) {
-#ifdef __CUDACC_RTC__
-    float x;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(p[i].bits));
-    return x;
-#else
-    return half_to_float(p[i].bits);
-#endif
-}
-
-// Returns x rounded to the nearest bfloat16, ties to even; a NaN stays a NaN.
-__device__ bf16 to_bf16(float x) {
-    unsigned int word = float_to_bits(x);
-    bf16 out;
-    if ((word & 0x7fffffffu) > 0x7f800000u) out.bits = (unsigned short)((word >> 16) | 0x40u);
-    else out.bits = (unsigned short)((word + 0x7fffu + ((word >> 16) & 1u)) >> 16);
-    return out;
-}
-
-// Returns x rounded to the nearest half, ties to even.
-__device__ f16 to_f16(float x) {
-    unsigned int word = float_to_bits(x);
-    unsigned int sign = (word >> 16) & 0x8000u, magnitude = word & 0x7fffffffu;
-    f16 out;
-    if (magnitude >= 0x7f800000u) out.bits = (unsigned short)(sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u));
-    else if (magnitude >= 0x477ff000u) out.bits = (unsigned short)(sign | 0x7c00u);
-    else if (magnitude < 0x38800000u) out.bits = (unsigned short)(sign | (unsigned int)rintf(bits_to_float(magnitude) * 16777216.0f));
-    else out.bits = (unsigned short)(sign | ((magnitude - 0x38000000u + 0xfffu + ((magnitude >> 13) & 1u)) >> 13));
-    return out;
-}
-
-__device__ void store(float* p, int i, float x) { p[i] = x; }
-__device__ void store(bf16* p, int i, float x) { p[i] = to_bf16(x); }
-__device__ void store(f16* p, int i, float x) { p[i] = to_f16(x); }
+UNARY(exp, expf(x))
+UNARY(log, logf(x))
+UNARY(tanh, tanhf(x))
+UNARY(sqrt, sqrtf(x))
+UNARY(copy, x)
 
 // Convert: element i of src, through its view, as the destination's type.
 template <typename S, typename D>
@@ -560,11 +501,12 @@ extern "C" __global__ void unview_chunks_f32(const float* src, float* out, View 
 // step by the views' last two strides. The product and the sum are separate
 // statements, and NVRTC runs with fused multiply-adds off, so each rounds.
 //
-// Operands of type T, float or a 16-bit float, are read as floats; the
-// _f32, _bf16 and _f16 kernels below are the same code for each.
-template <typename T>
-__device__ void matmul_serial(const T* a, const T* b, float* dst, const View& va, const View& vb,
-                              const float* bias, unsigned int m, unsigned int k, unsigned int n,
+// Operands of type T, float or a 16-bit float, are read as floats, and the
+// result is rounded once to dst's type D: the _f32, _bf16 and _f16 kernels
+// below write their operands' type, and _bf16_f32 and _f16_f32 write floats.
+template <typename T, typename D>
+__device__ void matmul_serial(const T* a, const T* b, D* dst, const View& va, const View& vb,
+                              const T* bias, unsigned int m, unsigned int k, unsigned int n,
                               unsigned int total) {
     unsigned int i = thread_index();
     if (i >= total) return;
@@ -580,18 +522,20 @@ __device__ void matmul_serial(const T* a, const T* b, float* dst, const View& va
         float product = element(a, pa + int(s) * sa) * element(b, pb + int(s) * sb);
         acc = acc + product;
     }
-    dst[i] = with_bias(acc, bias, col);
+    store(dst, i, with_bias(acc, bias, col));
 }
 
-#define MATMUL_SERIAL(name, T)                                                                         \
-    extern "C" __global__ void name(const T* a, const T* b, float* dst, View va, View vb, const float* bias, \
+#define MATMUL_SERIAL(name, T, D)                                                                      \
+    extern "C" __global__ void name(const T* a, const T* b, D* dst, View va, View vb, const T* bias,   \
                                     unsigned int m, unsigned int k, unsigned int n, unsigned int total) { \
         matmul_serial(a, b, dst, va, vb, bias, m, k, n, total);                                        \
     }
 
-MATMUL_SERIAL(matmul_f32, float)
-MATMUL_SERIAL(matmul_bf16, bf16)
-MATMUL_SERIAL(matmul_f16, f16)
+MATMUL_SERIAL(matmul_f32, float, float)
+MATMUL_SERIAL(matmul_bf16, bf16, bf16)
+MATMUL_SERIAL(matmul_bf16_f32, bf16, float)
+MATMUL_SERIAL(matmul_f16, f16, f16)
+MATMUL_SERIAL(matmul_f16_f32, f16, float)
 
 // Split-K matrix products, for when one thread per output leaves the GPU idle, as
 // in a matrix-vector product.
@@ -621,9 +565,9 @@ __device__ float chunk_sum(const T* a, const T* b, int pa, int pb, int sa, int s
 // consecutive chunks, and the first thread adds them to the column's total in
 // chunk order. The total is therefore ((c0 + c1) + c2) + ..., whatever the
 // block size; extra chunks past k add exact zeros.
-template <typename T>
-__device__ void matmul_split(const T* a, const T* b, float* dst, const View& va, const View& vb,
-                             const float* bias, unsigned int m, unsigned int k, unsigned int n) {
+template <typename T, typename D>
+__device__ void matmul_split(const T* a, const T* b, D* dst, const View& va, const View& vb,
+                             const T* bias, unsigned int m, unsigned int k, unsigned int n) {
     __shared__ float partial[SLICES][COLS];
     unsigned int lane = threadIdx.x, slice = threadIdx.y;
     unsigned int col = blockIdx.x * COLS + lane;
@@ -645,18 +589,20 @@ __device__ void matmul_split(const T* a, const T* b, float* dst, const View& va,
         }
         __syncthreads();
     }
-    if (slice == 0 && live) dst[out_row * n + col] = with_bias(total, bias, col);
+    if (slice == 0 && live) store(dst, out_row * n + col, with_bias(total, bias, col));
 }
 
-#define MATMUL_SPLIT(name, T)                                                                          \
-    extern "C" __global__ void name(const T* a, const T* b, float* dst, View va, View vb, const float* bias, \
+#define MATMUL_SPLIT(name, T, D)                                                                       \
+    extern "C" __global__ void name(const T* a, const T* b, D* dst, View va, View vb, const T* bias,   \
                                     unsigned int m, unsigned int k, unsigned int n) {                  \
         matmul_split(a, b, dst, va, vb, bias, m, k, n);                                                \
     }
 
-MATMUL_SPLIT(matmul_split_f32, float)
-MATMUL_SPLIT(matmul_split_bf16, bf16)
-MATMUL_SPLIT(matmul_split_f16, f16)
+MATMUL_SPLIT(matmul_split_f32, float, float)
+MATMUL_SPLIT(matmul_split_bf16, bf16, bf16)
+MATMUL_SPLIT(matmul_split_bf16_f32, bf16, float)
+MATMUL_SPLIT(matmul_split_f16, f16, f16)
+MATMUL_SPLIT(matmul_split_f16_f32, f16, float)
 
 // Two-pass matrix products, for products of few rows, as in decoding one token,
 // where split-K has too few blocks and reads a transposed b across its rows.
@@ -722,8 +668,9 @@ MATMUL_CHUNKS(matmul_chunks_f32, float)
 MATMUL_CHUNKS(matmul_chunks_bf16, bf16)
 MATMUL_CHUNKS(matmul_chunks_f16, f16)
 
-extern "C" __global__ void matmul_chunk_sums_f32(const float* scratch, float* dst, const float* bias,
-                                                 unsigned int m, unsigned int k, unsigned int n, unsigned int total) {
+template <typename T, typename D>
+__device__ void matmul_chunk_sums(const float* scratch, D* dst, const T* bias,
+                                  unsigned int m, unsigned int k, unsigned int n, unsigned int total) {
     unsigned int i = thread_index();
     if (i >= total) return;
     unsigned int col = i % n, row = (i / n) % m, batch = i / (m * n);
@@ -731,8 +678,20 @@ extern "C" __global__ void matmul_chunk_sums_f32(const float* scratch, float* ds
     float sum = 0.0f;
     for (unsigned int c = 0; c < chunks; c++) sum = sum + scratch[((batch * chunks + c) * m + row) * n + col];
     float out = chunks % SLICES != 0 ? sum + 0.0f : sum;
-    dst[i] = with_bias(out, bias, col);
+    store(dst, i, with_bias(out, bias, col));
 }
+
+#define CHUNK_SUMS(name, T, D)                                                                         \
+    extern "C" __global__ void name(const float* scratch, D* dst, const T* bias, unsigned int m,       \
+                                    unsigned int k, unsigned int n, unsigned int total) {              \
+        matmul_chunk_sums(scratch, dst, bias, m, k, n, total);                                         \
+    }
+
+CHUNK_SUMS(matmul_chunk_sums_f32, float, float)
+CHUNK_SUMS(matmul_chunk_sums_bf16, bf16, bf16)
+CHUNK_SUMS(matmul_chunk_sums_bf16_f32, bf16, float)
+CHUNK_SUMS(matmul_chunk_sums_f16, f16, f16)
+CHUNK_SUMS(matmul_chunk_sums_f16_f32, f16, float)
 
 // Tiled matrix products, for when there are enough rows to share operands.
 //
@@ -748,9 +707,9 @@ extern "C" __global__ void matmul_chunk_sums_f32(const float* scratch, float* ds
 // chunk sums to its total in chunk order, never reading past k; it then adds the
 // exact zero split-K adds for chunks past k when their number is not a multiple
 // of SLICES, which turns a total of -0 into +0 as split-K does.
-template <typename T, unsigned int BM, unsigned int BN, unsigned int BK, unsigned int TM, unsigned int TN>
-__device__ void matmul_tiled(const T* a, const T* b, float* dst, const View& va, const View& vb,
-                             const float* bias, unsigned int m, unsigned int k, unsigned int n) {
+template <typename T, typename D, unsigned int BM, unsigned int BN, unsigned int BK, unsigned int TM, unsigned int TN>
+__device__ void matmul_tiled(const T* a, const T* b, D* dst, const View& va, const View& vb,
+                             const T* bias, unsigned int m, unsigned int k, unsigned int n) {
     constexpr unsigned int TX = BN / TN, TY = BM / TM, THREADS = TX * TY;
     // a's tile is stored k-major and b's row-major, each row padded by one, so
     // that the reads of the inner loop and most stores avoid bank conflicts.
@@ -810,34 +769,44 @@ __device__ void matmul_tiled(const T* a, const T* b, float* dst, const View& va,
     }
     unsigned int chunks = (k + CHUNK - 1) / CHUNK;
     bool padded = chunks % SLICES != 0;
+    // Unrolled, so that the patch stays in registers when rounding to a 16-bit
+    // dst makes the loop body long.
+#pragma unroll
     for (unsigned int i = 0; i < TM; i++) {
         unsigned int row = row0 + threadIdx.y + i * TY;
+#pragma unroll
         for (unsigned int j = 0; j < TN; j++) {
             unsigned int col = col0 + threadIdx.x + j * TX;
             if (row < m && col < n) {
                 unsigned int out = (batch * m + row) * n + col;
                 float value = padded ? total[i][j] + 0.0f : total[i][j];
-                dst[out] = with_bias(value, bias, col);
+                store(dst, out, with_bias(value, bias, col));
             }
         }
     }
 }
 
-#define TILED(name, T, BM, BN, BK)                                                      \
-    extern "C" __global__ void name(const T* a, const T* b, float* dst, View va, View vb, \
-                                    const float* bias, unsigned int m, unsigned int k, unsigned int n) { \
-        matmul_tiled<T, BM, BN, BK, 4, 4>(a, b, dst, va, vb, bias, m, k, n);               \
+#define TILED(name, T, D, BM, BN, BK)                                                   \
+    extern "C" __global__ void name(const T* a, const T* b, D* dst, View va, View vb,      \
+                                    const T* bias, unsigned int m, unsigned int k, unsigned int n) { \
+        matmul_tiled<T, D, BM, BN, BK, 4, 4>(a, b, dst, va, vb, bias, m, k, n);             \
     }
 
-TILED(matmul_tiled_32x32_f32, float, 32, 32, 64)
-TILED(matmul_tiled_64x64_f32, float, 64, 64, 32)
-TILED(matmul_tiled_32x64_f32, float, 32, 64, 32)
-TILED(matmul_tiled_32x32_bf16, bf16, 32, 32, 64)
-TILED(matmul_tiled_64x64_bf16, bf16, 64, 64, 32)
-TILED(matmul_tiled_32x64_bf16, bf16, 32, 64, 32)
-TILED(matmul_tiled_32x32_f16, f16, 32, 32, 64)
-TILED(matmul_tiled_64x64_f16, f16, 64, 64, 32)
-TILED(matmul_tiled_32x64_f16, f16, 32, 64, 32)
+TILED(matmul_tiled_32x32_f32, float, float, 32, 32, 64)
+TILED(matmul_tiled_64x64_f32, float, float, 64, 64, 32)
+TILED(matmul_tiled_32x64_f32, float, float, 32, 64, 32)
+TILED(matmul_tiled_32x32_bf16, bf16, bf16, 32, 32, 64)
+TILED(matmul_tiled_64x64_bf16, bf16, bf16, 64, 64, 32)
+TILED(matmul_tiled_32x64_bf16, bf16, bf16, 32, 64, 32)
+TILED(matmul_tiled_32x32_bf16_f32, bf16, float, 32, 32, 64)
+TILED(matmul_tiled_64x64_bf16_f32, bf16, float, 64, 64, 32)
+TILED(matmul_tiled_32x64_bf16_f32, bf16, float, 32, 64, 32)
+TILED(matmul_tiled_32x32_f16, f16, f16, 32, 32, 64)
+TILED(matmul_tiled_64x64_f16, f16, f16, 64, 64, 32)
+TILED(matmul_tiled_32x64_f16, f16, f16, 32, 64, 32)
+TILED(matmul_tiled_32x32_f16_f32, f16, float, 32, 32, 64)
+TILED(matmul_tiled_64x64_f16_f32, f16, float, 64, 64, 32)
+TILED(matmul_tiled_32x64_f16_f32, f16, float, 32, 64, 32)
 
 // Tiled products in two passes, for when there are too few blocks of outputs to
 // fill the GPU, as in a weight's gradient, [m, k]·[k, n] with long k and small m
@@ -929,19 +898,20 @@ TILED_CHUNKS(matmul_tiled_chunks_64x64_f16, f16)
 // so its elements are found from its start by the last stride.
 //
 // Returns the maximum of row `base` of `n` elements of `a` through `v`.
-__device__ float row_max(const float* a, const View& v, unsigned int base, unsigned int n,
+template <typename T>
+__device__ float row_max(const T* a, const View& v, unsigned int base, unsigned int n,
                          float* partial, float* shared, unsigned int t, unsigned int threads) {
     unsigned int chunks = (n + REDUCE_CHUNK - 1) / REDUCE_CHUNK;
     int start = offset_of(v, base);
     int stride = run_stride(v);
-    float top = a[start];
+    float top = element(a, start);
     for (unsigned int first = 0; first < chunks; first += threads) {
         unsigned int c = first + t;
         if (c < chunks) {
             unsigned int stop = min(n, (c + 1) * REDUCE_CHUNK);
-            float acc = a[start + int(c * REDUCE_CHUNK) * stride];
+            float acc = element(a, start + int(c * REDUCE_CHUNK) * stride);
             for (unsigned int s = c * REDUCE_CHUNK + 1; s < stop; s++) {
-                float x = a[start + int(s) * stride];
+                float x = element(a, start + int(s) * stride);
                 acc = x > acc ? x : acc;
             }
             partial[t] = acc;
@@ -1002,7 +972,12 @@ __device__ float row_max(const float* a, const View& v, unsigned int base, unsig
 #define OWN_ELEMENTS(body) \
     for (unsigned int s = t; s < n; s += threads) { body }
 
-extern "C" __global__ void softmax_f32(const float* a, float* dst, View v, unsigned int n) {
+// The forward row ops below read and write float, bf16 or f16 elements, as
+// name_f32, name_bf16 and name_f16, and compute in float. Each element of a
+// row is recomputed from the source after the row's totals, rather than kept
+// in dst, so that its float value is rounded to dst's type only once.
+template <typename T>
+__device__ void softmax_rows(const T* a, T* dst, const View& v, unsigned int n) {
     __shared__ float partial[REDUCE_THREADS];
     __shared__ float shared;
     unsigned int row = blockIdx.x, t = threadIdx.x, threads = blockDim.x;
@@ -1011,19 +986,27 @@ extern "C" __global__ void softmax_f32(const float* a, float* dst, View v, unsig
     int stride = run_stride(v);
     float top = row_max(a, v, base, n, partial, &shared, t, threads);
     float total;
-    ROW_SUM(total, float e = expf(a[start + int(s) * stride] - top); dst[base + s] = e; acc = acc + e;)
-    OWN_ELEMENTS(dst[base + s] = dst[base + s] / total;)
+    ROW_SUM(total, float e = expf(element(a, start + int(s) * stride) - top); acc = acc + e;)
+    OWN_ELEMENTS(float e = expf(element(a, start + int(s) * stride) - top); store(dst, base + s, e / total);)
 }
+
+#define SOFTMAX_KERNEL(name, kind, T)                                                    \
+    extern "C" __global__ void name##_##kind(const T* a, T* dst, View v, unsigned int n) { \
+        name##_rows(a, dst, v, n);                                                       \
+    }
+
+FOR_FLOATS(SOFTMAX_KERNEL, softmax)
 
 // Returns element `s` of a row of `x · scale + mask`, from the row's starts and
 // strides in `a` and `m`: the scale when `flags` has bit 1, the mask when it has
 // bit 2, each operation its own statement, rounded as its own op would round it.
-__device__ float scaled_at(const float* a, int start, int stride, const float* m, int mstart, int mstride,
+template <typename T>
+__device__ float scaled_at(const T* a, int start, int stride, const T* m, int mstart, int mstride,
                            unsigned int s, float scale, unsigned int flags) {
-    float x = a[start + int(s) * stride];
+    float x = element(a, start + int(s) * stride);
     if (flags & 1u) x = x * scale;
     if (flags & 2u) {
-        float y = m[mstart + int(s) * mstride];
+        float y = element(m, mstart + int(s) * mstride);
         x = x + y;
     }
     return x;
@@ -1031,8 +1014,9 @@ __device__ float scaled_at(const float* a, int start, int stride, const float* m
 
 // Softmax of `x · scale + mask`, per row: the maximum, folded as row_max folds
 // it; then the exponentials and their sum; then the division.
-extern "C" __global__ void softmax_scaled_f32(const float* a, const float* m, float* dst, View v, View vm,
-                                              unsigned int n, float scale, unsigned int flags) {
+template <typename T>
+__device__ void softmax_scaled_rows(const T* a, const T* m, T* dst, const View& v, const View& vm,
+                                    unsigned int n, float scale, unsigned int flags) {
     __shared__ float partial[REDUCE_THREADS];
     __shared__ float shared;
     unsigned int row = blockIdx.x, t = threadIdx.x, threads = blockDim.x;
@@ -1064,9 +1048,17 @@ extern "C" __global__ void softmax_scaled_f32(const float* a, const float* m, fl
     top = shared;
     __syncthreads();
     float total;
-    ROW_SUM(total, float e = expf(scaled_at(a, start, stride, m, mstart, mstride, s, scale, flags) - top); dst[base + s] = e; acc = acc + e;)
-    OWN_ELEMENTS(dst[base + s] = dst[base + s] / total;)
+    ROW_SUM(total, float e = expf(scaled_at(a, start, stride, m, mstart, mstride, s, scale, flags) - top); acc = acc + e;)
+    OWN_ELEMENTS(float e = expf(scaled_at(a, start, stride, m, mstart, mstride, s, scale, flags) - top); store(dst, base + s, e / total);)
 }
+
+#define SOFTMAX_SCALED_KERNEL(name, kind, T)                                                       \
+    extern "C" __global__ void name##_##kind(const T* a, const T* m, T* dst, View v, View vm,     \
+                                             unsigned int n, float scale, unsigned int flags) {   \
+        name##_rows(a, m, dst, v, vm, n, scale, flags);                                            \
+    }
+
+FOR_FLOATS(SOFTMAX_SCALED_KERNEL, softmax_scaled)
 
 // The gradient of a softmax's input, per row: the sum of g · y, in chunk order
 // as sum_f32 adds; then y · (g - sum), times the scale when `flags` has bit 1.
@@ -1106,7 +1098,8 @@ extern "C" __global__ void log_softmax_grad_f32(const float* g, const float* y, 
         dst[base + s] = g[gstart + int(s) * gstride] - p;)
 }
 
-extern "C" __global__ void log_softmax_f32(const float* a, float* dst, View v, unsigned int n) {
+template <typename T>
+__device__ void log_softmax_rows(const T* a, T* dst, const View& v, unsigned int n) {
     __shared__ float partial[REDUCE_THREADS];
     __shared__ float shared;
     unsigned int row = blockIdx.x, t = threadIdx.x, threads = blockDim.x;
@@ -1115,10 +1108,12 @@ extern "C" __global__ void log_softmax_f32(const float* a, float* dst, View v, u
     int stride = run_stride(v);
     float top = row_max(a, v, base, n, partial, &shared, t, threads);
     float total;
-    ROW_SUM(total, float shifted = a[start + int(s) * stride] - top; dst[base + s] = shifted; acc = acc + expf(shifted);)
+    ROW_SUM(total, float shifted = element(a, start + int(s) * stride) - top; acc = acc + expf(shifted);)
     float log_total = logf(total);
-    OWN_ELEMENTS(dst[base + s] = dst[base + s] - log_total;)
+    OWN_ELEMENTS(float shifted = element(a, start + int(s) * stride) - top; store(dst, base + s, shifted - log_total);)
 }
+
+FOR_FLOATS(SOFTMAX_KERNEL, log_softmax)
 
 // Layer norm's gradients, per row, with the bits of the composite of primitives:
 // mean = Σx / n, centred = x - mean, σ = sqrt(Σcentred² / n + epsilon) and
@@ -1163,8 +1158,9 @@ extern "C" __global__ void layernorm_grad_f32(const float* g, const float* x, co
         dst[base + s] = t3 / std;)
 }
 
-extern "C" __global__ void layernorm_f32(const float* a, const float* w, const float* b, float* dst,
-                                         View v, View vw, View vb, unsigned int n, float epsilon) {
+template <typename T>
+__device__ void layernorm_rows(const T* a, const T* w, const T* b, T* dst, const View& v, const View& vw,
+                               const View& vb, unsigned int n, float epsilon) {
     __shared__ float partial[REDUCE_THREADS];
     __shared__ float shared;
     unsigned int row = blockIdx.x, t = threadIdx.x, threads = blockDim.x;
@@ -1175,22 +1171,35 @@ extern "C" __global__ void layernorm_f32(const float* a, const float* w, const f
     int bstart = offset_of(vb, base);
     float count = float(n);
     float total;
-    ROW_SUM(total, acc = acc + a[start + int(s) * stride];)
+    ROW_SUM(total, acc = acc + element(a, start + int(s) * stride);)
     float mean = total / count;
     float squares;
-    ROW_SUM(squares, float centred = a[start + int(s) * stride] - mean; dst[base + s] = centred; float sq = centred * centred; acc = acc + sq;)
+    ROW_SUM(squares, float centred = element(a, start + int(s) * stride) - mean; float sq = centred * centred; acc = acc + sq;)
     float variance = squares / count;
     float deviation = sqrtf(variance + epsilon);
-    OWN_ELEMENTS(float scaled = dst[base + s] / deviation; float weighted = scaled * w[wstart + int(s) * run_stride(vw)]; dst[base + s] = weighted + b[bstart + int(s) * run_stride(vb)];)
+    OWN_ELEMENTS(
+        float centred = element(a, start + int(s) * stride) - mean;
+        float scaled = centred / deviation;
+        float weighted = scaled * element(w, wstart + int(s) * run_stride(vw));
+        store(dst, base + s, weighted + element(b, bstart + int(s) * run_stride(vb)));)
 }
+
+#define LAYERNORM_KERNEL(name, kind, T)                                                             \
+    extern "C" __global__ void name##_##kind(const T* a, const T* w, const T* b, T* dst, View v,   \
+                                             View vw, View vb, unsigned int n, float epsilon) {    \
+        name##_rows(a, w, b, dst, v, vw, vb, n, epsilon);                                           \
+    }
+
+FOR_FLOATS(LAYERNORM_KERNEL, layernorm)
 
 // Root-mean-square normalisation of each row: one block per row of a power of
 // two threads, at most NORM_THREADS. Thread t adds the squares of elements t,
 // t + threads and so on, so that a warp reads neighbouring elements together;
 // the threads' sums are then added in a tree, each element divided by
 // √(Σx²/n + ε) and scaled by the weight.
-extern "C" __global__ void rmsnorm_f32(const float* a, const float* w, float* dst, View v, View vw,
-                                       unsigned int n, float epsilon, unsigned int weighted) {
+template <typename T>
+__device__ void rmsnorm_rows(const T* a, const T* w, T* dst, const View& v, const View& vw,
+                             unsigned int n, float epsilon, unsigned int weighted) {
     __shared__ float partial[NORM_THREADS];
     unsigned int row = blockIdx.x, t = threadIdx.x, threads = blockDim.x;
     unsigned int base = row * n;
@@ -1200,7 +1209,7 @@ extern "C" __global__ void rmsnorm_f32(const float* a, const float* w, float* ds
     int wstride = run_stride(vw);
     float acc = 0.0f;
     for (unsigned int s = t; s < n; s += threads) {
-        float x = a[start + int(s) * stride];
+        float x = element(a, start + int(s) * stride);
         float sq = x * x;
         acc = acc + sq;
     }
@@ -1212,10 +1221,18 @@ extern "C" __global__ void rmsnorm_f32(const float* a, const float* w, float* ds
     }
     float root = sqrtf(partial[0] / float(n) + epsilon);
     for (unsigned int s = t; s < n; s += threads) {
-        float scaled = a[start + int(s) * stride] / root;
-        dst[base + s] = weighted ? scaled * w[wstart + int(s) * wstride] : scaled;
+        float scaled = element(a, start + int(s) * stride) / root;
+        store(dst, base + s, weighted ? scaled * element(w, wstart + int(s) * wstride) : scaled);
     }
 }
+
+#define RMSNORM_KERNEL(name, kind, T)                                                              \
+    extern "C" __global__ void name##_##kind(const T* a, const T* w, T* dst, View v, View vw,     \
+                                             unsigned int n, float epsilon, unsigned int weighted) { \
+        name##_rows(a, w, dst, v, vw, n, epsilon, weighted);                                       \
+    }
+
+FOR_FLOATS(RMSNORM_KERNEL, rmsnorm)
 
 // -infinity, as a causal mask holds it for the positions a query may not see.
 #define NEGATIVE_INFINITY __int_as_float((int)0xff800000u)
@@ -1226,7 +1243,8 @@ extern "C" __global__ void rmsnorm_f32(const float* a, const float* w, float* ds
 // 0 for no mask, 1 to add m at pm, a position apart by sm, and 2 to add 0 up
 // to position limit and -infinity after it, the values a causal mask holds.
 // Writes the row's out_width outputs from dst[at].
-__device__ void attend_query(const float* q, const float* k, const float* v, const float* m, float* dst,
+template <typename T>
+__device__ void attend_query(const T* q, const T* k, const T* v, const T* m, T* dst,
                                     float* scores, float* partial, float* sums, int pq, int sq, int pk, int tk, int sk,
                                     int pv, int tv, int sv, int pm, int sm, unsigned int masked, int limit,
                                     unsigned int positions, unsigned int width, unsigned int out_width, float scale,
@@ -1239,13 +1257,13 @@ __device__ void attend_query(const float* q, const float* k, const float* v, con
             float acc = 0.0f;
             unsigned int stop = min(width, (c + 1) * CHUNK);
             for (unsigned int d = c * CHUNK; d < stop; d++) {
-                float product = q[pq + int(d) * sq] * k[row + int(d) * sk];
+                float product = element(q, pq + int(d) * sq) * element(k, row + int(d) * sk);
                 acc = acc + product;
             }
             dot = dot + acc;
         }
         float x = dot * scale;
-        if (masked == 1) x = x + m[pm + int(p) * sm];
+        if (masked == 1) x = x + element(m, pm + int(p) * sm);
         else if (masked == 2) x = x + (int(p) <= limit ? 0.0f : NEGATIVE_INFINITY);
         scores[p] = x;
         top = x > top ? x : top;
@@ -1289,7 +1307,7 @@ __device__ void attend_query(const float* q, const float* k, const float* v, con
         if (slot < lanes && c < spans) {
             unsigned int stop = min(positions, (c + 1) * CHUNK);
             for (unsigned int p = c * CHUNK; p < stop; p++) {
-                float product = scores[p] * v[pv + int(p) * tv + int(col) * sv];
+                float product = scores[p] * element(v, pv + int(p) * tv + int(col) * sv);
                 acc = acc + product;
             }
         }
@@ -1300,7 +1318,7 @@ __device__ void attend_query(const float* q, const float* k, const float* v, con
         }
         __syncthreads();
     }
-    if (slot == 0) dst[at + col] = out;
+    if (slot == 0) store(dst, at + col, out);
 }
 
 // Attention for a few query rows: one block per query row of a head, of
@@ -1317,10 +1335,11 @@ __device__ void attend_query(const float* q, const float* k, const float* v, con
 // positions, width]` through their views, items = heads × rows; each head's
 // keys and values are found once and stepped through by their views' strides.
 // At most ATTENTION_POSITIONS positions and ATTENTION_THREADS output columns.
-extern "C" __global__ void attention_f32(const float* q, const float* k, const float* v, const float* m, float* dst,
-                                         View vq, View vk, View vv, View vm, unsigned int rows,
-                                         unsigned int positions, unsigned int width, unsigned int out_width,
-                                         float scale, unsigned int masked) {
+template <typename T>
+__device__ void attention_rows(const T* q, const T* k, const T* v, const T* m, T* dst, const View& vq,
+                               const View& vk, const View& vv, const View& vm, unsigned int rows,
+                               unsigned int positions, unsigned int width, unsigned int out_width,
+                               float scale, unsigned int masked) {
     __shared__ float scores[ATTENTION_POSITIONS];
     __shared__ float partial[ATTENTION_THREADS];
     __shared__ float sums[ATTENTION_POSITIONS / REDUCE_CHUNK];
@@ -1334,16 +1353,27 @@ extern "C" __global__ void attention_f32(const float* q, const float* k, const f
                  positions, width, out_width, scale, item * out_width, t, threads);
 }
 
+#define ATTENTION_KERNEL(name, kind, T)                                                                  \
+    extern "C" __global__ void name##_##kind(const T* q, const T* k, const T* v, const T* m, T* dst,     \
+                                             View vq, View vk, View vv, View vm, unsigned int rows,      \
+                                             unsigned int positions, unsigned int width,                 \
+                                             unsigned int out_width, float scale, unsigned int masked) { \
+        name##_rows(q, k, v, m, dst, vq, vk, vv, vm, rows, positions, width, out_width, scale, masked);  \
+    }
+
+FOR_FLOATS(ATTENTION_KERNEL, attention)
+
 // Attention for the new positions of many sequences packed together, each
 // attending to its own row of a shared cache: one block per query of a head,
 // computed as attention_f32 computes it, so with its bits. q is `[tokens,
 // heads, width]`, k and v `[rows, kv_heads, capacity, width]`, and token t's
 // entries of table, t * 3 on, are its row, the last position it may see and
 // the positions its row holds. dst is `[tokens, heads, out_width]`.
-extern "C" __global__ void attention_ragged_f32(const float* q, const float* k, const float* v, const int* table,
-                                                float* dst, View vq, View vk, View vv, View vt, unsigned int heads,
-                                                unsigned int kv_heads, unsigned int capacity, unsigned int width,
-                                                unsigned int out_width, float scale) {
+template <typename T>
+__device__ void attention_ragged_rows(const T* q, const T* k, const T* v, const int* table, T* dst,
+                                      const View& vq, const View& vk, const View& vv, const View& vt,
+                                      unsigned int heads, unsigned int kv_heads, unsigned int capacity,
+                                      unsigned int width, unsigned int out_width, float scale) {
     __shared__ float scores[ATTENTION_POSITIONS];
     __shared__ float partial[ATTENTION_THREADS];
     __shared__ float sums[ATTENTION_POSITIONS / REDUCE_CHUNK];
@@ -1358,20 +1388,40 @@ extern "C" __global__ void attention_ragged_f32(const float* q, const float* k, 
                  limit, positions, width, out_width, scale, item * out_width, t, threads);
 }
 
+#define ATTENTION_RAGGED_KERNEL(name, kind, T)                                                           \
+    extern "C" __global__ void name##_##kind(const T* q, const T* k, const T* v, const int* table,       \
+                                             T* dst, View vq, View vk, View vv, View vt,                  \
+                                             unsigned int heads, unsigned int kv_heads,                  \
+                                             unsigned int capacity, unsigned int width,                  \
+                                             unsigned int out_width, float scale) {                      \
+        name##_rows(q, k, v, table, dst, vq, vk, vv, vt, heads, kv_heads, capacity, width, out_width, scale); \
+    }
+
+FOR_FLOATS(ATTENTION_RAGGED_KERNEL, attention_ragged)
+
 // Rotary embeddings: one thread per element, `x · cos + rotate_half(x) · sin`,
 // where rotate_half(x) at a column of the first half is the element half a
 // row on, times -1, and at one of the second half the element half a row back.
-extern "C" __global__ void rope_f32(const float* a, const float* c, const float* sn, float* dst,
-                                    View va, View vc, View vs, unsigned int n, unsigned int count) {
+template <typename T>
+__device__ void rope_of(const T* a, const T* c, const T* sn, T* dst, const View& va, const View& vc,
+                        const View& vs, unsigned int n, unsigned int count) {
     unsigned int i = thread_index();
     if (i >= count) return;
     unsigned int col = i % n, middle = n / 2;
-    float partner = a[offset_of(va, col < middle ? i + middle : i - middle)];
+    float partner = element(a, offset_of(va, col < middle ? i + middle : i - middle));
     float rotated = col < middle ? partner * -1.0f : partner;
-    float first = a[offset_of(va, i)] * c[offset_of(vc, i)];
-    float second = rotated * sn[offset_of(vs, i)];
-    dst[i] = first + second;
+    float first = element(a, offset_of(va, i)) * element(c, offset_of(vc, i));
+    float second = rotated * element(sn, offset_of(vs, i));
+    store(dst, i, first + second);
 }
+
+#define ROPE_KERNEL(name, kind, T)                                                                 \
+    extern "C" __global__ void name##_##kind(const T* a, const T* c, const T* sn, T* dst, View va, \
+                                             View vc, View vs, unsigned int n, unsigned int count) { \
+        name##_of(a, c, sn, dst, va, vc, vs, n, count);                                            \
+    }
+
+FOR_FLOATS(ROPE_KERNEL, rope)
 
 // Band attention (see Op::BandStats): queries attend to the keys of their
 // bands, adding in the orders the composite's kernels add in, so with their

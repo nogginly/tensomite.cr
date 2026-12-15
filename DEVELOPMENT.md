@@ -224,7 +224,7 @@ flowchart LR
 
 1. **Add the member to `DType`** and its `bytes_for`. A block format returns the bytes for whole blocks, and follows Decision N's rules: block tensors are leaves only, sliced by whole rows, and read only by `BlockMatMul` (as the weight) and `Gather` (as the table).
 2. **Add a `DType.of` overload** for the Crystal type.
-3. **Add a dispatch branch** to each device's `execute(node, output)`, and a conversion to `Convert` if it is a float type. On the host, `BF16` and `F16` move elements as `UInt16` and compute by widening their sources to `F32`, running the `F32` kernel (`execute_f32`, which `BLAS` overrides for matmul) and rounding each result once.
+3. **Add a dispatch branch** to each device's `execute(node, output)`, and a conversion to `Convert` if it is a float type. On the host, `BF16` and `F16` move elements as `UInt16` and compute by widening their sources to `F32`, running the `F32` kernel (`execute_f32`, which `BLAS` overrides for matmul) and rounding each result once. On CUDA, a kernel that reads its sources with `element` and writes with `store` (`cuda/prelude.cu`) serves all three: define it once as a template over the element type, instantiate it with `FOR_FLOATS`, and add its op to `NATIVE_FLOAT16`; it then gives the host's bits, since it computes in `F32` and rounds once. A kernel should recompute a value rather than keep it in `dst` between passes, as a 16-bit `dst` would round it twice.
 4. **Add specs** that run existing ops in the new dtype.
 
 ### Adding a device

@@ -4,7 +4,8 @@ module Tensomite
   # `Tensomite.kernel`.
   #
   # A kernel's inputs are broadcast to a common shape, like a binary op's, and must
-  # all be `F32` tensors on one device.
+  # all be tensors of one float dtype on one device. In `BF16` or `F16` it
+  # computes in `F32` and rounds its result once.
   abstract class Kernel
     # The name the kernel was defined with.
     getter name : String
@@ -30,10 +31,11 @@ module Tensomite
     abstract def msl : String
 
     # Returns the kernel as a CUDA C++ function named `#cuda_name`, declared
-    # `extern "C" __global__`, to compile after `cuda/prelude.cu`. As with `#msl`,
-    # every operation is its own statement; NVRTC runs with fused multiply-adds
-    # off, so a multiply and an add each round.
-    abstract def cuda : String
+    # `extern "C" __global__`, to compile after `cuda/prelude.cu`, reading and
+    # writing elements of *dtype*, `F32`, `BF16` or `F16`, and computing in
+    # float. As with `#msl`, every operation is its own statement; NVRTC runs
+    # with fused multiply-adds off, so a multiply and an add each round.
+    abstract def cuda(dtype : DType = DType::F32) : String
 
     # Returns the kernel that computes the gradient of input *index* from the
     # output's gradient and the inputs, or `nil` for a kernel that is itself a
@@ -44,8 +46,20 @@ module Tensomite
       "k_#{name}"
     end
 
-    def cuda_name : String
-      "k_#{name}"
+    # Returns the name of `#cuda` for *dtype*: `k_` and the kernel's name, then
+    # the dtype for a 16-bit one.
+    def cuda_name(dtype : DType = DType::F32) : String
+      dtype.f32? ? "k_#{name}" : "k_#{name}_#{dtype.to_s.downcase}"
+    end
+
+    # Returns the CUDA type of *dtype*'s elements.
+    protected def self.cuda_type(dtype : DType) : String
+      case dtype
+      when .f32?  then "float"
+      when .bf16? then "bf16"
+      when .f16?  then "f16"
+      else             raise DTypeError.new("a kernel computes in F32, BF16 or F16, not #{dtype}")
+      end
     end
 
     # Returns *value* as an MSL float literal that reads back as the same bits.
@@ -331,13 +345,14 @@ module Tensomite
         end
       end
 
-      def cuda : String
+      def cuda(dtype : DType = DType::F32) : String
+        type = ::Tensomite::Kernel.cuda_type(dtype)
         String.build do |io|
-          io << "extern \"C\" __global__ void " << cuda_name << "("
+          io << "extern \"C\" __global__ void " << cuda_name(dtype) << "("
           {% for input, i in inputs %}
-            io << "const float* s{{ i }}, "
+            io << "const " << type << "* s{{ i }}, "
           {% end %}
-          io << "float* dst, "
+          io << type << "* dst, "
           {% for input, i in inputs %}
             io << "View v{{ i }}, "
           {% end %}
@@ -345,7 +360,7 @@ module Tensomite
           io << "  unsigned int i = thread_index();\n"
           io << "  if (i >= count) return;\n"
           {% for input, i in inputs %}
-            io << "  float {{ input.id }} = s{{ i }}[offset_of(v{{ i }}, i)];\n"
+            io << "  float {{ input.id }} = element(s{{ i }}, offset_of(v{{ i }}, i));\n"
           {% end %}
           {% for c, i in consts %}
             io << "  float c{{ i }} = " << ::Tensomite::Kernel.msl_float(C{{ i }}) << ";\n"
@@ -360,7 +375,7 @@ module Tensomite
               io << "  float {{ s[0].id }} = {{ operands[0].id }} {{ s[1].id }} {{ operands[1].id }};\n"
             {% end %}
           {% end %}
-          io << "  dst[i] = {{ (result == "zero" ? "0.0f" : result).id }};\n}\n"
+          io << "  store(dst, i, {{ (result == "zero" ? "0.0f" : result).id }});\n}\n"
         end
       end
 
