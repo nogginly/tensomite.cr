@@ -162,8 +162,8 @@ module Tensomite
     # w = Tensor.from(values, [1536, 576]).quantize(DType::Q4_0)
     # x.linear(w) # [rows, 1536]
     # ```
-    def linear(weight : Tensor, bias : Tensor? = nil) : Tensor
-      return matmul(weight.transpose, bias) unless weight.dtype.block?
+    def linear(weight : Tensor, bias : Tensor? = nil, *, dtype : DType = self.dtype) : Tensor
+      return matmul(weight.transpose, bias, dtype: dtype) unless weight.dtype.block?
       check_linear(weight, bias)
       n = weight.shape[0]
       srcs = [self, weight]
@@ -177,8 +177,15 @@ module Tensomite
     # With a *bias*, returns the product plus *bias*, with the same bits as
     # `a.matmul(b) + bias`. A contiguous `[N]` bias, as a `Linear` layer has, is
     # added inside the product, saving an op; any other is added after it.
-    def matmul(other : Tensor, bias : Tensor? = nil) : Tensor
+    #
+    # The product is in *dtype*, by default the operands'. Products of 16-bit
+    # operands sum in `F32`, and *dtype* `F32` keeps those sums rather than
+    # rounding them, as a model's logits want.
+    def matmul(other : Tensor, bias : Tensor? = nil, *, dtype : DType = self.dtype) : Tensor
       check_compatible("matmul", bias ? {other, bias} : {other})
+      unless dtype == self.dtype || (dtype.f32? && self.dtype.float16?)
+        raise DTypeError.new("a product of #{self.dtype} is in #{self.dtype} or, from 16-bit operands, F32, not #{dtype}")
+      end
       unless ndim >= 2 && other.ndim >= 2 && shape[-1] == other.shape[-2]
         raise ShapeError.new("cannot matmul #{shape} by #{other.shape}")
       end
@@ -187,7 +194,7 @@ module Tensomite
       b = other.expand(batch + other.shape[-2..])
       result = batch + [shape[-2], other.shape[-1]]
       if bias && !(bias.shape == [other.shape[-1]] && bias.view.contiguous?)
-        return Tensor.lazy(Node.new(Op::MatMul, [a, b], result, dtype, device)) + bias.expand(result)
+        return Tensor.lazy(Node.new(Op::MatMul, [a, b], result, dtype, device)) + bias.expand(result).to(dtype)
       end
       srcs = bias ? [a, b, bias] : [a, b]
       Tensor.lazy(Node.new(Op::MatMul, srcs, result, dtype, device))

@@ -178,14 +178,19 @@ module Tensomite
     # PyTorch stores a `Linear`'s weight, `[outputs, inputs]`; each is copied into
     # the parameter's layout as it loads.
     #
+    # A float tensor, `F32`, `BF16` or `F16`, loads into a float parameter of
+    # any of the three: it is converted, on the device, to *dtype*, or by
+    # default to the parameter's dtype.
+    #
     # A *path* ending in `.gguf` loads a GGUF file, as `#save` writes one (see
     # `#load(file : GGUF)`).
-    def load(path : String, strict : Bool = true, prefix : String = "", ignore : Regex? = nil, transposed : Regex? = nil) : self
+    def load(path : String, strict : Bool = true, prefix : String = "", ignore : Regex? = nil, transposed : Regex? = nil,
+             dtype : DType? = nil) : self
       if path.ends_with?(".gguf")
         raise ArgumentError.new("transposed applies to safetensors files, not GGUF") if transposed
-        return load(GGUF.open(path), strict, prefix, ignore)
+        return load(GGUF.open(path), strict, prefix, ignore, dtype)
       end
-      load(SafeTensors.open(path), strict, prefix, ignore, transposed)
+      load(SafeTensors.open(path), strict, prefix, ignore, transposed, dtype)
     end
 
     # Replaces each parameter's value with the tensor of the same name in
@@ -196,20 +201,28 @@ module Tensomite
     # the file while `F32` in the model: it loads quantised, in the layout
     # their `quantize` gives (a `Linear`'s `[outputs, inputs]`), so a model
     # built in `F32` loads a quantised file as it was saved. Every other
-    # tensor must match its parameter's shape, in `F32`.
-    def load(file : GGUF, strict : Bool = true, prefix : String = "", ignore : Regex? = nil) : self
+    # tensor must match its parameter's shape, and is converted as the
+    # safetensors `#load` converts it.
+    def load(file : GGUF, strict : Bool = true, prefix : String = "", ignore : Regex? = nil, dtype : DType? = nil) : self
       params = named_params
       check_names(file.path, file.names, params, prefix, ignore) if strict
       blocks = quantisable_layouts
       params.each do |name, param|
         next unless entry = file.entries[prefix + name]?
         expected = entry.kind.quantised? ? blocks[name]?.try(&.call(param)) : param.shape
-        unless expected && entry.shape == expected && (entry.kind.quantised? || param.value.dtype.f32?)
+        unless expected && entry.shape == expected && (entry.kind.quantised? || param.value.dtype.float?)
           raise ShapeError.new("#{name}: #{file.path} holds #{entry.kind} #{entry.shape}, the model #{param.value.dtype} #{param.shape}")
         end
-        param.value = file[prefix + name, param.value.device]
+        param.value = Module.converted(file[prefix + name, param.value.device], dtype || param.value.dtype)
       end
       self
+    end
+
+    # Returns *value* converted to *dtype* and realised when both are float
+    # dtypes that differ, and *value* itself otherwise.
+    protected def self.converted(value : Tensor, dtype : DType) : Tensor
+      return value unless value.dtype != dtype && value.dtype.float? && dtype.float?
+      value.to(dtype).realize.detach
     end
 
     # Returns, for each parameter that may hold a block format (a `Linear`'s
@@ -228,7 +241,8 @@ module Tensomite
     end
 
     # :ditto:
-    def load(file : SafeTensors, strict : Bool = true, prefix : String = "", ignore : Regex? = nil, transposed : Regex? = nil) : self
+    def load(file : SafeTensors, strict : Bool = true, prefix : String = "", ignore : Regex? = nil, transposed : Regex? = nil,
+             dtype : DType? = nil) : self
       params = named_params
       check_names(file.path, file.names, params, prefix, ignore) if strict
       params.each do |name, param|
@@ -237,10 +251,10 @@ module Tensomite
         unless (flip ? entry.shape.reverse : entry.shape) == param.shape
           raise ShapeError.new("#{name}: #{file.path} holds #{entry.shape}#{" transposed" if flip}, the model #{param.shape}")
         end
-        unless entry.dtype == param.value.dtype
+        unless entry.dtype == param.value.dtype || (entry.dtype.float? && param.value.dtype.float?)
           raise DTypeError.new("#{name}: #{file.path} holds #{entry.dtype}, the model #{param.value.dtype}")
         end
-        value = file[prefix + name, param.value.device]
+        value = Module.converted(file[prefix + name, param.value.device], dtype || param.value.dtype)
         param.value = flip ? value.transpose.contiguous.detach : value
       end
       self
@@ -291,6 +305,26 @@ module Tensomite
     # Moves every parameter to *device*, and returns `self`.
     def to(device : Device) : self
       params.each { |param| param.value = param.value.to(device) }
+      self
+    end
+
+    # Converts every floating-point parameter, `F32`, `BF16` or `F16`, to
+    # *dtype*, one of those three, and returns `self`; integers stay as they
+    # are. A module with quantised weights computes in `F32`, so it converts
+    # only to `F32`.
+    #
+    # ```
+    # GPT2.load("models/gpt2/model.safetensors").to(DType::BF16) # half the memory
+    # ```
+    def to(dtype : DType) : self
+      raise DTypeError.new("modules convert to F32, BF16 or F16, not #{dtype}") unless dtype.float?
+      if params.any?(&.value.dtype.block?)
+        raise DTypeError.new("a module with quantised weights computes in F32; convert it before quantising") unless dtype.f32?
+      end
+      params.each do |param|
+        value = param.value
+        param.value = value.to(dtype).realize.detach if value.dtype.float? && value.dtype != dtype
+      end
       self
     end
 

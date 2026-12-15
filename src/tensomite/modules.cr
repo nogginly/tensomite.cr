@@ -18,9 +18,12 @@ module Tensomite
       @bias = Parameter.new(Tensor.zeros([outputs], device: device), decay: false) if bias
     end
 
-    def forward(x : Tensor) : Tensor
+    # Returns `x · weight + bias`, in *dtype*, by default *x*'s; a quantised
+    # weight gives `F32`. A 16-bit product in `F32` keeps the sums it rounds
+    # otherwise, as a model's logits do.
+    def forward(x : Tensor, dtype : DType = x.dtype) : Tensor
       value = weight.value
-      value.dtype.block? ? x.linear(value, bias.try(&.value)) : x.matmul(value, bias.try(&.value))
+      value.dtype.block? ? x.linear(value, bias.try(&.value)) : x.matmul(value, bias.try(&.value), dtype: dtype)
     end
 
     # Joins the weights of *parts*, `Linear`s that read the same input, into one,
@@ -310,7 +313,7 @@ module Tensomite
       attended = if mask.is_a?(AttentionBand) && dropout.nil?
                    Tensor.attention(q, k, v, scale: scale, causal: true, window: mask.window, form: mask.form)
                  else
-                   mask = Tensor.causal_mask(length, k.shape[-2], q.device, window: mask.window) if mask.is_a?(AttentionBand)
+                   mask = Tensor.causal_mask(length, k.shape[-2], q.device, window: mask.window, dtype: q.dtype) if mask.is_a?(AttentionBand)
                    weights = q.matmul(k.transpose).softmax(scale: scale, mask: mask)
                    weights = dropout.call(weights) if dropout
                    weights.matmul(v)
@@ -339,7 +342,8 @@ module Tensomite
   # angle `p · θ^(-2i/width)`.
   #
   # The cosines and sines of every position up to *context* are computed once,
-  # in `Float32` as PyTorch computes them, and kept on *device*.
+  # in `Float32` as PyTorch computes them, and kept on *device*; a 16-bit *x*
+  # is rotated by them rounded to its dtype, converted on first use.
   #
   # ```
   # rope = RotaryEmbedding.new(64, context: 2048, theta: 10_000.0)
@@ -351,6 +355,7 @@ module Tensomite
     getter theta : Float64
     @cos : Tensor
     @sin : Tensor
+    @tables = {} of DType => {Tensor, Tensor}
 
     def initialize(@width : Int32, @context : Int32, @theta : Float64 = 10_000.0, device : Device = CPU.default)
       raise ShapeError.new("rotary embeddings need an even width, not #{width}") unless width.even?
@@ -373,10 +378,17 @@ module Tensomite
       {@cos.gather(ids).reshape(shape), @sin.gather(ids).reshape(shape)}
     end
 
+    # Returns the cosines and sines in *dtype*.
+    private def tables(dtype : DType) : {Tensor, Tensor}
+      return {@cos, @sin} if dtype.f32?
+      @tables[dtype] ||= {@cos.to(dtype).realize.detach, @sin.to(dtype).realize.detach}
+    end
+
     # Returns *x*, `[tokens, heads, width]`, each token rotated by its entry of
     # *angles* (see `#angles`), as `#call` rotates it at its position.
     def call(x : Tensor, angles : {Tensor, Tensor}) : Tensor
-      x.rope(*angles)
+      cos, sin = angles
+      x.dtype == cos.dtype ? x.rope(cos, sin) : x.rope(cos.to(x.dtype), sin.to(x.dtype))
     end
 
     # Returns *x*, `[..., length, width]`, its rows rotated as positions
@@ -386,7 +398,8 @@ module Tensomite
       unless x.shape[-1] == width && start + length <= context
         raise ShapeError.new("rotary embeddings of width #{width} and context #{context} cannot rotate #{x.shape} from #{start}")
       end
-      x.rope(@cos.slice(0, start, start + length), @sin.slice(0, start, start + length))
+      cos, sin = tables(x.dtype)
+      x.rope(cos.slice(0, start, start + length), sin.slice(0, start, start + length))
     end
   end
 

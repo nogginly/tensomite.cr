@@ -78,16 +78,16 @@ describe "Tensor#to(dtype)" do
     expect_raises(DTypeError, /cannot convert F32 to Q8_0/) { Tensor.zeros([32]).to(DType::Q8_0) }
   end
 
-  it "saves 16-bit tensors in safetensors and GGUF files, which read them back as F32" do
+  it "saves 16-bit tensors in safetensors and GGUF files, which read them back in their dtype" do
     x = Tensor.from([1.0_f32, -2.5_f32, 0.1_f32], [3])
     path = File.tempname("tensomite", ".safetensors")
     begin
       SafeTensors.write(path, {"b" => x.to(DType::BF16), "h" => x.to(DType::F16)})
       file = SafeTensors.open(path)
-      file.entries["b"].stored.should eq "BF16"
-      file.entries["h"].stored.should eq "F16"
-      file["b"].to_a(Float32).should eq [1.0_f32, -2.5_f32, BF16.new(0.1_f32).to_f32]
-      file["h"].to_a(Float32).should eq [1.0_f32, -2.5_f32, F16.new(0.1_f32).to_f32]
+      file.entries["b"].dtype.should eq DType::BF16
+      file.entries["h"].dtype.should eq DType::F16
+      file["b"].to(DType::F32).to_a(Float32).should eq [1.0_f32, -2.5_f32, BF16.new(0.1_f32).to_f32]
+      file["h"].to(DType::F32).to_a(Float32).should eq [1.0_f32, -2.5_f32, F16.new(0.1_f32).to_f32]
     ensure
       File.delete?(path)
     end
@@ -95,8 +95,9 @@ describe "Tensor#to(dtype)" do
     begin
       GGUF.write(path, {"b" => x.to(DType::BF16), "h" => x.to(DType::F16)})
       file = GGUF.open(path)
-      file["b"].to_a(Float32).should eq [1.0_f32, -2.5_f32, BF16.new(0.1_f32).to_f32]
-      file["h"].to_a(Float32).should eq [1.0_f32, -2.5_f32, F16.new(0.1_f32).to_f32]
+      file["b"].dtype.should eq DType::BF16
+      file["b"].to(DType::F32).to_a(Float32).should eq [1.0_f32, -2.5_f32, BF16.new(0.1_f32).to_f32]
+      file["h"].to(DType::F32).to_a(Float32).should eq [1.0_f32, -2.5_f32, F16.new(0.1_f32).to_f32]
     ensure
       File.delete?(path)
     end

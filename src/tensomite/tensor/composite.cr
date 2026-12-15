@@ -256,7 +256,7 @@ module Tensomite
         return Tensor.lazy(Node.new(Op::BandAttention, [q, k, v, stats], q.shape[0...-1] + [v.shape[-1]], q.dtype, q.device,
           scale: scale, band: band))
       end
-      mask = causal_mask(length, positions, q.device, window: window)
+      mask = causal_mask(length, positions, q.device, window: window, dtype: q.dtype)
       mask = mask.expand([group, length, positions]).reshape([group * length, positions]) if group > 1
       attention(q, k, v, scale: scale, mask: mask)
     end
@@ -350,7 +350,7 @@ module Tensomite
       Tensor.cat([slice(-1, half, 2 * half), -slice(-1, 0, half)], -1)
     end
 
-    # Returns an `F32` mask of shape `[rows, cols]` to add to attention scores:
+    # Returns a mask of shape `[rows, cols]`, in *dtype*, to add to attention scores:
     # 0 where query row `i` may attend to key column `j`, and -∞ where `j` lies in
     # its future. The last row sees every column, so with a KV cache holding earlier
     # positions, row `i` sees columns up to `i + cols - rows`. With a *window*,
@@ -359,7 +359,7 @@ module Tensomite
     # ```
     # Tensor.causal_mask(3, 3, window: 1) # rows [0, -∞, -∞], [0, 0, -∞], [-∞, 0, 0]
     # ```
-    def self.causal_mask(rows : Int32, cols : Int32, device : Device = CPU.default, *, window : Int32? = nil) : Tensor
+    def self.causal_mask(rows : Int32, cols : Int32, device : Device = CPU.default, *, window : Int32? = nil, dtype : DType = DType::F32) : Tensor
       raise ShapeError.new("causal mask needs cols >= rows, not #{rows}x#{cols}") unless cols >= rows
       band = AttentionBand.new(rows, window)
       data = Array(Float32).new(rows * cols) do |idx|
@@ -367,7 +367,8 @@ module Tensomite
         first, last = band.keys(i, cols)
         first <= j <= last ? 0f32 : -Float32::INFINITY
       end
-      from(data, [rows, cols], device)
+      mask = from(data, [rows, cols], device)
+      dtype.f32? ? mask : mask.to(dtype)
     end
 
     # True when an op along *axis* can be fused: float data, the last axis, and

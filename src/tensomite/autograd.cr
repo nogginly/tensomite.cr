@@ -133,6 +133,7 @@ module Tensomite
       in Op::Pick  then [g.place(b, a.shape[1], node.ignore), nil] of Tensor?
       in Op::Place then [g.pick(b, node.ignore), nil] of Tensor?
       in Op::MatMul
+        g = g.to(a.dtype)
         grads = [g.matmul(srcs[1].transpose), a.transpose.matmul(g)] of Tensor?
         # The bias's gradient sums g over every row, as an `Add` of the bias
         # expanded to the output would.

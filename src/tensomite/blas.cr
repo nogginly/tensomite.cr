@@ -47,7 +47,7 @@ module Tensomite
     end
 
     def execute(node : Node, output : Buffer) : Nil
-      if node.op == Op::MatMul && node.dtype.f32?
+      if node.op == Op::MatMul && node.dtype.f32? && !node.float16?
         timed(node) { sgemm(node, own(output).memory.unsafe_slice_of(Float32)) }
       else
         super

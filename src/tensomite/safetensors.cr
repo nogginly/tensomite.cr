@@ -4,12 +4,11 @@ module Tensomite
   # Reads and writes [safetensors](https://github.com/huggingface/safetensors) files.
   #
   # The file is memory-mapped once. On a `HostDevice` each tensor whose data is
-  # 4-byte aligned is a realised leaf over its slice of the mapping, so nothing is
-  # copied or read until used. Other tensors are copied into a new buffer: older
-  # writers do not pad the header, which leaves every tensor unaligned.
-  #
-  # `BF16` and `F16` tensors are widened to `F32` when read, so they are always
-  # copies.
+  # aligned to its elements is a realised leaf over its slice of the mapping, so
+  # nothing is copied or read until used. Other tensors are copied into a new
+  # buffer: older writers do not pad the header, which can leave tensors
+  # unaligned. `F32`, `BF16`, `F16` and `I32` tensors are read in their own
+  # dtype; `Module#load` converts them to its parameters'.
   #
   # ```
   # weights = SafeTensors.open("model.safetensors")
@@ -18,18 +17,10 @@ module Tensomite
   # ```
   class SafeTensors
     # The dtype, shape and byte range, within the data section, of one tensor.
-    # *stored* is the file's name for its dtype, such as `BF16`, and *dtype* the
-    # dtype it is read as.
-    record Entry, dtype : DType, shape : Array(Int32), start : Int64, stop : Int64, stored : String do
-      # Returns true when the values are widened as they are read.
-      def widened? : Bool
-        stored != dtype.to_s
-      end
-    end
+    record Entry, dtype : DType, shape : Array(Int32), start : Int64, stop : Int64
 
-    # The bytes per element of each dtype stored in a different one, by name,
-    # and the dtype it is read as.
-    WIDENED = {"BF16" => {2, DType::F32}, "F16" => {2, DType::F32}}
+    # The dtypes safetensors files hold that tensomite reads, by their names there.
+    DTYPES = {"F32" => DType::F32, "BF16" => DType::BF16, "F16" => DType::F16, "I32" => DType::I32}
 
     getter path : String
     @mapping : MappedFile
@@ -125,11 +116,7 @@ module Tensomite
       raise Error.new("#{name}: #{count} elements is over the limit of #{Int32::MAX} for one tensor") if count > Int32::MAX
       bytes = @mapping.memory(@data_start + entry.start, length)
       buffer =
-        if entry.widened?
-          values = Slice(Float32).new(count.to_i32)
-          entry.stored == "F16" ? F16.widen(bytes, values) : BF16.widen(bytes, values)
-          device.alloc(4_i64 * count).tap { |buf| device.upload(buf, Memory.new(values.to_unsafe.as(UInt8*), 4_i64 * count)) }
-        elsif device.is_a?(HostDevice) && bytes.pointer.address % 4 == 0
+        if device.is_a?(HostDevice) && bytes.pointer.address % entry.dtype.bytes_for(1) == 0
           device.adopt(bytes, @mapping)
         else
           device.alloc(bytes.size).tap { |buf| device.upload(buf, bytes) }
@@ -139,7 +126,7 @@ module Tensomite
 
     # Parses the JSON header and checks every entry against the file.
     #
-    # 1. Maps each safetensors dtype name onto the `DType` it is read as.
+    # 1. Maps each safetensors dtype name onto its `DType`.
     # 2. Checks that each byte range fits the data section and holds exactly the
     #    bytes its shape needs.
     private def parse_header(json : String) : Hash(String, Entry)
@@ -150,18 +137,13 @@ module Tensomite
         code = info["dtype"].as_s
         shape = info["shape"].as_a.map(&.as_i)
         count = shape.product(1)
-        dtype, size = case code
-                      when "F32" then {DType::F32, DType::F32.bytes_for(count)}
-                      when "I32" then {DType::I32, DType::I32.bytes_for(count)}
-                      else
-                        width, wide = WIDENED[code]? || raise DTypeError.new("#{name}: safetensors dtype #{code} is not supported yet")
-                        {wide, width * count}
-                      end
+        dtype = DTYPES[code]? || raise DTypeError.new("#{name}: safetensors dtype #{code} is not supported yet")
+        size = dtype.bytes_for(count)
         start, stop = info["data_offsets"].as_a.map(&.as_i64)
         unless 0 <= start <= stop <= data_size && stop - start == size.to_i64
           raise Error.new("#{name}: byte range #{start}...#{stop} does not hold #{code} #{shape}")
         end
-        result[name] = Entry.new(dtype, shape, start, stop, code)
+        result[name] = Entry.new(dtype, shape, start, stop)
       end
       result
     end

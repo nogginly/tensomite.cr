@@ -171,13 +171,18 @@ module Tensomite
 
     # Returns the model at *path*, with its weights on *device*: a GGUF file
     # when *path* ends in `.gguf`, else a Hugging Face directory, from its
-    # `config.json` and `model.safetensors`. `BF16` and `F16` weights are
-    # widened to `F32`.
-    def self.load(path : String, device : Device = CPU.default) : Llama
-      return load(GGUF.open(path), device) if path.ends_with?(".gguf")
+    # `config.json` and `model.safetensors`. Float weights load in *dtype*,
+    # `F32`, `BF16` or `F16`, whatever the file holds, and the model computes
+    # in it (see `Module#to(dtype)`).
+    #
+    # ```
+    # model = Llama.load("models/smollm2-135m-instruct", dtype: DType::BF16) # as stored, half of F32's memory
+    # ```
+    def self.load(path : String, device : Device = CPU.default, dtype : DType = DType::F32) : Llama
+      return load(GGUF.open(path), device, dtype) if path.ends_with?(".gguf")
       config = Config.from_json(File.read(File.join(path, "config.json")))
       new(config, Builder.new(device: device, init: Init.placeholder))
-        .load(File.join(path, "model.safetensors"), transposed: TRANSPOSED)
+        .load(File.join(path, "model.safetensors"), transposed: TRANSPOSED, dtype: dtype)
         .tap(&.merge_projections)
     end
 
@@ -185,14 +190,14 @@ module Tensomite
     #
     # 1. Reads the configuration from the metadata.
     # 2. Reads each parameter's tensor by its GGUF name, raising for a missing
-    #    one or for any tensor left over.
+    #    one or for any tensor left over, and converts float tensors to *dtype*.
     # 3. Undoes llama.cpp's reordering of each head's query and key rows,
     #    which pairs features `(2i, 2i + 1)` for its own rotary embeddings,
     #    back to Hugging Face's `(i, i + width/2)`.
     # 4. Transposes each `F32` `Linear` weight, stored `[outputs, inputs]`, into
     #    tensomite's `[inputs, outputs]`. Quantised weights stay as they are
     #    stored, which is the layout `Linear` applies them in.
-    def self.load(file : GGUF, device : Device = CPU.default) : Llama
+    def self.load(file : GGUF, device : Device = CPU.default, dtype : DType = DType::F32) : Llama
       config = config(file)
       model = new(config, Builder.new(device: device, init: Init.placeholder))
       used = Set(String).new
@@ -200,7 +205,7 @@ module Tensomite
         key = gguf_name(name)
         raise Error.new("#{file.path} lacks #{key}") unless file.has_key?(key)
         used << key
-        value = file[key, device]
+        value = Module.converted(file[key, device], dtype)
         if TRANSPOSED.matches?(name)
           heads = name.ends_with?("q_proj.weight") ? config.heads : name.ends_with?("k_proj.weight") ? config.kv_heads : nil
           value = unpermute(value, heads) if heads
@@ -262,7 +267,7 @@ module Tensomite
         raise ShapeError.new("#{length} positions exceed the context of #{config.context}")
       end
       x = Tensomite.scope("embedding") { @model.embed_tokens.call(ids).reshape([batch * length, config.width]) }
-      mask = attention_form.composite? ? Tensor.causal_mask(length, length, device).named("causal mask") : AttentionBand.new(length, form: attention_form)
+      mask = attention_form.composite? ? Tensor.causal_mask(length, length, device, dtype: compute_dtype).named("causal mask") : AttentionBand.new(length, form: attention_form)
       Tensomite.scope("layers") { @model.layers.each { |block| x = block.call(x, mask, rope) } }
       head(x)
     end
@@ -281,7 +286,7 @@ module Tensomite
         raise ShapeError.new("#{past + count} positions exceed the context of #{config.context}")
       end
       x = Tensomite.scope("embedding") { @model.embed_tokens.call(Tensor.from(ids, [count], device).named("ids")) }
-      mask = Tensor.causal_mask(count, past + count, device).named("causal mask")
+      mask = Tensor.causal_mask(count, past + count, device, dtype: compute_dtype).named("causal mask")
       Tensomite.scope("layers") do
         @model.layers.each_with_index { |block, layer| x = block.call(x, mask, rope, cache.layers[layer]) }
       end
@@ -303,13 +308,20 @@ module Tensomite
       head(x)
     end
 
+    # Returns the dtype the model computes in: its weights', after `#to(dtype)`,
+    # or `F32` when they are quantised. Its logits are `F32` either way.
+    def compute_dtype : DType
+      table = @model.embed_tokens.weight.value.dtype
+      table.block? ? DType::F32 : table
+    end
+
     private def head(x : Tensor) : Tensor
       Tensomite.scope("head") do
         normed = @model.norm.call(x)
         if lm_head = @lm_head
-          lm_head.call(normed)
+          lm_head.call(normed, DType::F32)
         else
-          normed.linear(@model.embed_tokens.weight.value)
+          normed.linear(@model.embed_tokens.weight.value, dtype: DType::F32)
         end
       end
     end

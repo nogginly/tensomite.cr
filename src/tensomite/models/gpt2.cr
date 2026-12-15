@@ -83,31 +83,34 @@ module Tensomite
     # A *path* ending in `.gguf` loads a GGUF file as `Module#save` writes one,
     # quantised weights included, with *heads* from its `gpt2.heads` metadata
     # when it has some (see `#save_gguf`).
-    def self.load(path : String, heads : Int32 = 12, device : Device = CPU.default) : GPT2
-      return new(GGUF.open(path), heads, device) if path.ends_with?(".gguf")
-      new(SafeTensors.open(path), heads, device)
+    #
+    # Float weights load in *dtype*, `F32`, `BF16` or `F16`, whatever the file
+    # holds, and the model computes in it (see `Module#to(dtype)`).
+    def self.load(path : String, heads : Int32 = 12, device : Device = CPU.default, dtype : DType = DType::F32) : GPT2
+      return new(GGUF.open(path), heads, device, dtype) if path.ends_with?(".gguf")
+      new(SafeTensors.open(path), heads, device, dtype)
     end
 
     # Returns the model in *file*, a GGUF file as `#save_gguf` writes one.
     # Sizes other than *heads* come from the weight shapes, and *heads* from the
     # file's `gpt2.heads` metadata when it has some.
-    def self.new(file : GGUF, heads : Int32, device : Device) : GPT2
+    def self.new(file : GGUF, heads : Int32, device : Device, dtype : DType = DType::F32) : GPT2
       vocab, width = file.entries["wte.weight"].shape
       context = file.entries["wpe.weight"].shape[0]
       layers = (0..).index! { |i| !file.has_key?("h.#{i}.ln_1.weight") }
       heads = file.metadata["gpt2.heads"]?.try(&.as_s.to_i) || heads
-      new(Config.new(layers, heads, width, context, vocab), Builder.new(device: device, init: Init.placeholder)).load(file)
+      new(Config.new(layers, heads, width, context, vocab), Builder.new(device: device, init: Init.placeholder)).load(file, dtype: dtype)
     end
 
     # Returns the model from *weights*, named as by Hugging Face with or without the
     # `transformer.` prefix. Sizes other than *heads* come from the weight shapes.
-    def self.new(weights : SafeTensors, heads : Int32, device : Device) : GPT2
+    def self.new(weights : SafeTensors, heads : Int32, device : Device, dtype : DType = DType::F32) : GPT2
       prefix = weights.has_key?("transformer.wte.weight") ? "transformer." : ""
       vocab, width = weights.entries[prefix + "wte.weight"].shape
       context = weights.entries[prefix + "wpe.weight"].shape[0]
       layers = (0..).index! { |i| !weights.has_key?("#{prefix}h.#{i}.ln_1.weight") }
       config = Config.new(layers, heads, width, context, vocab)
-      new(config, Builder.new(device: device, init: Init.placeholder)).load(weights, prefix: prefix, ignore: IGNORED)
+      new(config, Builder.new(device: device, init: Init.placeholder)).load(weights, prefix: prefix, ignore: IGNORED, dtype: dtype)
     end
 
     # Returns a model of *config*'s sizes, its parts made by *build*.
@@ -154,10 +157,10 @@ module Tensomite
       mask = if !attention_form.composite? && dropout.nil?
                AttentionBand.new(length, form: attention_form)
              else
-               Tensor.causal_mask(length, length, device).named("causal mask")
+               Tensor.causal_mask(length, length, device, dtype: compute_dtype).named("causal mask")
              end
       @h.each { |block| x = block.call(x, mask, dropout: dropout) }
-      Tensomite.scope("head") { @ln_f.call(x).linear(@wte.weight.value) }
+      Tensomite.scope("head") { @ln_f.call(x).linear(@wte.weight.value, dtype: DType::F32) }
     end
 
     # Returns the unrealised logits of *ids* from an empty cache, for diagrams
@@ -165,6 +168,13 @@ module Tensomite
     # block, holding `attn` and `mlp`, then `head`.
     def graph(ids : Array(Int32)) : Tensor
       logits(ids, new_cache)
+    end
+
+    # Returns the dtype the model computes in: its weights', after `#to(dtype)`,
+    # or `F32` when they are quantised. Its logits are `F32` either way.
+    def compute_dtype : DType
+      table = @wte.weight.value.dtype
+      table.block? ? DType::F32 : table
     end
 
     # Returns the embeddings of positions `start...start + count`: a slice of
@@ -186,7 +196,7 @@ module Tensomite
       end
       @h.each_with_index { |block, layer| x = block.call(x, pack, cache.layers[layer]) }
       x = last_rows(x, ids) if last
-      Tensomite.scope("head") { @ln_f.call(x).linear(@wte.weight.value) }
+      Tensomite.scope("head") { @ln_f.call(x).linear(@wte.weight.value, dtype: DType::F32) }
     end
 
     # Returns the logits of *ids* after the positions in *cache*, unrealised, and
@@ -205,10 +215,10 @@ module Tensomite
       x = Tensomite.scope("embedding") do
         @wte.call(Tensor.from(ids, [count], device).named("ids")) + positions(past, count)
       end
-      mask = Tensor.causal_mask(count, past + count, device).named("causal mask")
+      mask = Tensor.causal_mask(count, past + count, device, dtype: compute_dtype).named("causal mask")
       @h.each_with_index { |block, layer| x = block.call(x, mask, cache.layers[layer]) }
       x = x.slice(0, count - 1, count) if last
-      Tensomite.scope("head") { @ln_f.call(x).linear(@wte.weight.value) }
+      Tensomite.scope("head") { @ln_f.call(x).linear(@wte.weight.value, dtype: DType::F32) }
     end
   end
 end
