@@ -212,13 +212,14 @@ module Tensomite
     # Tensor.attention(q, k, v, scale: 0.125, causal: true, form: :flash)
     # ```
     #
-    # On a device that `Device#fuses_attention?`, with `F32` data, at most
-    # `ATTENTION_ROWS` rows per head, `ATTENTION_POSITIONS` positions and
-    # `ATTENTION_COLUMNS` value columns, as decoding has, it is one op
-    # (`Op::Attention`), whose scores never leave the GPU; it adds in the
-    # composite's orders, so on a shape-invariant device it has the
-    # composite's bits. Otherwise it is the composite: a matmul, a fused
-    # softmax and a matmul.
+    # On a device that `Device#fuses_attention?`, with q, k, v and any mask in
+    # one dtype, at most `ATTENTION_ROWS` rows per head, `ATTENTION_POSITIONS`
+    # positions and `ATTENTION_COLUMNS` value columns, as decoding has, it is
+    # one op (`Op::Attention`), whose scores never leave the GPU; it adds in
+    # the composite's orders, so on a shape-invariant device it has the
+    # composite's bits in `F32`. In `BF16` or `F16` it rounds only its output,
+    # where the composite also rounds the scores and the weights. Otherwise it
+    # is the composite: a matmul, a fused softmax and a matmul.
     def self.attention(q : Tensor, k : Tensor, v : Tensor, *, scale : Number, mask : Tensor? = nil,
                        causal : Bool = false, window : Int32? = nil, group : Int32 = 1, form : AttentionForm? = nil) : Tensor
       if causal
@@ -303,7 +304,8 @@ module Tensomite
 
     # Returns true when `.attention` of these makes one `Op::Attention`.
     private def self.attention_fusable?(q : Tensor, k : Tensor, v : Tensor, mask : Tensor?) : Bool
-      return false unless q.device.fuses_attention? && {q, k, v}.all?(&.dtype.f32?) && mask.try(&.dtype.f32?) != false
+      return false unless q.device.fuses_attention? && q.dtype.float? && {k, v}.all? { |other| other.dtype == q.dtype }
+      return false unless mask.nil? || mask.dtype == q.dtype
       return false unless attention_shapes?(q, k, v)
       return false unless q.shape[-2] <= ATTENTION_ROWS && 0 < k.shape[-2] <= ATTENTION_POSITIONS && v.shape[-1] <= ATTENTION_COLUMNS
       scores = q.shape[0...-1] + [k.shape[-2]]
@@ -323,7 +325,7 @@ module Tensomite
     # of the pairs `(i, i + width/2)` of the last axis, for *cos* and *sin* that
     # broadcast to this shape.
     #
-    # With `F32` data it is one fused op (`Op::Rope`), which computes what the
+    # With float data it is one fused op (`Op::Rope`), which computes what the
     # composite computes, operation for operation, on every device: it has only
     # multiplications, a negation and an addition, each exact in IEEE arithmetic.
     def rope(cos : Tensor, sin : Tensor) : Tensor

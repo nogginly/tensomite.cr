@@ -181,12 +181,11 @@ module Tensomite
     private TWO_PASS_GROUPS = 256
 
     private BINARY = {
-      Op::Add => "add_f32", Op::Sub => "sub_f32", Op::Mul => "mul_f32", Op::Div => "div_f32",
-      Op::Maximum => "maximum_f32", Op::GreaterEqual => "greater_equal_f32",
+      Op::Add => "add", Op::Sub => "sub", Op::Mul => "mul", Op::Div => "div",
+      Op::Maximum => "maximum", Op::GreaterEqual => "greater_equal",
     }
     private UNARY = {
-      Op::Exp => "exp_f32", Op::Log => "log_f32", Op::Tanh => "tanh_f32", Op::Sqrt => "sqrt_f32",
-      Op::Copy => "copy_f32",
+      Op::Exp => "exp", Op::Log => "log", Op::Tanh => "tanh", Op::Sqrt => "sqrt", Op::Copy => "copy",
     }
 
     # A view as the kernels' `View` struct: ndim, offset, shape and strides of
@@ -511,11 +510,12 @@ module Tensomite
       return launch_float16(kernels, node, output) if node.float16?
       return launch_blocks(kernels, node, output) if node.reads_blocks?
       return false unless node.gpu_eligible?(MAX_DIMS)
-      launch_f32(kernels, node, output)
+      launch_native(kernels, node, output)
     end
 
-    # Queues the kernel of an `F32` node, as `#launch` does.
-    private def launch_f32(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
+    # Queues the kernel of an `F32` node, or of a 16-bit node whose kernels read
+    # and write its dtype (see `#native_float16?`), as `#launch` does.
+    private def launch_native(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
       case node.op
       when Op::Sum, Op::Max                                                                                                then launch_reduce(kernels, node, output)
       when Op::Cat                                                                                                         then launch_cat(kernels, node, output)
@@ -536,11 +536,14 @@ module Tensomite
     # Queues the kernels of a node that makes or reads `BF16` or `F16` values
     # and returns true, or returns false when they have none. `Convert` has its
     # own kernels, and the ops that only move elements move their bits.
-    # `MatMul` reads 16-bit operands in its kernels, which sum in `F32` as for
-    # `F32` operands. Every other op widens its 16-bit sources to `F32` copies,
-    # runs its `F32` kernels, and rounds its result once, as the host does.
+    # `MatMul` and the ops `#native_float16?` accepts read and write 16-bit
+    # values in their kernels, which compute in `F32` as for `F32` operands and
+    # round each result once. Every other op widens its 16-bit sources to `F32`
+    # copies, runs its `F32` kernels, and rounds its result once, as the host
+    # does.
     private def launch_float16(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
       return false unless node.srcs.all? { |src| src.ndim <= MAX_DIMS }
+      return launch_native(kernels, node, output) if native_float16?(node)
       case node.op
       when Op::Convert
         src = node.srcs.first
@@ -552,22 +555,24 @@ module Tensomite
       when Op::Write     then launch_write(kernels, node, output, "copy_into_u16")
       when Op::WriteRows then launch_write_rows(kernels, node, output, "write_rows_u16")
       when Op::Gather    then launch_rows(kernels, node, output, "gather_u16")
-      when Op::MatMul    then launch_matmul_float16(kernels, node, output)
+      when Op::MatMul    then launch_matmul(kernels, node, output)
       else                    return launch_widened(kernels, node, output)
       end
       true
     end
 
-    # A `MatMul` of 16-bit operands, with an `F32` bias or a 16-bit one
-    # widened, into the output or, for a 16-bit result, an `F32` copy rounded
-    # into it.
-    private def launch_matmul_float16(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
-      temps = [] of CUDABuffer
-      srcs = node.srcs.map_with_index { |src, i| i == 2 && src.dtype.float16? ? widen(kernels, src, temps) : src }
-      target = node.dtype.float16? ? temp(node.size, temps) : output
-      launch_matmul(kernels, node.with(srcs, DType::F32), target, kind(node.srcs.first.dtype))
-      narrow(kernels, target, output, node) if node.dtype.float16?
-      temps.each(&.release)
+    # The ops whose kernels read and write 16-bit values when every float
+    # source is in the node's dtype.
+    private NATIVE_FLOAT16 = [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Maximum, Op::GreaterEqual, Op::Exp, Op::Log,
+                              Op::Tanh, Op::Sqrt, Op::Softmax, Op::LogSoftmax, Op::LayerNorm, Op::RMSNorm, Op::Rope,
+                              Op::Kernel, Op::Attention, Op::RaggedAttention]
+
+    # Returns true when *node*, in `BF16` or `F16`, runs its own kernels on its
+    # 16-bit sources: an op in `NATIVE_FLOAT16` other than band attention,
+    # every float source in the node's dtype.
+    private def native_float16?(node : Node) : Bool
+      return false unless node.dtype.float16? && NATIVE_FLOAT16.includes?(node.op) && node.band.nil?
+      node.srcs.all? { |src| src.dtype == node.dtype || (src.dtype.i32? && node.op == Op::RaggedAttention) }
     end
 
     # Any other op: its `F32` kernels on widened sources, into the output or an
@@ -619,7 +624,7 @@ module Tensomite
       items = q.size // width
       return if items == 0
       scale = node.scale || raise Error.new("attention needs a scale")
-      context.launch(kernels["attention_f32"], items, ATTENTION_THREADS, pointer(q), pointer(k), pointer(v),
+      context.launch(kernels["attention_#{kind(node.dtype)}"], items, ATTENTION_THREADS, pointer(q), pointer(k), pointer(v),
         mask ? pointer(mask) : pointer(q), output.pointer, view_args(q.view), view_args(k.view), view_args(v.view),
         view_args((mask || q).view), q.shape[-2].to_u32, k.shape[-2].to_u32, width.to_u32, v.shape[-1].to_u32,
         scale, mask ? 1_u32 : 0_u32)
@@ -659,7 +664,7 @@ module Tensomite
       items = q.shape[0] * q.shape[1]
       return if items == 0
       scale = node.scale || raise Error.new("attention needs a scale")
-      context.launch(kernels["attention_ragged_f32"], items, ATTENTION_THREADS, pointer(q), pointer(k), pointer(v),
+      context.launch(kernels["attention_ragged_#{kind(node.dtype)}"], items, ATTENTION_THREADS, pointer(q), pointer(k), pointer(v),
         pointer(table), output.pointer, view_args(q.view), view_args(k.view), view_args(v.view), view_args(table.view),
         q.shape[1].to_u32, k.shape[1].to_u32, k.shape[2].to_u32, q.shape[2].to_u32, v.shape[3].to_u32, scale)
     end
@@ -672,7 +677,7 @@ module Tensomite
       when Op::Dropout then launch_dropout(kernels, node, output)
       else
         x, cos, sin = node.srcs
-        run(kernels["rope_f32"], node.size, pointer(x), pointer(cos), pointer(sin), output.pointer,
+        run(kernels["rope_#{kind(node.dtype)}"], node.size, pointer(x), pointer(cos), pointer(sin), output.pointer,
           view_args(x.view), view_args(cos.view), view_args(sin.view), node.shape.last.to_u32, node.size.to_u32)
       end
     end
@@ -684,10 +689,10 @@ module Tensomite
       n = node.size.to_u32
       if srcs.size == 2 && (name = BINARY[node.op]?)
         a, b = srcs
-        run(kernels[name], node.size, pointer(a), pointer(b), output.pointer, elementwise_view_args(a.view), elementwise_view_args(b.view), n)
+        run(kernels["#{name}_#{kind(node.dtype)}"], node.size, pointer(a), pointer(b), output.pointer, elementwise_view_args(a.view), elementwise_view_args(b.view), n)
       elsif srcs.size == 1 && (name = UNARY[node.op]?)
         a = srcs.first
-        run(kernels[name], node.size, pointer(a), output.pointer, elementwise_view_args(a.view), n)
+        run(kernels["#{name}_#{kind(node.dtype)}"], node.size, pointer(a), output.pointer, elementwise_view_args(a.view), n)
       else
         return false
       end
@@ -825,19 +830,20 @@ module Tensomite
     # `TILE_PATCH` x `TILE_PATCH` patch. `TwoPass` launches one block per
     # `DECODE_COLS` columns, chunk of `k` and `DECODE_ROWS` rows of each batch
     # matrix, then one thread per output.
-    private def launch_matmul(kernels : Kernels, node : Node, output : CUDABuffer, kind : String = "f32") : Nil
+    private def launch_matmul(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
       a, b = node.srcs[0], node.srcs[1]
       m, k, n = a.shape[-2], a.shape[-1], b.shape[-1]
       return if node.size == 0
+      kind = matmul_kind(node)
       args = {pointer(a), pointer(b), output.pointer, view_args(a.view), view_args(b.view), bias_pointer(node), m.to_u32, k.to_u32, n.to_u32}
       case matmul_mode
       in .serial?
         run(kernels["matmul_#{kind}"], node.size, *args, node.size.to_u32)
       in .tiled_two_pass?
-        launch_tiled_two_pass(kernels, node, output, m, k, n, kind)
+        launch_tiled_two_pass(kernels, node, output, m, k, n)
       in .split?, .tiled?, .auto?
         if matmul_mode.auto? && m >= TILED_ROWS && two_pass?(node, m, k, n)
-          launch_tiled_two_pass(kernels, node, output, m, k, n, kind)
+          launch_tiled_two_pass(kernels, node, output, m, k, n)
         elsif matmul_mode.tiled? || (matmul_mode.auto? && m >= TILED_ROWS)
           rows, cols = matmul_tile.block
           grid = {(n + cols - 1) // cols, (m + rows - 1) // rows, node.size // (m * n)}
@@ -845,23 +851,30 @@ module Tensomite
         elsif matmul_mode.split? || b.view.strides.last == 1
           context.launch(kernels["matmul_split_#{kind}"], {(n + COLS - 1) // COLS, node.size // n, 1}, {COLS, SLICES}, *args)
         else
-          launch_two_pass(kernels, node, output, m, k, n, kind)
+          launch_two_pass(kernels, node, output, m, k, n)
         end
       in .two_pass?
-        launch_two_pass(kernels, node, output, m, k, n, kind)
+        launch_two_pass(kernels, node, output, m, k, n)
       end
     end
 
-    private def launch_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32, kind : String) : Nil
+    # Returns the suffix of a product's kernels: its operands' kind, then
+    # `_f32` when 16-bit operands make an `F32` result.
+    private def matmul_kind(node : Node) : String
+      operands = node.srcs.first.dtype
+      node.dtype == operands ? kind(operands) : "#{kind(operands)}_f32"
+    end
+
+    private def launch_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32) : Nil
       a, b = node.srcs[0], node.srcs[1]
       chunks = (k + CHUNK - 1) // CHUNK
       scratch = scratch(node.size * chunks * 4)
       if chunks > 0
         grid = {(n + DECODE_COLS - 1) // DECODE_COLS, chunks, node.size // (m * n) * ((m + DECODE_ROWS - 1) // DECODE_ROWS)}
-        context.launch(kernels["matmul_chunks_#{kind}"], grid, {DECODE_COLS, 1}, pointer(a), pointer(b), scratch,
+        context.launch(kernels["matmul_chunks_#{kind(a.dtype)}"], grid, {DECODE_COLS, 1}, pointer(a), pointer(b), scratch,
           view_args(a.view), view_args(b.view), m.to_u32, k.to_u32, n.to_u32)
       end
-      run(kernels["matmul_chunk_sums_f32"], node.size, scratch, output.pointer, bias_pointer(node), m.to_u32, k.to_u32, n.to_u32, node.size.to_u32)
+      run(kernels["matmul_chunk_sums_#{matmul_kind(node)}"], node.size, scratch, output.pointer, bias_pointer(node), m.to_u32, k.to_u32, n.to_u32, node.size.to_u32)
     end
 
     # Returns true when a product has fewer than `TWO_PASS_BLOCKS` blocks of
@@ -873,7 +886,7 @@ module Tensomite
 
     # TiledTwoPass: one block per 64 x 64 outputs of each batch matrix and run of
     # chunks of `k`, then one thread per output.
-    private def launch_tiled_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32, kind : String) : Nil
+    private def launch_tiled_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32) : Nil
       a, b = node.srcs[0], node.srcs[1]
       chunks = (k + CHUNK - 1) // CHUNK
       blocks = {(n + 63) // 64, (m + 63) // 64, node.size // (m * n)}
@@ -882,10 +895,10 @@ module Tensomite
       runs = (chunks + run - 1) // run
       scratch = scratch(node.size * chunks * 4)
       if runs > 0
-        context.launch(kernels["matmul_tiled_chunks_64x64_#{kind}"], {blocks[0], blocks[1], blocks[2] * runs}, {64 // TILE_PATCH, 64 // TILE_PATCH},
+        context.launch(kernels["matmul_tiled_chunks_64x64_#{kind(a.dtype)}"], {blocks[0], blocks[1], blocks[2] * runs}, {64 // TILE_PATCH, 64 // TILE_PATCH},
           pointer(a), pointer(b), scratch, view_args(a.view), view_args(b.view), m.to_u32, k.to_u32, n.to_u32, run.to_u32)
       end
-      run(kernels["matmul_chunk_sums_f32"], node.size, scratch, output.pointer, bias_pointer(node), m.to_u32, k.to_u32, n.to_u32, node.size.to_u32)
+      run(kernels["matmul_chunk_sums_#{matmul_kind(node)}"], node.size, scratch, output.pointer, bias_pointer(node), m.to_u32, k.to_u32, n.to_u32, node.size.to_u32)
     end
 
     # Queues the kernels of an op that reads a block-format tensor and returns
@@ -967,7 +980,7 @@ module Tensomite
       weight = node.srcs[1]? || src
       epsilon = node.epsilon || raise Error.new("rmsnorm needs an epsilon")
       weighted = node.srcs.size > 1 ? 1_u32 : 0_u32
-      context.launch(kernels["rmsnorm_f32"], rows, CUDA.norm_threads(n), pointer(src), pointer(weight), output.pointer,
+      context.launch(kernels["rmsnorm_#{kind(node.dtype)}"], rows, CUDA.norm_threads(n), pointer(src), pointer(weight), output.pointer,
         view_args(src.view), view_args(weight.view), n.to_u32, epsilon.to_f32, weighted)
     end
 
@@ -995,14 +1008,14 @@ module Tensomite
       elsif node.op == Op::LayerNorm
         weight, bias = node.srcs[1], node.srcs[2]
         epsilon = node.epsilon || raise Error.new("layernorm needs an epsilon")
-        context.launch(kernels["layernorm_f32"], rows, threads, pointer(src), pointer(weight), pointer(bias), output.pointer,
+        context.launch(kernels["layernorm_#{kind(node.dtype)}"], rows, threads, pointer(src), pointer(weight), pointer(bias), output.pointer,
           view_args(src.view), view_args(weight.view), view_args(bias.view), n.to_u32, epsilon.to_f32)
       elsif node.op == Op::LayerNormGrad
         launch_layernorm_grad(kernels, node, output, rows, threads)
       elsif node.op == Op::SoftmaxGrad || node.op == Op::LogSoftmaxGrad || node.softmax_flags != 0
         launch_softmax_with(kernels, node, output, rows, threads)
       else
-        name = node.op == Op::Softmax ? "softmax_f32" : "log_softmax_f32"
+        name = "#{node.op == Op::Softmax ? "softmax" : "log_softmax"}_#{kind(node.dtype)}"
         context.launch(kernels[name], rows, threads, pointer(src), output.pointer, view_args(src.view), n.to_u32)
       end
     end
@@ -1025,7 +1038,7 @@ module Tensomite
       src = node.srcs.first
       other = node.srcs[1]? || src
       name = case node.op
-             when Op::Softmax        then "softmax_scaled_f32"
+             when Op::Softmax        then "softmax_scaled_#{kind(node.dtype)}"
              when Op::LogSoftmaxGrad then "log_softmax_grad_f32"
              else                         "softmax_grad_f32"
              end
@@ -1045,7 +1058,8 @@ module Tensomite
     # compiled the first time the kernel runs on this device.
     private def launch_kernel(node : Node, output : CUDABuffer) : Nil
       kernel = node.kernel || raise Error.new("kernel node without a kernel")
-      compiled = @macro_kernels[kernel.cuda_name] ||= context.load(CUDA.compile(PRELUDE + kernel.cuda, CUDA.target_arch(gpu), "#{kernel.cuda_name}.cu"))
+      name = kernel.cuda_name(node.dtype)
+      compiled = @macro_kernels[name] ||= context.load(CUDA.compile(PRELUDE + kernel.cuda(node.dtype), CUDA.target_arch(gpu), "#{name}.cu"))
       return if node.size == 0
       # Arguments by kind, each loop over one type: the inputs' pointers, the
       # output's, the inputs' views, then the count.
@@ -1055,7 +1069,7 @@ module Tensomite
       params << Pointer.malloc(1, output.pointer).as(Void*)
       srcs.each { |src| params << Pointer.malloc(1, elementwise_view_args(src.view)).as(Void*) }
       params << Pointer.malloc(1, node.size.to_u32).as(Void*)
-      context.launch_params(compiled[kernel.cuda_name], {(node.size + BLOCK - 1) // BLOCK, 1, 1}, {BLOCK, 1}, params)
+      context.launch_params(compiled[name], {(node.size + BLOCK - 1) // BLOCK, 1, 1}, {BLOCK, 1}, params)
     end
 
     # Returns the kernels' `Inverse` for *view*: the stride, size and row-major
