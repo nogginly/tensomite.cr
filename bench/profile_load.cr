@@ -7,7 +7,7 @@ module ProfileBench
   DECODE   = 32
   PREFILLS =  4
 
-  USAGE = "usage: PATH [HEADS] [--prefill N] [--quantize TYPE]: a GPT-2 model.safetensors (with its heads, " \
+  USAGE = "usage: PATH [HEADS] [--prefill N] [--quantize TYPE | --dtype BF16|F16]: a GPT-2 model.safetensors (with its heads, " \
           "12 by default), a Llama-family directory, or a Llama GGUF file"
 
   # Returns the model path, GPT-2's heads, the prefill length, if any, and the
@@ -18,6 +18,14 @@ module ProfileBench
     quantize = option("--quantize").try { |name| Tensomite::DType.parse(name) }
     heads = ARGV[1]?.try { |arg| arg.starts_with?("--") ? nil : arg.to_i } || 12
     {path, heads, prefill, quantize}
+  end
+
+  # Returns the dtype to load the model in, from `--dtype`, `F32` by default.
+  def self.dtype : Tensomite::DType
+    dtype = option("--dtype").try { |name| Tensomite::DType.parse(name) } || Tensomite::DType::F32
+    abort "--dtype is F32, BF16 or F16" unless dtype.float?
+    abort "--quantize computes in F32; leave out --dtype" if option("--quantize") && !dtype.f32?
+    dtype
   end
 
   # Returns the value given for option *name*, as `--name VALUE`, if any.

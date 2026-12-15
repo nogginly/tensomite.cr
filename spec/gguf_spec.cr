@@ -20,13 +20,15 @@ describe GGUF do
     file.entries["blk.0.attn_k.weight"].kind.should eq GGUF::Kind::F32
   end
 
-  it "reads tensors on every device, widening F16" do
+  it "reads tensors on every device, F16 as F16" do
     safetensors = SafeTensors.open("#{dir}/model.safetensors")
     half = GGUF.open("#{dir}/model-f16.gguf")
     expected = safetensors["model.layers.0.self_attn.v_proj.weight"].to_a(Float32)
     DEVICES.each do |device|
       file["blk.0.attn_v.weight", device].to_a(Float32).should eq expected
-      half["blk.0.attn_v.weight", device].to_a(Float32).should eq expected.map { |value| F16.new(value).to_f32 }
+      value = half["blk.0.attn_v.weight", device]
+      value.dtype.should eq DType::F16
+      value.to(DType::F32).to_a(Float32).should eq expected.map { |element| F16.new(element).to_f32 }
     end
   end
 

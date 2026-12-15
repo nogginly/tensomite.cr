@@ -39,7 +39,7 @@ def profile(model : M, device : HostDevice, prompt : Int32, decode : Int32) : Ni
 end
 
 if ProfileBench.llama?(path)
-  profile(ProfileBench.quantize(Llama.load(path, device), quantize), device, prompt, decode)
+  profile(ProfileBench.quantize(Llama.load(path, device, ProfileBench.dtype), quantize), device, prompt, decode)
 else
-  profile(ProfileBench.quantize(GPT2.load(path, heads, device), quantize), device, prompt, decode)
+  profile(ProfileBench.quantize(GPT2.load(path, heads, device, ProfileBench.dtype), quantize), device, prompt, decode)
 end

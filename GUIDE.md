@@ -73,6 +73,8 @@ The dtype comes from the array's element type: `Float32` gives `F32`, and `Int32
 
 **16-bit floats.** `BF16` keeps `F32`'s range with 8 bits of precision; `F16` has 11 bits of precision and a range of ±65504. Each takes half the memory of `F32`. `to(dtype)` converts among the three, rounding to nearest with ties to even, as PyTorch does, and its gradient converts back. Ops on 16-bit tensors compute in `F32` and round each result once: a matrix product or a sum adds in `F32`, so long sums do not stall as they would in 8 bits of precision. A number in arithmetic, as in `x * 0.1`, is rounded to the tensor's dtype first. Both operands of an op share a dtype; convert one with `to` to mix them. On CUDA and Metal, 16-bit matrix products and data movement run in their own kernels, and other ops widen to `F32` on the GPU.
 
+Models run in 16 bits too: `GPT2.load(path, dtype: DType::BF16)`, `Llama.load(dir, dtype: DType::BF16)` or `model.to(DType::BF16)` hold the weights, the activations and the KV cache in half the memory. Norms and softmax compute in `F32` inside their ops and round once, and the logits are `F32`, the head's `F32` sums kept rather than rounded (`matmul(other, dtype: DType::F32)`). On GPT-2 small, `F16` logits stay within a KL divergence of 0.00002 of `F32`'s and `BF16` ones within 0.007. A model with quantised weights computes in `F32`.
+
 ```crystal
 x = Tensor.from([1.0_f32, 1.00390625_f32], [2])
 h = x.to(DType::BF16)
@@ -530,7 +532,7 @@ For other weights in safetensors files, `SafeTensors.open(path)` lists them (`na
 
 ## Pretrained models: Llama family
 
-`Llama` loads Llama-family models, such as SmolLM2, from a Hugging Face model directory: its `config.json` gives the sizes and its `model.safetensors` the weights. `scripts/fetch_smollm2.sh` downloads SmolLM2-135M-Instruct into `models/smollm2-135m-instruct`. Its weights ship as `BF16` and are widened to `F32` as they load. Compared with GPT-2, the parts are different but play the same roles:
+`Llama` loads Llama-family models, such as SmolLM2, from a Hugging Face model directory: its `config.json` gives the sizes and its `model.safetensors` the weights. `scripts/fetch_smollm2.sh` downloads SmolLM2-135M-Instruct into `models/smollm2-135m-instruct`. Its weights ship as `BF16`; they load as `F32`, or as they are with `dtype: DType::BF16`. Compared with GPT-2, the parts are different but play the same roles:
 
 GPT-2                                |Llama                                    |What it changes                                                                         
 -------------------------------------|-----------------------------------------|----------------------------------------------------------------------------------------
@@ -551,7 +553,7 @@ A loaded `Llama` joins the projections that read the same input, queries, keys a
 
 An instruct model expects its chat template, ChatML for SmolLM2, as above, and `stop:` ends a turn at `<|im_end|>`. `GPT2` and `Llama` share their cache, `forward(ids, cache)` and `generate` (`Generative`). `Llama` is a `Module` named as Hugging Face's file is (`model.embed_tokens`, `model.layers.0.self_attn.q_proj`, `model.norm`, and `lm_head` when the head does not share the embeddings). PyTorch stores each `Linear`'s weight as `[outputs, inputs]`, so `Module#load(path, transposed: regex)` copies the matching weights into tensomite's `[inputs, outputs]` as they load.
 
-**GGUF files.** llama.cpp's format holds a model's weights, configuration, tokeniser and chat template in one file. `Llama.load` reads one when the path ends in `.gguf`, and `BPE.from_gguf` reads its tokeniser. `scripts/fetch_smollm2_gguf.sh` downloads SmolLM2-135M-Instruct at F16, Q8_0 and Q4_0. F32, F16 and BF16 tensors load as `F32`, and quantised tensors in their block formats (below), which `Llama` runs as they are.
+**GGUF files.** llama.cpp's format holds a model's weights, configuration, tokeniser and chat template in one file. `Llama.load` reads one when the path ends in `.gguf`, and `BPE.from_gguf` reads its tokeniser. `scripts/fetch_smollm2_gguf.sh` downloads SmolLM2-135M-Instruct at F16, Q8_0 and Q4_0. F32, F16 and BF16 tensors load in the dtype asked for, `F32` by default, and quantised tensors in their block formats (below), which `Llama` runs as they are.
 
 ```crystal
 file = GGUF.open("models/smollm2-135m-instruct-gguf/SmolLM2-135M-Instruct-f16.gguf")
@@ -620,7 +622,7 @@ All of them are subclasses of `Tensomite::Error`.
 
 ## Current limits
 
-- **16-bit floats compute on the host on Metal:** there, `BF16` and `F16` ops widen their sources to `F32` on the CPU. `F16` and `BF16` weights widen to `F32` as they load, which doubles their memory; quantised weights stay in their block formats, but only `linear` and `gather` read them, and gradients do not pass through them.
+- **16-bit models are slow on the CPU:** there, each `BF16` or `F16` product widens its weights to `F32` first, so a 16-bit model decodes several times slower than in `F32`; on CUDA and Metal it reads half the bytes. Quantised weights stay in their block formats, but only `linear` and `gather` read them, gradients do not pass through them, and a model holding them computes in `F32`.
 - **Numbers go on the right** of an operator: `x * 2` works, `2 * x` does not.
 - **One device per operation.** Move tensors with `to` first.
 - **A tensor holds at most 2³¹ − 1 elements,** 8 GiB in `F32`, because element counts are `Int32`. Safetensors and GGUF files load and save tensors of any byte size within that, quantised ones included. `Tensor#bytes` returns `Bytes`, which stop at 2 GiB; `Tensor#memory` copies a tensor of any size into `Memory`, a pointer and a 64-bit size.

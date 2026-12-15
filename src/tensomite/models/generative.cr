@@ -136,7 +136,7 @@ module Tensomite
           slots << row * capacity + past + j
           table.push(row, past + j, past + count)
         end
-        mask = Tensor.causal_mask(count, past + count, device)
+        mask = Tensor.causal_mask(count, past + count, device, dtype: compute_dtype)
         segment = CausalSelfAttention::Segment.new(start, count, mask, row, past + count)
         start += count
         segment

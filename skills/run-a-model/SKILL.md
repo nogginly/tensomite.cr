@@ -85,7 +85,7 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
 ## Limits
 
 - Byte-level BPE tokenisers only (GPT-2's kind, with or without SmolLM2's digit rule, and GPT-4-style `Split` tokenisers); a SentencePiece tokeniser raises rather than encoding wrongly. A `tiktoken` tokeniser converts with `scripts/tiktoken_to_json.py`.
-- Weights in `F16` or `BF16` widen to `F32` as they load, doubling their memory; quantised weights stay in their block formats.
+- Weights load in `F32` by default. `GPT2.load(path, dtype: DType::BF16)`, `Llama.load(dir, dtype: DType::BF16)` or `model.to(DType::BF16)` keep them, the activations and the KV cache in half the memory, with `F32` logits; on the CPU such a model decodes several times slower, on CUDA and Metal it reads half the bytes. Quantised weights stay in their block formats, and a quantised model computes in `F32`.
 - The server runs one request at a time.
 - Results repeat exactly run to run on each device; different devices can differ in the last bits of the logits, which can change a greedy choice between two near-equal tokens.
 
