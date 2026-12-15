@@ -27,3 +27,12 @@ using std::min;
 inline std::barrier<>* current_barrier;
 enum class mem_flags { mem_threadgroup };
 inline void threadgroup_barrier(mem_flags) { current_barrier->arrive_and_wait(); }
+// MSL's precise maths, as the C++ library's correctly rounded functions; the
+// Metal compiler's may differ in the last place, so a check compares a kernel
+// only with itself on other types.
+namespace precise {
+using std::exp;
+using std::log;
+using std::sqrt;
+using std::tanh;
+}

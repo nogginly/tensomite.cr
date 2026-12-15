@@ -122,81 +122,118 @@ describe "16-bit compute" do
   end
 end
 
-{% if flag?(:cuda) %}
-  # Returns the kernels *device* launches to compute *f* of *inputs*, which are
-  # computed first.
-  private def launches(device : CUDA, inputs : Array(Tensor), & : Array(Tensor) -> Tensor) : Int64
-    inputs.each(&.realize)
-    before = device.context.launches
-    (yield inputs).realize
-    device.context.launches - before
-  end
+# Returns the kernels *device*, a GPU, launches or dispatches to compute *f*
+# of *inputs*, which are computed first.
+private def launches(device : Device, inputs : Array(Tensor), & : Array(Tensor) -> Tensor) : Int64
+  inputs.each(&.realize)
+  {% if flag?(:cuda) %}
+    if device.is_a?(CUDA)
+      before = device.context.launches
+      (yield inputs).realize
+      return device.context.launches - before
+    end
+  {% end %}
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    if device.is_a?(Metal)
+      profile = device.profile = Metal::Profile.new
+      begin
+        (yield inputs).realize
+      ensure
+        device.profile = nil
+      end
+      return profile.dispatches.to_i64
+    end
+  {% end %}
+  raise "no kernel count on #{device.class}"
+end
 
-  # Checks that *f* of *inputs* in *dtype* on *gpu* launches as many kernels
-  # as in `F32` and has the bits of the `F32` result rounded once.
-  private def native(dtype : DType, gpu : CUDA, inputs : Array({Array(Float32), Array(Int32)}), & : Array(Tensor) -> Tensor) : Nil
-    narrow = inputs.map { |(values, shape)| Tensor.from(values, shape, gpu).to(dtype).realize }
-    wide = narrow.map(&.to(DType::F32).detach)
-    launches(gpu, narrow) { |t| yield t }.should eq launches(gpu, wide) { |t| yield t }
-    same_bits(in_half(dtype, gpu, inputs) { |t| yield t })
-  end
+# Yields once per matmul mode of *gpu* whose F32 and 16-bit products launch
+# the same kernels, then restores its default.
+private def each_matmul_mode(gpu : Device, & : ->) : Nil
+  {% if flag?(:cuda) %}
+    if gpu.is_a?(CUDA)
+      CUDA::MatMulMode.values.each do |mode|
+        gpu.matmul_mode = mode
+        yield
+      end
+      gpu.matmul_mode = CUDA::MatMulMode::Auto
+      return
+    end
+  {% end %}
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    if gpu.is_a?(Metal)
+      # Atomic matmul is F32 only; 16-bit operands take Split.
+      Metal::MatMulMode.values.reject(&.atomic?).each do |mode|
+        gpu.matmul_mode = mode
+        yield
+      end
+      gpu.matmul_mode = Metal::MatMulMode::Auto
+      return
+    end
+  {% end %}
+  yield
+end
 
-  describe "16-bit kernels on CUDA" do
-    {DType::BF16, DType::F16}.each do |dtype|
-      GPUS.each do |gpu|
-        next unless gpu.is_a?(CUDA)
-        x = {random_values(24, 20), [4, 6]}
-        y = {random_values(24, 21), [4, 6]}
-        w = {random_values(30, 22), [6, 5]}
-        row = {random_values(6, 23), [6]}
-        bias = {random_values(5, 24), [5]}
+# Checks that *f* of *inputs* in *dtype* on *gpu* launches as many kernels
+# as in `F32` and has the bits of the `F32` result rounded once.
+private def native(dtype : DType, gpu : Device, inputs : Array({Array(Float32), Array(Int32)}), & : Array(Tensor) -> Tensor) : Nil
+  narrow = inputs.map { |(values, shape)| Tensor.from(values, shape, gpu).to(dtype).realize }
+  wide = narrow.map(&.to(DType::F32).detach)
+  launches(gpu, narrow) { |tensors| yield tensors }.should eq launches(gpu, wide) { |tensors| yield tensors }
+  same_bits(in_half(dtype, gpu, inputs) { |tensors| yield tensors })
+end
 
-        it "runs elementwise ops, fused kernels and row ops in #{dtype} with the F32 kernels' launches" do
-          native(dtype, gpu, [x, y]) { |(a, b)| a + b }
-          native(dtype, gpu, [x, y]) { |(a, b)| a.greater_equal(b) }
-          native(dtype, gpu, [x]) { |(a)| a.exp }
-          native(dtype, gpu, [x]) { |(a)| a.gelu }
-          native(dtype, gpu, [x]) { |(a)| a.softmax }
-          native(dtype, gpu, [x, y]) { |(a, b)| a.softmax(scale: 0.5, mask: b) }
-          native(dtype, gpu, [x]) { |(a)| a.log_softmax }
-          native(dtype, gpu, [x, row, row]) { |(a, b, c)| a.layernorm(b, c) }
-          native(dtype, gpu, [x, row]) { |(a, b)| a.rmsnorm(b) }
-          native(dtype, gpu, [x, y, x]) { |(a, c, s)| a.rope(c, s) }
+describe "16-bit kernels on GPUs" do
+  {DType::BF16, DType::F16}.each do |dtype|
+    GPUS.each do |gpu|
+      x = {random_values(24, 20), [4, 6]}
+      y = {random_values(24, 21), [4, 6]}
+      w = {random_values(30, 22), [6, 5]}
+      row = {random_values(6, 23), [6]}
+      bias = {random_values(5, 24), [5]}
+
+      it "runs elementwise ops, fused kernels and row ops in #{dtype} with the F32 kernels' launches" do
+        native(dtype, gpu, [x, y]) { |(a, b)| a + b }
+        native(dtype, gpu, [x, y]) { |(a, b)| a.greater_equal(b) }
+        native(dtype, gpu, [x]) { |(a)| a.exp }
+        native(dtype, gpu, [x]) { |(a)| a.gelu }
+        native(dtype, gpu, [x]) { |(a)| a.softmax }
+        native(dtype, gpu, [x, y]) { |(a, b)| a.softmax(scale: 0.5, mask: b) }
+        native(dtype, gpu, [x]) { |(a)| a.log_softmax }
+        native(dtype, gpu, [x, row, row]) { |(a, b, c)| a.layernorm(b, c) }
+        native(dtype, gpu, [x, row]) { |(a, b)| a.rmsnorm(b) }
+        native(dtype, gpu, [x, y, x]) { |(a, c, s)| a.rope(c, s) }
+      end
+
+      it "multiplies matrices into #{dtype} or F32 with the F32 kernels' launches" do
+        each_matmul_mode(gpu) do
+          native(dtype, gpu, [x, w, bias]) { |(a, b, c)| a.matmul(b, c) }
+          native(dtype, gpu, [x, w]) { |(a, b)| a.transpose.transpose.matmul(b) }
+          narrow = [x, w, bias].map { |(values, shape)| Tensor.from(values, shape, gpu).to(dtype).realize }
+          product = narrow[0].matmul(narrow[1], narrow[2], dtype: DType::F32)
+          launches(gpu, narrow) { |(a, b, c)| a.matmul(b, c, dtype: DType::F32) }.should eq launches(gpu, narrow) { |(a, b, c)| a.matmul(b, c) }
+          a, b, c = narrow.map(&.to(DType::F32))
+          expected = a.matmul(b, c)
+          same_bits({product.to_a(Float32), expected.to_a(Float32)})
         end
+      end
 
-        it "multiplies matrices into #{dtype} or F32 with the F32 kernels' launches" do
-          {CUDA::MatMulMode::Serial, CUDA::MatMulMode::Split, CUDA::MatMulMode::Tiled, CUDA::MatMulMode::TwoPass, CUDA::MatMulMode::TiledTwoPass, CUDA::MatMulMode::Auto}.each do |mode|
-            gpu.matmul_mode = mode
-            native(dtype, gpu, [x, w, bias]) { |(a, b, c)| a.matmul(b, c) }
-            native(dtype, gpu, [x, w]) { |(a, b)| a.transpose.transpose.matmul(b) }
-            narrow = [x, w, bias].map { |(values, shape)| Tensor.from(values, shape, gpu).to(dtype).realize }
-            product = narrow[0].matmul(narrow[1], narrow[2], dtype: DType::F32)
-            launches(gpu, narrow) { |(a, b, c)| a.matmul(b, c, dtype: DType::F32) }.should eq launches(gpu, narrow) { |(a, b, c)| a.matmul(b, c) }
-            a, b, c = narrow.map(&.to(DType::F32))
-            expected = a.matmul(b, c)
-            same_bits({product.to_a(Float32), expected.to_a(Float32)})
-          end
-        ensure
-          gpu.matmul_mode = CUDA::MatMulMode::Auto
-        end
+      it "attends in #{dtype} in one kernel, with the F32 kernel's bits rounded once" do
+        q, k, v = {random_values(16, 25), [2, 1, 8]}, {random_values(80, 26), [2, 5, 8]}, {random_values(80, 27), [2, 5, 8]}
+        mask = {[0f32, 0f32, 0f32, -1f32, -Float32::INFINITY], [1, 5]}
+        native(dtype, gpu, [q, k, v]) { |(a, b, c)| Tensor.attention(a, b, c, scale: 0.25) }
+        native(dtype, gpu, [q, k, v, mask]) { |(a, b, c, m)| Tensor.attention(a, b, c, scale: 0.25, mask: m) }
+        narrow = [q, k, v].map { |(values, shape)| Tensor.from(values, shape, gpu).to(dtype).realize }
+        launches(gpu, narrow) { |(a, b, c)| Tensor.attention(a, b, c, scale: 0.25) }.should eq 1
+      end
 
-        it "attends in #{dtype} in one kernel, with the F32 kernel's bits rounded once" do
-          q, k, v = {random_values(16, 25), [2, 1, 8]}, {random_values(80, 26), [2, 5, 8]}, {random_values(80, 27), [2, 5, 8]}
-          mask = {[0f32, 0f32, 0f32, -1f32, -Float32::INFINITY], [1, 5]}
-          native(dtype, gpu, [q, k, v]) { |(a, b, c)| Tensor.attention(a, b, c, scale: 0.25) }
-          native(dtype, gpu, [q, k, v, mask]) { |(a, b, c, m)| Tensor.attention(a, b, c, scale: 0.25, mask: m) }
-          narrow = [q, k, v].map { |(values, shape)| Tensor.from(values, shape, gpu).to(dtype).realize }
-          launches(gpu, narrow) { |(a, b, c)| Tensor.attention(a, b, c, scale: 0.25) }.should eq 1
-        end
-
-        it "attends packed queries in #{dtype} with fused attention's bits" do
-          keys = {random_values(3 * 2 * 8 * 16, 28), [3, 2, 8, 16]}
-          values = {random_values(3 * 2 * 8 * 16, 29), [3, 2, 8, 16]}
-          queries = {random_values(3 * 4 * 16, 30), [3, 4, 16]}
-          table = [2, 3, 5, 2, 4, 5, 0, 2, 3]
-          native(dtype, gpu, [queries, keys, values]) { |(q, k, v)| Tensor.ragged_attention(q, k, v, table, scale: 0.25) }
-        end
+      it "attends packed queries in #{dtype} with fused attention's bits" do
+        keys = {random_values(3 * 2 * 8 * 16, 28), [3, 2, 8, 16]}
+        values = {random_values(3 * 2 * 8 * 16, 29), [3, 2, 8, 16]}
+        queries = {random_values(3 * 4 * 16, 30), [3, 4, 16]}
+        table = [2, 3, 5, 2, 4, 5, 0, 2, 3]
+        native(dtype, gpu, [queries, keys, values]) { |(q, k, v)| Tensor.ragged_attention(q, k, v, table, scale: 0.25) }
       end
     end
   end
-{% end %}
+end

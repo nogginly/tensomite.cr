@@ -28,12 +28,6 @@ static int offset_of(constant View& v, int flat) {
     return pos;
 }
 
-// Returns an output in column *col* of a matrix product, *out*, plus its bias,
-// bias[col], when *biased*.
-static float with_bias(float out, device const float* bias, uint col, uint biased) {
-    return biased ? out + bias[col] : out;
-}
-
 // Returns the step between the positions of consecutive elements along the last
 // dimension.
 static int run_stride(constant View& v) {
@@ -77,7 +71,21 @@ static void store(device float* p, uint i, float x) { p[i] = x; }
 static void store(device bf16* p, uint i, float x) { p[i] = to_bf16(x); }
 static void store(device f16* p, uint i, float x) { p[i] = to_f16(x); }
 
+// Returns an output in column *col* of a matrix product, *out*, plus its bias,
+// bias[col], when *biased*.
+template <typename T>
+static float with_bias(float out, device const T* bias, uint col, uint biased) {
+    return biased ? out + element(bias, int(col)) : out;
+}
+
 // Instantiates the kernel template `instance` under the name `name`.
 #define INSTANCE(name, ...)                                                    \
     typedef decltype(__VA_ARGS__) name##_t;                                    \
     template [[host_name(#name)]] kernel name##_t __VA_ARGS__;
+
+// Instantiates the kernel template `kernel`, over its element type, as
+// name_f32, name_bf16 and name_f16.
+#define FLOAT_INSTANCES(name, kernel)                                          \
+    INSTANCE(name##_f32, kernel<float>)                                        \
+    INSTANCE(name##_bf16, kernel<bf16>)                                        \
+    INSTANCE(name##_f16, kernel<f16>)

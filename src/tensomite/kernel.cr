@@ -26,9 +26,11 @@ module Tensomite
     abstract def host(dst : Slice(Float32), srcs : Array(Slice(Float32)), views : Array(View)) : Nil
 
     # Returns the kernel as an MSL function named `#msl_name`, to compile after
-    # `metal/prelude.metal`. Constants are written in full, and every operation
-    # is its own statement, so the compiler cannot fuse a multiply and an add.
-    abstract def msl : String
+    # `metal/prelude.metal`, reading and writing elements of *dtype*, `F32`,
+    # `BF16` or `F16`, and computing in float. Constants are written in full,
+    # and every operation is its own statement, so the compiler cannot fuse a
+    # multiply and an add.
+    abstract def msl(dtype : DType = DType::F32) : String
 
     # Returns the kernel as a CUDA C++ function named `#cuda_name`, declared
     # `extern "C" __global__`, to compile after `cuda/prelude.cu`, reading and
@@ -42,8 +44,10 @@ module Tensomite
     # gradient.
     abstract def gradient(index : Int32) : Kernel?
 
-    def msl_name : String
-      "k_#{name}"
+    # Returns the name of `#msl` for *dtype*: `k_` and the kernel's name, then
+    # the dtype for a 16-bit one.
+    def msl_name(dtype : DType = DType::F32) : String
+      cuda_name(dtype)
     end
 
     # Returns the name of `#cuda` for *dtype*: `k_` and the kernel's name, then
@@ -52,7 +56,7 @@ module Tensomite
       dtype.f32? ? "k_#{name}" : "k_#{name}_#{dtype.to_s.downcase}"
     end
 
-    # Returns the CUDA type of *dtype*'s elements.
+    # Returns the CUDA and MSL type of *dtype*'s elements.
     protected def self.cuda_type(dtype : DType) : String
       case dtype
       when .f32?  then "float"
@@ -313,20 +317,21 @@ module Tensomite
         end
       end
 
-      def msl : String
+      def msl(dtype : DType = DType::F32) : String
+        type = ::Tensomite::Kernel.cuda_type(dtype)
         String.build do |io|
-          io << "kernel void " << msl_name << "("
+          io << "kernel void " << msl_name(dtype) << "("
           {% for input, i in inputs %}
-            io << "device const float* s{{ i }} [[buffer({{ i }})]], "
+            io << "device const " << type << "* s{{ i }} [[buffer({{ i }})]], "
           {% end %}
-          io << "device float* dst [[buffer({{ inputs.size }})]], "
+          io << "device " << type << "* dst [[buffer({{ inputs.size }})]], "
           {% for input, i in inputs %}
             io << "constant View& v{{ i }} [[buffer({{ inputs.size + 1 + i }})]], "
           {% end %}
           io << "constant uint& count [[buffer({{ 2 * inputs.size + 1 }})]], uint i [[thread_position_in_grid]]) {\n"
           io << "  if (i >= count) return;\n"
           {% for input, i in inputs %}
-            io << "  float {{ input.id }} = s{{ i }}[offset_of(v{{ i }}, i)];\n"
+            io << "  float {{ input.id }} = element(s{{ i }}, offset_of(v{{ i }}, i));\n"
           {% end %}
           {% for c, i in consts %}
             io << "  float c{{ i }} = " << ::Tensomite::Kernel.msl_float(C{{ i }}) << ";\n"
@@ -341,7 +346,7 @@ module Tensomite
               io << "  float {{ s[0].id }} = {{ operands[0].id }} {{ s[1].id }} {{ operands[1].id }};\n"
             {% end %}
           {% end %}
-          io << "  dst[i] = {{ (result == "zero" ? "0.0f" : result).id }};\n}\n"
+          io << "  store(dst, i, {{ (result == "zero" ? "0.0f" : result).id }});\n}\n"
         end
       end
 

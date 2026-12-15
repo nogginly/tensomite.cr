@@ -2,12 +2,13 @@
 // Built and run by run.sh, which extracts the kernels into kernels.inc.
 //
 // Each case runs matmul_split, every matmul_tiled variant, the two passes of
-// matmul_tiled_chunks and matmul_chunk_sums_f32 with runs of 1, 3 and every
+// matmul_tiled_chunks and matmul_chunk_sums with runs of 1, 3 and every
 // chunk, and, as a control, the serial matmul, which adds over k in plain index
 // order and so should differ from the others whenever k is more than one chunk
-// of 64. Every product adds a bias. Each kernel then reads the operands rounded
-// to bfloat16 and to half, and must give the bits the f32 kernel gives on those
-// rounded values widened to float. Every half and bfloat16 must survive a trip
+// of 64. Every product adds a bias. Each kernel then reads the operands and bias
+// rounded to bfloat16 and to half, and must give the bits the f32 kernel gives on
+// those rounded values widened to float, writing float, or those bits rounded
+// once, writing the operands' type. Every half and bfloat16 must survive a trip
 // through element and to_f16 or to_bf16.
 #include "shim.h"
 #include "kernels.inc"
@@ -43,39 +44,48 @@ View make_view(std::vector<int> shape, std::vector<int> strides, int offset) {
 
 static uint bits(float f) { uint u; memcpy(&u, &f, 4); return u; }
 
-// Runs every kernel on operands of type T and returns the split, tiled and
-// two-pass products, then the serial one.
-template <typename T>
-std::vector<std::vector<float>> products(const std::vector<T>& a, const std::vector<T>& b, const std::vector<float>& bias,
+// Returns *x* read back as floats.
+template <typename D> std::vector<float> as_floats(const std::vector<D>& x) {
+  std::vector<float> out(x.size());
+  for (size_t i = 0; i < x.size(); i++) out[i] = element(x.data(), i);
+  return out;
+}
+
+// Runs every kernel on operands and bias of type T, writing outputs of type D,
+// and returns the split, tiled and two-pass products, then the serial one, as
+// floats.
+template <typename T, typename D>
+std::vector<std::vector<float>> products(const std::vector<T>& a, const std::vector<T>& b, const std::vector<T>& bias,
                                          View va, View vb, uint batch, uint m, uint k, uint n) {
   uint dims[4] = {m, k, n, 1};
   uint rows = batch * m, count = rows * n;
-  std::vector<float> split(count), t32(count), t64(count), t3264(count);
+  std::vector<D> split(count), t32(count), t64(count), t3264(count);
   launch({(n + COLS - 1) / COLS, rows, 1}, {COLS, SLICES}, [&](uint3 g, uint2 t) {
-    matmul_split<T>(a.data(), b.data(), split.data(), bias.data(), va, vb, dims, uint2{g.x, g.y}, t); });
+    matmul_split<T, D>(a.data(), b.data(), split.data(), bias.data(), va, vb, dims, uint2{g.x, g.y}, t); });
   launch({(n + 31) / 32, (m + 31) / 32, batch}, {8, 8}, [&](uint3 g, uint2 t) {
-    matmul_tiled<T, 32, 32, 64, 4, 4>(a.data(), b.data(), t32.data(), bias.data(), va, vb, dims, g, uint3{t.x, t.y, 0}); });
+    matmul_tiled<T, D, 32, 32, 64, 4, 4>(a.data(), b.data(), t32.data(), bias.data(), va, vb, dims, g, uint3{t.x, t.y, 0}); });
   launch({(n + 63) / 64, (m + 63) / 64, batch}, {16, 16}, [&](uint3 g, uint2 t) {
-    matmul_tiled<T, 64, 64, 32, 4, 4>(a.data(), b.data(), t64.data(), bias.data(), va, vb, dims, g, uint3{t.x, t.y, 0}); });
+    matmul_tiled<T, D, 64, 64, 32, 4, 4>(a.data(), b.data(), t64.data(), bias.data(), va, vb, dims, g, uint3{t.x, t.y, 0}); });
   launch({(n + 63) / 64, (m + 31) / 32, batch}, {16, 8}, [&](uint3 g, uint2 t) {
-    matmul_tiled<T, 32, 64, 32, 4, 4>(a.data(), b.data(), t3264.data(), bias.data(), va, vb, dims, g, uint3{t.x, t.y, 0}); });
-  std::vector<std::vector<float>> out = {split, t32, t64, t3264};
+    matmul_tiled<T, D, 32, 64, 32, 4, 4>(a.data(), b.data(), t3264.data(), bias.data(), va, vb, dims, g, uint3{t.x, t.y, 0}); });
+  std::vector<std::vector<float>> out = {as_floats(split), as_floats(t32), as_floats(t64), as_floats(t3264)};
   uint chunks = (k + CHUNK - 1) / CHUNK;
   for (uint run : {1u, 3u, chunks}) {
     if (run == 0) continue;
     uint runs = (chunks + run - 1) / run;
-    std::vector<float> scratch(count * chunks + 1), sums(count);
+    std::vector<float> scratch(count * chunks + 1);
+    std::vector<D> sums(count);
     uint cdims[4] = {m, k, n, run};
     launch({(n + 63) / 64, (m + 63) / 64, batch * runs}, {16, 16}, [&](uint3 g, uint2 t) {
       matmul_tiled_chunks<T, 64, 64, 32, 4, 4>(a.data(), b.data(), scratch.data(), va, vb, cdims, g, uint3{t.x, t.y, 0}); });
     launch({count, 1, 1}, {1, 1}, [&](uint3 g, uint2) {
-      matmul_chunk_sums_f32(scratch.data(), sums.data(), bias.data(), dims, count, g.x); });
-    out.push_back(sums);
+      matmul_chunk_sums<T, D>(scratch.data(), sums.data(), bias.data(), dims, count, g.x); });
+    out.push_back(as_floats(sums));
   }
-  std::vector<float> serial(count);
+  std::vector<D> serial(count);
   launch({count, 1, 1}, {1, 1}, [&](uint3 g, uint2) {
-    matmul_serial<T>(a.data(), b.data(), serial.data(), bias.data(), va, vb, dims, count, g.x); });
-  out.push_back(serial);
+    matmul_serial<T, D>(a.data(), b.data(), serial.data(), bias.data(), va, vb, dims, count, g.x); });
+  out.push_back(as_floats(serial));
   return out;
 }
 
@@ -85,11 +95,18 @@ template <typename T> std::vector<T> narrowed(const std::vector<float>& x) {
   for (size_t i = 0; i < x.size(); i++) store(out.data(), i, x[i]);
   return out;
 }
-template <typename T> std::vector<float> widened(const std::vector<T>& x) {
-  std::vector<float> out(x.size());
-  for (size_t i = 0; i < x.size(); i++) out[i] = element(x.data(), i);
+template <typename T> std::vector<float> widened(const std::vector<T>& x) { return as_floats(x); }
+
+// Returns each of *runs* rounded to T and read back as floats.
+template <typename T> std::vector<std::vector<float>> rounded(const std::vector<std::vector<float>>& runs) {
+  std::vector<std::vector<float>> out;
+  for (auto& run : runs) out.push_back(widened(narrowed<T>(run)));
   return out;
 }
+
+// Counts the outputs where the kernels on operands rounded to T, writing T or
+// float, differ from the f32 kernels on those values widened, rounded to T
+// once for a T result.
 
 // Counts the outputs where any kernel's bits differ from *want*'s, kernel by kernel.
 static int mismatches(const std::vector<std::vector<float>>& got, const std::vector<std::vector<float>>& want) {
@@ -97,6 +114,14 @@ static int mismatches(const std::vector<std::vector<float>>& got, const std::vec
   for (size_t j = 0; j < want.size(); j++)
     for (size_t i = 0; i < want[j].size(); i++) bad += bits(got[j][i]) != bits(want[j][i]);
   return bad;
+}
+
+template <typename T> int half_mismatches(const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& bias,
+                                          View va, View vb, uint batch, uint m, uint k, uint n) {
+  auto at = narrowed<T>(a), bt = narrowed<T>(b), ct = narrowed<T>(bias);
+  auto wide = products<float, float>(widened(at), widened(bt), widened(ct), va, vb, batch, m, k, n);
+  return mismatches(products<T, float>(at, bt, ct, va, vb, batch, m, k, n), wide) +
+         mismatches(products<T, T>(at, bt, ct, va, vb, batch, m, k, n), rounded<T>(wide));
 }
 
 // Counts the 16-bit patterns that do not survive element then store; a NaN
@@ -131,19 +156,15 @@ int main() {
                    : make_view({(int)c.batch,(int)c.k,(int)c.n},{(int)(c.k*c.n),(int)c.n,1},0);
     std::vector<float> bias(c.n);
     for (auto& v : bias) v = uni(rng);
-    auto runs = products<float>(a, b, bias, va, vb, c.batch, c.m, c.k, c.n);
+    auto runs = products<float, float>(a, b, bias, va, vb, c.batch, c.m, c.k, c.n);
     auto& split = runs[0];
     auto& t32 = runs[1];
     auto& t64 = runs[2];
     auto& t3264 = runs[3];
     std::vector<std::vector<float>> passes(runs.begin() + 4, runs.end() - 1);
     auto& serial = runs.back();
-    auto ab = narrowed<bf16>(a), bb = narrowed<bf16>(b);
-    auto ah = narrowed<f16>(a), bh = narrowed<f16>(b);
-    int half_bad = mismatches(products<bf16>(ab, bb, bias, va, vb, c.batch, c.m, c.k, c.n),
-                              products<float>(widened(ab), widened(bb), bias, va, vb, c.batch, c.m, c.k, c.n)) +
-                   mismatches(products<f16>(ah, bh, bias, va, vb, c.batch, c.m, c.k, c.n),
-                              products<float>(widened(ah), widened(bh), bias, va, vb, c.batch, c.m, c.k, c.n));
+    int half_bad = half_mismatches<bf16>(a, b, bias, va, vb, c.batch, c.m, c.k, c.n) +
+                   half_mismatches<f16>(a, b, bias, va, vb, c.batch, c.m, c.k, c.n);
     int differ = 0;
     for (size_t i = 0; i < split.size(); i++) differ += bits(serial[i]) != bits(t32[i]);
     printf("  control: serial differs from tiled in %d of %zu outputs\n", differ, split.size());

@@ -2,43 +2,50 @@
 // fast math off, so +, -, * and comparisons give the same bits as the host
 // kernels.
 
+// Elementwise kernels, one thread per element, reading each operand as a float
+// and rounding the float result once to the output's type, as name_f32,
+// name_bf16 and name_f16.
 #define BINARY(name, expr)                                                     \
-    kernel void name(device const float* a [[buffer(0)]],                     \
-                     device const float* b [[buffer(1)]],                     \
-                     device float* dst [[buffer(2)]],                         \
-                     constant View& va [[buffer(3)]],                         \
-                     constant View& vb [[buffer(4)]],                         \
-                     constant uint& n [[buffer(5)]],                          \
-                     uint i [[thread_position_in_grid]]) {                    \
+    template <typename T>                                                      \
+    kernel void name##_of(device const T* a [[buffer(0)]],                     \
+                          device const T* b [[buffer(1)]],                     \
+                          device T* dst [[buffer(2)]],                         \
+                          constant View& va [[buffer(3)]],                     \
+                          constant View& vb [[buffer(4)]],                     \
+                          constant uint& n [[buffer(5)]],                      \
+                          uint i [[thread_position_in_grid]]) {                \
         if (i >= n) return;                                                    \
-        float x = a[offset_of(va, i)];                                         \
-        float y = b[offset_of(vb, i)];                                         \
-        dst[i] = (expr);                                                       \
-    }
+        float x = element(a, offset_of(va, i));                                \
+        float y = element(b, offset_of(vb, i));                                \
+        store(dst, i, (expr));                                                 \
+    }                                                                          \
+    FLOAT_INSTANCES(name, name##_of)
 
 #define UNARY(name, expr)                                                      \
-    kernel void name(device const float* a [[buffer(0)]],                     \
-                     device float* dst [[buffer(1)]],                         \
-                     constant View& va [[buffer(2)]],                         \
-                     constant uint& n [[buffer(3)]],                          \
-                     uint i [[thread_position_in_grid]]) {                    \
+    template <typename T>                                                      \
+    kernel void name##_of(device const T* a [[buffer(0)]],                     \
+                          device T* dst [[buffer(1)]],                         \
+                          constant View& va [[buffer(2)]],                     \
+                          constant uint& n [[buffer(3)]],                      \
+                          uint i [[thread_position_in_grid]]) {                \
         if (i >= n) return;                                                    \
-        float x = a[offset_of(va, i)];                                         \
-        dst[i] = (expr);                                                       \
-    }
+        float x = element(a, offset_of(va, i));                                \
+        store(dst, i, (expr));                                                 \
+    }                                                                          \
+    FLOAT_INSTANCES(name, name##_of)
 
-BINARY(add_f32, x + y)
-BINARY(sub_f32, x - y)
-BINARY(mul_f32, x * y)
-BINARY(div_f32, x / y)
-BINARY(maximum_f32, x > y ? x : y)
-BINARY(greater_equal_f32, x >= y ? 1.0f : 0.0f)
+BINARY(add, x + y)
+BINARY(sub, x - y)
+BINARY(mul, x * y)
+BINARY(div, x / y)
+BINARY(maximum, x > y ? x : y)
+BINARY(greater_equal, x >= y ? 1.0f : 0.0f)
 
-UNARY(exp_f32, precise::exp(x))
-UNARY(log_f32, precise::log(x))
-UNARY(tanh_f32, precise::tanh(x))
-UNARY(sqrt_f32, precise::sqrt(x))
-UNARY(copy_f32, x)
+UNARY(exp, precise::exp(x))
+UNARY(log, precise::log(x))
+UNARY(tanh, precise::tanh(x))
+UNARY(sqrt, precise::sqrt(x))
+UNARY(copy, x)
 
 // The hash dropout masks are drawn from: two rounds of lowbias32 in wrapping
 // 32-bit arithmetic, as Tensomite.dropout_hash computes it on the host.
@@ -568,11 +575,11 @@ kernel void unview_chunks_f32(device const float* src [[buffer(0)]],
 // Each batch matrix's start comes from offset_of once; rows, columns and k then
 // step by the views' last two strides. The product and the sum are separate
 // statements, so the compiler cannot fuse them into one rounding.
-template <typename T>
+template <typename T, typename D>
 kernel void matmul_serial(device const T* a [[buffer(0)]],
                           device const T* b [[buffer(1)]],
-                          device float* dst [[buffer(2)]],
-                          device const float* bias [[buffer(3)]],
+                          device D* dst [[buffer(2)]],
+                          device const T* bias [[buffer(3)]],
                           constant View& va [[buffer(4)]],
                           constant View& vb [[buffer(5)]],
                           constant uint* dims [[buffer(6)]],
@@ -592,12 +599,19 @@ kernel void matmul_serial(device const T* a [[buffer(0)]],
         float product = element(a, pa + int(s) * sa) * element(b, pb + int(s) * sb);
         acc = acc + product;
     }
-    dst[i] = with_bias(acc, bias, col, dims[3]);
+    store(dst, i, with_bias(acc, bias, col, dims[3]));
 }
 
-INSTANCE(matmul_f32, matmul_serial<float>)
-INSTANCE(matmul_bf16, matmul_serial<bf16>)
-INSTANCE(matmul_f16, matmul_serial<f16>)
+// The matmul kernels for each operand type T and output type D, named for T,
+// then _f32 when 16-bit operands make an F32 result.
+#define MATMUL_KINDS(name, kernel)                                             \
+    INSTANCE(name##_f32, kernel<float, float>)                                 \
+    INSTANCE(name##_bf16, kernel<bf16, bf16>)                                  \
+    INSTANCE(name##_bf16_f32, kernel<bf16, float>)                             \
+    INSTANCE(name##_f16, kernel<f16, f16>)                                     \
+    INSTANCE(name##_f16_f32, kernel<f16, float>)
+
+MATMUL_KINDS(matmul, matmul_serial)
 
 // Split-K matrix products, for when one thread per output leaves the GPU idle, as
 // in a matrix-vector product.
@@ -627,11 +641,11 @@ static float chunk_sum(device const T* a, device const T* b, int pa, int pb,
 // consecutive chunks, and the first thread adds them to the column's total in
 // chunk order. The total is therefore ((c0 + c1) + c2) + ..., whatever the
 // threadgroup size; extra chunks past k add exact zeros.
-template <typename T>
+template <typename T, typename D>
 kernel void matmul_split(device const T* a [[buffer(0)]],
                          device const T* b [[buffer(1)]],
-                         device float* dst [[buffer(2)]],
-                         device const float* bias [[buffer(3)]],
+                         device D* dst [[buffer(2)]],
+                         device const T* bias [[buffer(3)]],
                          constant View& va [[buffer(4)]],
                          constant View& vb [[buffer(5)]],
                          constant uint* dims [[buffer(6)]],
@@ -659,12 +673,10 @@ kernel void matmul_split(device const T* a [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (slice == 0 && live) dst[out_row * n + col] = with_bias(total, bias, col, dims[3]);
+    if (slice == 0 && live) store(dst, out_row * n + col, with_bias(total, bias, col, dims[3]));
 }
 
-INSTANCE(matmul_split_f32, matmul_split<float>)
-INSTANCE(matmul_split_bf16, matmul_split<bf16>)
-INSTANCE(matmul_split_f16, matmul_split<f16>)
+MATMUL_KINDS(matmul_split, matmul_split)
 
 // Tiled matrix products, for when there are enough rows to share operands.
 //
@@ -680,11 +692,11 @@ INSTANCE(matmul_split_f16, matmul_split<f16>)
 // chunk sums to its total in chunk order, never reading past k; it then adds the
 // exact zero split-K adds for chunks past k when their number is not a multiple
 // of SLICES, which turns a total of -0 into +0 as split-K does.
-template <typename T, uint BM, uint BN, uint BK, uint TM, uint TN>
+template <typename T, typename D, uint BM, uint BN, uint BK, uint TM, uint TN>
 kernel void matmul_tiled(device const T* a [[buffer(0)]],
                          device const T* b [[buffer(1)]],
-                         device float* dst [[buffer(2)]],
-                         device const float* bias [[buffer(3)]],
+                         device D* dst [[buffer(2)]],
+                         device const T* bias [[buffer(3)]],
                          constant View& va [[buffer(4)]],
                          constant View& vb [[buffer(5)]],
                          constant uint* dims [[buffer(6)]],
@@ -757,7 +769,7 @@ kernel void matmul_tiled(device const T* a [[buffer(0)]],
             if (row < m && col < n) {
                 uint out = (batch * m + row) * n + col;
                 float value = padded ? total[i][j] + 0.0f : total[i][j];
-                dst[out] = with_bias(value, bias, col, dims[3]);
+                store(dst, out, with_bias(value, bias, col, dims[3]));
             }
         }
     }
@@ -846,9 +858,10 @@ kernel void matmul_tiled_chunks(device const T* a [[buffer(0)]],
 // added in chunk order from zero, then the exact zero split-K adds for chunks
 // past k when their number is not a multiple of SLICES, then the bias. dims
 // holds m, k, n and whether there is a bias.
-kernel void matmul_chunk_sums_f32(device const float* scratch [[buffer(0)]],
-                                  device float* dst [[buffer(1)]],
-                                  device const float* bias [[buffer(2)]],
+template <typename T, typename D>
+kernel void matmul_chunk_sums(device const float* scratch [[buffer(0)]],
+                              device D* dst [[buffer(1)]],
+                              device const T* bias [[buffer(2)]],
                                   constant uint* dims [[buffer(3)]],
                                   constant uint& total [[buffer(4)]],
                                   uint i [[thread_position_in_grid]]) {
@@ -859,19 +872,27 @@ kernel void matmul_chunk_sums_f32(device const float* scratch [[buffer(0)]],
     float sum = 0.0f;
     for (uint c = 0; c < chunks; c++) sum = sum + scratch[((batch * chunks + c) * m + row) * n + col];
     float out = chunks % SLICES != 0 ? sum + 0.0f : sum;
-    dst[i] = with_bias(out, bias, col, dims[3]);
+    store(dst, i, with_bias(out, bias, col, dims[3]));
 }
 
-// The tiled kernels for each operand type, as matmul_tiled_{BM}x{BN}_{type}.
-#define TILED_KERNELS(T, type)                                                         \
-    INSTANCE(matmul_tiled_chunks_64x64_##type, matmul_tiled_chunks<T, 64, 64, 32, 4, 4>) \
-    INSTANCE(matmul_tiled_32x32_##type, matmul_tiled<T, 32, 32, 64, 4, 4>)             \
-    INSTANCE(matmul_tiled_64x64_##type, matmul_tiled<T, 64, 64, 32, 4, 4>)             \
-    INSTANCE(matmul_tiled_32x64_##type, matmul_tiled<T, 32, 64, 32, 4, 4>)
+MATMUL_KINDS(matmul_chunk_sums, matmul_chunk_sums)
 
-TILED_KERNELS(float, f32)
-TILED_KERNELS(bf16, bf16)
-TILED_KERNELS(f16, f16)
+INSTANCE(matmul_tiled_chunks_64x64_f32, matmul_tiled_chunks<float, 64, 64, 32, 4, 4>)
+INSTANCE(matmul_tiled_chunks_64x64_bf16, matmul_tiled_chunks<bf16, 64, 64, 32, 4, 4>)
+INSTANCE(matmul_tiled_chunks_64x64_f16, matmul_tiled_chunks<f16, 64, 64, 32, 4, 4>)
+
+// The tiled kernels for operands T and output D, as
+// matmul_tiled_{BM}x{BN}_{type}.
+#define TILED_KERNELS(T, D, type)                                                  \
+    INSTANCE(matmul_tiled_32x32_##type, matmul_tiled<T, D, 32, 32, 64, 4, 4>)      \
+    INSTANCE(matmul_tiled_64x64_##type, matmul_tiled<T, D, 64, 64, 32, 4, 4>)      \
+    INSTANCE(matmul_tiled_32x64_##type, matmul_tiled<T, D, 32, 64, 32, 4, 4>)
+
+TILED_KERNELS(float, float, f32)
+TILED_KERNELS(bf16, bf16, bf16)
+TILED_KERNELS(bf16, float, bf16_f32)
+TILED_KERNELS(f16, f16, f16)
+TILED_KERNELS(f16, float, f16_f32)
 
 // Block formats (Q8_0, Q4_0, Q4_1), as ggml stores them: per block of 32, an
 // F16 scale d (and for Q4_1 an F16 minimum m), then the quantised values. Each
@@ -1299,20 +1320,21 @@ kernel void matmul_atomic_f32(device const float* a [[buffer(0)]],
 // so its elements are found from its start by the last stride.
 //
 // Returns the maximum of row `base` of `n` elements of `a` through `v`.
-static float row_max(device const float* a, constant View& v, uint base, uint n,
+template <typename T>
+static float row_max(device const T* a, constant View& v, uint base, uint n,
                      threadgroup float* partial, threadgroup float* shared,
                      uint t, uint threads) {
     uint chunks = (n + REDUCE_CHUNK - 1) / REDUCE_CHUNK;
     int start = offset_of(v, base);
     int stride = run_stride(v);
-    float top = a[start];
+    float top = element(a, start);
     for (uint first = 0; first < chunks; first += threads) {
         uint c = first + t;
         if (c < chunks) {
             uint stop = min(n, (c + 1) * REDUCE_CHUNK);
-            float acc = a[start + int(c * REDUCE_CHUNK) * stride];
+            float acc = element(a, start + int(c * REDUCE_CHUNK) * stride);
             for (uint s = c * REDUCE_CHUNK + 1; s < stop; s++) {
-                float x = a[start + int(s) * stride];
+                float x = element(a, start + int(s) * stride);
                 acc = x > acc ? x : acc;
             }
             partial[t] = acc;
@@ -1372,8 +1394,13 @@ static float row_max(device const float* a, constant View& v, uint base, uint n,
         for (uint s = c * REDUCE_CHUNK; s < stop; s++) { body }                \
     }
 
-kernel void softmax_f32(device const float* a [[buffer(0)]],
-                        device float* dst [[buffer(1)]],
+// The forward row ops below read and write float, bf16 or f16 elements, as
+// name_f32, name_bf16 and name_f16, and compute in float. Each element of a
+// row is recomputed from the source after the row's totals, rather than kept
+// in dst, so that its float value is rounded to dst's type only once.
+template <typename T>
+kernel void softmax_rows(device const T* a [[buffer(0)]],
+                        device T* dst [[buffer(1)]],
                         constant View& v [[buffer(2)]],
                         constant uint& n [[buffer(3)]],
                         uint row [[threadgroup_position_in_grid]],
@@ -1386,19 +1413,22 @@ kernel void softmax_f32(device const float* a [[buffer(0)]],
     int stride = run_stride(v);
     float top = row_max(a, v, base, n, partial, &shared, t, threads);
     float total;
-    ROW_SUM(total, float e = precise::exp(a[start + int(s) * stride] - top); dst[base + s] = e; acc = acc + e;)
-    OWN_ELEMENTS(dst[base + s] = dst[base + s] / total;)
+    ROW_SUM(total, float e = precise::exp(element(a, start + int(s) * stride) - top); acc = acc + e;)
+    OWN_ELEMENTS(float e = precise::exp(element(a, start + int(s) * stride) - top); store(dst, base + s, e / total);)
 }
+
+FLOAT_INSTANCES(softmax, softmax_rows)
 
 // Returns element `s` of a row of `x · scale + mask`, from the row's starts and
 // strides in `a` and `m`: the scale when `flags` has bit 1, the mask when it has
 // bit 2, each operation its own statement, rounded as its own op would round it.
-static float scaled_at(device const float* a, int start, int stride, device const float* m, int mstart, int mstride,
+template <typename T>
+static float scaled_at(device const T* a, int start, int stride, device const T* m, int mstart, int mstride,
                        uint s, float scale, uint flags) {
-    float x = a[start + int(s) * stride];
+    float x = element(a, start + int(s) * stride);
     if (flags & 1u) x = x * scale;
     if (flags & 2u) {
-        float y = m[mstart + int(s) * mstride];
+        float y = element(m, mstart + int(s) * mstride);
         x = x + y;
     }
     return x;
@@ -1406,9 +1436,10 @@ static float scaled_at(device const float* a, int start, int stride, device cons
 
 // Softmax of `x · scale + mask`, per row: the maximum, folded as row_max folds
 // it; then the exponentials and their sum; then the division.
-kernel void softmax_scaled_f32(device const float* a [[buffer(0)]],
-                               device const float* m [[buffer(1)]],
-                               device float* dst [[buffer(2)]],
+template <typename T>
+kernel void softmax_scaled_rows(device const T* a [[buffer(0)]],
+                               device const T* m [[buffer(1)]],
+                               device T* dst [[buffer(2)]],
                                constant View& v [[buffer(3)]],
                                constant View& vm [[buffer(4)]],
                                constant uint& n [[buffer(5)]],
@@ -1447,9 +1478,11 @@ kernel void softmax_scaled_f32(device const float* a [[buffer(0)]],
     top = shared;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float total;
-    ROW_SUM(total, float e = precise::exp(scaled_at(a, start, stride, m, mstart, mstride, s, scale, flags) - top); dst[base + s] = e; acc = acc + e;)
-    OWN_ELEMENTS(dst[base + s] = dst[base + s] / total;)
+    ROW_SUM(total, float e = precise::exp(scaled_at(a, start, stride, m, mstart, mstride, s, scale, flags) - top); acc = acc + e;)
+    OWN_ELEMENTS(float e = precise::exp(scaled_at(a, start, stride, m, mstart, mstride, s, scale, flags) - top); store(dst, base + s, e / total);)
 }
+
+FLOAT_INSTANCES(softmax_scaled, softmax_scaled_rows)
 
 // The gradient of a softmax's input, per row: the sum of g · y, in chunk order
 // as sum_f32 adds; then y · (g - sum), times the scale when `flags` has bit 1.
@@ -1505,8 +1538,9 @@ kernel void log_softmax_grad_f32(device const float* g [[buffer(0)]],
         dst[base + s] = g[gstart + int(s) * gstride] - p;)
 }
 
-kernel void log_softmax_f32(device const float* a [[buffer(0)]],
-                            device float* dst [[buffer(1)]],
+template <typename T>
+kernel void log_softmax_rows(device const T* a [[buffer(0)]],
+                            device T* dst [[buffer(1)]],
                             constant View& v [[buffer(2)]],
                             constant uint& n [[buffer(3)]],
                             uint row [[threadgroup_position_in_grid]],
@@ -1519,10 +1553,12 @@ kernel void log_softmax_f32(device const float* a [[buffer(0)]],
     int stride = run_stride(v);
     float top = row_max(a, v, base, n, partial, &shared, t, threads);
     float total;
-    ROW_SUM(total, float shifted = a[start + int(s) * stride] - top; dst[base + s] = shifted; acc = acc + precise::exp(shifted);)
+    ROW_SUM(total, float shifted = element(a, start + int(s) * stride) - top; acc = acc + precise::exp(shifted);)
     float log_total = precise::log(total);
-    OWN_ELEMENTS(dst[base + s] = dst[base + s] - log_total;)
+    OWN_ELEMENTS(float shifted = element(a, start + int(s) * stride) - top; store(dst, base + s, shifted - log_total);)
 }
+
+FLOAT_INSTANCES(log_softmax, log_softmax_rows)
 
 // Layer norm's gradients, per row, with the bits of the composite of primitives:
 // mean = Σx / n, centred = x - mean, σ = sqrt(Σcentred² / n + epsilon) and
@@ -1576,10 +1612,11 @@ kernel void layernorm_grad_f32(device const float* g [[buffer(0)]],
         dst[base + s] = t3 / std;)
 }
 
-kernel void layernorm_f32(device const float* a [[buffer(0)]],
-                          device const float* w [[buffer(1)]],
-                          device const float* b [[buffer(2)]],
-                          device float* dst [[buffer(3)]],
+template <typename T>
+kernel void layernorm_rows(device const T* a [[buffer(0)]],
+                          device const T* w [[buffer(1)]],
+                          device const T* b [[buffer(2)]],
+                          device T* dst [[buffer(3)]],
                           constant View& v [[buffer(4)]],
                           constant View& vw [[buffer(5)]],
                           constant View& vb [[buffer(6)]],
@@ -1597,23 +1634,30 @@ kernel void layernorm_f32(device const float* a [[buffer(0)]],
     int bstart = offset_of(vb, base);
     float count = float(n);
     float total;
-    ROW_SUM(total, acc = acc + a[start + int(s) * stride];)
+    ROW_SUM(total, acc = acc + element(a, start + int(s) * stride);)
     float mean = total / count;
     float squares;
-    ROW_SUM(squares, float centred = a[start + int(s) * stride] - mean; dst[base + s] = centred; float sq = centred * centred; acc = acc + sq;)
+    ROW_SUM(squares, float centred = element(a, start + int(s) * stride) - mean; float sq = centred * centred; acc = acc + sq;)
     float variance = squares / count;
     float deviation = precise::sqrt(variance + epsilon);
-    OWN_ELEMENTS(float scaled = dst[base + s] / deviation; float weighted = scaled * w[wstart + int(s) * run_stride(vw)]; dst[base + s] = weighted + b[bstart + int(s) * run_stride(vb)];)
+    OWN_ELEMENTS(
+        float centred = element(a, start + int(s) * stride) - mean;
+        float scaled = centred / deviation;
+        float weighted = scaled * element(w, wstart + int(s) * run_stride(vw));
+        store(dst, base + s, weighted + element(b, bstart + int(s) * run_stride(vb)));)
 }
+
+FLOAT_INSTANCES(layernorm, layernorm_rows)
 
 // Root-mean-square normalisation of each row: one threadgroup per row of a
 // power of two threads, at most NORM_THREADS. Thread t adds the squares of
 // elements t, t + threads and so on, so that a SIMD group reads neighbouring
 // elements together; the threads' sums are then added in a tree, each element
 // divided by √(Σx²/n + ε) and scaled by the weight.
-kernel void rmsnorm_f32(device const float* a [[buffer(0)]],
-                        device const float* w [[buffer(1)]],
-                        device float* dst [[buffer(2)]],
+template <typename T>
+kernel void rmsnorm_rows(device const T* a [[buffer(0)]],
+                        device const T* w [[buffer(1)]],
+                        device T* dst [[buffer(2)]],
                         constant View& v [[buffer(3)]],
                         constant View& vw [[buffer(4)]],
                         constant uint& n [[buffer(5)]],
@@ -1630,7 +1674,7 @@ kernel void rmsnorm_f32(device const float* a [[buffer(0)]],
     int wstride = run_stride(vw);
     float acc = 0.0f;
     for (uint s = t; s < n; s += threads) {
-        float x = a[start + int(s) * stride];
+        float x = element(a, start + int(s) * stride);
         float sq = x * x;
         acc = acc + sq;
     }
@@ -1642,10 +1686,12 @@ kernel void rmsnorm_f32(device const float* a [[buffer(0)]],
     }
     float root = precise::sqrt(partial[0] / float(n) + epsilon);
     for (uint s = t; s < n; s += threads) {
-        float scaled = a[start + int(s) * stride] / root;
-        dst[base + s] = weighted ? scaled * w[wstart + int(s) * wstride] : scaled;
+        float scaled = element(a, start + int(s) * stride) / root;
+        store(dst, base + s, weighted ? scaled * element(w, wstart + int(s) * wstride) : scaled);
     }
 }
+
+FLOAT_INSTANCES(rmsnorm, rmsnorm_rows)
 
 // One query row of attention, as attention_f32 describes, by the threadgroup
 // that calls it: the query at pq, stride sq; the keys from pk, a position
@@ -1653,8 +1699,9 @@ kernel void rmsnorm_f32(device const float* a [[buffer(0)]],
 // masked is 0 for no mask, 1 to add m at pm, a position apart by sm, and 2 to
 // add 0 up to position limit and -infinity after it, the values a causal mask
 // holds. Writes the row's out_width outputs from dst[at].
-static void attend_query(device const float* q, device const float* k, device const float* v, device const float* m,
-                         device float* dst, threadgroup float* scores, threadgroup float* partial, threadgroup float* sums,
+template <typename T>
+static void attend_query(device const T* q, device const T* k, device const T* v, device const T* m,
+                         device T* dst, threadgroup float* scores, threadgroup float* partial, threadgroup float* sums,
                          int pq, int sq, int pk, int tk, int sk, int pv, int tv, int sv, int pm, int sm, uint masked, int limit,
                          uint positions, uint width, uint out_width, float scale, uint at, uint t, uint threads) {
     float top = -3.402823466e38f;
@@ -1665,13 +1712,13 @@ static void attend_query(device const float* q, device const float* k, device co
             float acc = 0.0f;
             uint stop = min(width, (c + 1) * CHUNK);
             for (uint d = c * CHUNK; d < stop; d++) {
-                float product = q[pq + int(d) * sq] * k[row + int(d) * sk];
+                float product = element(q, pq + int(d) * sq) * element(k, row + int(d) * sk);
                 acc = acc + product;
             }
             dot = dot + acc;
         }
         float x = dot * scale;
-        if (masked == 1) x = x + m[pm + int(p) * sm];
+        if (masked == 1) x = x + element(m, pm + int(p) * sm);
         else if (masked == 2) x = x + (int(p) <= limit ? 0.0f : -INFINITY);
         scores[p] = x;
         top = x > top ? x : top;
@@ -1715,7 +1762,7 @@ static void attend_query(device const float* q, device const float* k, device co
         if (slot < lanes && c < spans) {
             uint stop = min(positions, (c + 1) * CHUNK);
             for (uint p = c * CHUNK; p < stop; p++) {
-                float product = scores[p] * v[pv + int(p) * tv + int(col) * sv];
+                float product = scores[p] * element(v, pv + int(p) * tv + int(col) * sv);
                 acc = acc + product;
             }
         }
@@ -1726,7 +1773,7 @@ static void attend_query(device const float* q, device const float* k, device co
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (slot == 0) dst[at + col] = out;
+    if (slot == 0) store(dst, at + col, out);
 }
 
 // Attention for a few query rows: one threadgroup per query row of a head, of
@@ -1743,11 +1790,12 @@ static void attend_query(device const float* q, device const float* k, device co
 // positions, width]` through their views, items = heads × rows; each head's
 // keys and values are found once and stepped through by their views' strides.
 // At most ATTENTION_POSITIONS positions and ATTENTION_THREADS output columns.
-kernel void attention_f32(device const float* q [[buffer(0)]],
-                          device const float* k [[buffer(1)]],
-                          device const float* v [[buffer(2)]],
-                          device const float* m [[buffer(3)]],
-                          device float* dst [[buffer(4)]],
+template <typename T>
+kernel void attention_rows(device const T* q [[buffer(0)]],
+                          device const T* k [[buffer(1)]],
+                          device const T* v [[buffer(2)]],
+                          device const T* m [[buffer(3)]],
+                          device T* dst [[buffer(4)]],
                           constant View& vq [[buffer(5)]],
                           constant View& vk [[buffer(6)]],
                           constant View& vv [[buffer(7)]],
@@ -1774,17 +1822,20 @@ kernel void attention_f32(device const float* q [[buffer(0)]],
                  positions, width, out_width, scale, item * out_width, t, threads);
 }
 
+FLOAT_INSTANCES(attention, attention_rows)
+
 // Attention for the new positions of many sequences packed together, each
 // attending to its own row of a shared cache: one threadgroup per query of a
 // head, computed as attention_f32 computes it, so with its bits. q is
 // `[tokens, heads, width]`, k and v `[rows, kv_heads, capacity, width]`, and
 // token t's entries of table, t * 3 on, are its row, the last position it may
 // see and the positions its row holds. dst is `[tokens, heads, out_width]`.
-kernel void attention_ragged_f32(device const float* q [[buffer(0)]],
-                                 device const float* k [[buffer(1)]],
-                                 device const float* v [[buffer(2)]],
+template <typename T>
+kernel void attention_ragged_rows(device const T* q [[buffer(0)]],
+                                 device const T* k [[buffer(1)]],
+                                 device const T* v [[buffer(2)]],
                                  device const int* table [[buffer(3)]],
-                                 device float* dst [[buffer(4)]],
+                                 device T* dst [[buffer(4)]],
                                  constant View& vq [[buffer(5)]],
                                  constant View& vk [[buffer(6)]],
                                  constant View& vv [[buffer(7)]],
@@ -1811,13 +1862,16 @@ kernel void attention_ragged_f32(device const float* q [[buffer(0)]],
                  limit, positions, width, out_width, scale, item * out_width, t, threads);
 }
 
+FLOAT_INSTANCES(attention_ragged, attention_ragged_rows)
+
 // Rotary embeddings: one thread per element, `x · cos + rotate_half(x) · sin`,
 // where rotate_half(x) at a column of the first half is the element half a
 // row on, times -1, and at one of the second half the element half a row back.
-kernel void rope_f32(device const float* a [[buffer(0)]],
-                     device const float* c [[buffer(1)]],
-                     device const float* sn [[buffer(2)]],
-                     device float* dst [[buffer(3)]],
+template <typename T>
+kernel void rope_of(device const T* a [[buffer(0)]],
+                     device const T* c [[buffer(1)]],
+                     device const T* sn [[buffer(2)]],
+                     device T* dst [[buffer(3)]],
                      constant View& va [[buffer(4)]],
                      constant View& vc [[buffer(5)]],
                      constant View& vs [[buffer(6)]],
@@ -1826,12 +1880,14 @@ kernel void rope_f32(device const float* a [[buffer(0)]],
                      uint i [[thread_position_in_grid]]) {
     if (i >= count) return;
     uint col = i % n, middle = n / 2;
-    float partner = a[offset_of(va, col < middle ? i + middle : i - middle)];
+    float partner = element(a, offset_of(va, col < middle ? i + middle : i - middle));
     float rotated = col < middle ? partner * -1.0f : partner;
-    float first = a[offset_of(va, i)] * c[offset_of(vc, i)];
-    float second = rotated * sn[offset_of(vs, i)];
-    dst[i] = first + second;
+    float first = element(a, offset_of(va, i)) * element(c, offset_of(vc, i));
+    float second = rotated * element(sn, offset_of(vs, i));
+    store(dst, i, first + second);
 }
+
+FLOAT_INSTANCES(rope, rope_of)
 
 // Band attention (see Op::BandStats), as cuda/kernels.cu computes it, with the
 // Metal composite's orders, so with its bits: a threadgroup takes BAND_ROWS
