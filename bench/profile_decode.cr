@@ -6,7 +6,8 @@
 #     crystal run --release bench/profile_decode.cr -- models/smollm2-1.7b-instruct --quantize Q4_0
 #
 # `--quantize TYPE` quantises the matrices and embeddings with tensomite's own
-# quantiser after loading.
+# quantiser after loading; `--dtype BF16` or `--dtype F16` loads the model in
+# that dtype instead.
 #
 # Without `--prefill`: 32 decoded tokens after a 64-token prompt. With it: four
 # prefills of N tokens, each into an empty cache. Each workload runs twice:
@@ -49,9 +50,9 @@ path, heads, prefill, quantize = ProfileBench.arguments
   abort "no Metal GPU" unless Metal.available?
   metal = Metal.default
   if ProfileBench.llama?(path)
-    profile(ProfileBench.quantize(Llama.load(path, metal), quantize), metal, prefill)
+    profile(ProfileBench.quantize(Llama.load(path, metal, ProfileBench.dtype), quantize), metal, prefill)
   else
-    profile(ProfileBench.quantize(GPT2.load(path, heads, metal), quantize), metal, prefill)
+    profile(ProfileBench.quantize(GPT2.load(path, heads, metal, ProfileBench.dtype), quantize), metal, prefill)
   end
 {% else %}
   puts "bench/profile_decode.cr measures Metal, which needs macOS on Apple Silicon"

@@ -6,7 +6,8 @@
 #     crystal run --release -Dcuda bench/profile_decode_cuda.cr -- models/smollm2-1.7b-instruct --quantize Q4_0
 #
 # `--quantize TYPE` quantises the matrices and embeddings with tensomite's own
-# quantiser after loading.
+# quantiser after loading; `--dtype BF16` or `--dtype F16` loads the model in
+# that dtype instead.
 #
 # Without `--prefill`: 32 decoded tokens after a 64-token prompt. With it: four
 # prefills of N tokens, each into an empty cache. Each workload runs twice:
@@ -43,7 +44,7 @@ end
 abort "no CUDA GPU" unless CUDA.available?
 cuda = CUDA.default
 if ProfileBench.llama?(path)
-  profile(ProfileBench.quantize(Llama.load(path, cuda), quantize), cuda, prefill)
+  profile(ProfileBench.quantize(Llama.load(path, cuda, ProfileBench.dtype), quantize), cuda, prefill)
 else
-  profile(ProfileBench.quantize(GPT2.load(path, heads, cuda), quantize), cuda, prefill)
+  profile(ProfileBench.quantize(GPT2.load(path, heads, cuda, ProfileBench.dtype), quantize), cuda, prefill)
 end
