@@ -51,4 +51,14 @@ describe Tensomite::ProfileReport do
     Tensomite::ProfileReport.label(node, shapes: true).should eq "BlockMatMul Q4_0 [2,32]·[64,32]"
     Tensomite::ProfileReport.label(node, shapes: false).should eq "BlockMatMul"
   end
+
+  it "names a 16-bit matmul's dtype and reads its weights at 2 bytes each" do
+    x = Tensor.zeros([1, 32]).to(DType::BF16)
+    w = Tensor.zeros([32, 64]).to(DType::BF16)
+    Tensomite::ProfileReport.label(x.matmul(w).node, shapes: true).should eq "MatMul BF16 [1,32]·[32,64]"
+    Tensomite::ProfileReport.label(Tensor.zeros([1, 32]).matmul(Tensor.zeros([32, 64])).node, shapes: true).should eq "MatMul [1,32]·[32,64]"
+    half = Tensomite::ProfileReport.new("GPU", "token", 1, 0.010, [] of {String, Float64}, [] of String,
+      totals.call([] of {String, Int32, Float64}), totals.call([{"MatMul BF16 [1,1000]·[1000,1000]", 1, 0.001}])).to_s
+    half.should contain "MatMul BF16 [1,1000]·[1000,1000]|1.0|1.000|100%|2.0 GB/s\n"
+  end
 end
