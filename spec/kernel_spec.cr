@@ -100,4 +100,14 @@ describe Kernel do
     msl.should contain "precise::tanh("
     msl.lines.count(&.includes?(" = t")).should be > 3
   end
+
+  it "writes MSL and CUDA C++ that read and write 16-bit elements" do
+    msl = Kernels::GELU.msl(DType::BF16)
+    msl.should contain "kernel void k_gelu_bf16(device const bf16* s0"
+    msl.should contain "store(dst, i, "
+    cuda = Kernels::GELU.cuda(DType::F16)
+    cuda.should contain "void k_gelu_f16(const f16* s0, f16* dst"
+    cuda.should contain "element(s0, offset_of(v0, i))"
+    expect_raises(DTypeError) { Kernels::GELU.msl(DType::I32) }
+  end
 end
