@@ -15,8 +15,9 @@ module Tensomite
   # It is a `Module` whose parts are named as in Hugging Face's weights file
   # (`model.embed_tokens`, `model.layers.0.self_attn.q_proj`, `model.norm`,
   # and `lm_head` unless the head shares the embeddings), so the file loads by
-  # name. PyTorch stores each `Linear`'s weight transposed, so each loads as a
-  # transposed view, `[inputs, outputs]`, of the stored layout.
+  # name. PyTorch stores each `Linear`'s weight transposed, so each loads as
+  # `[inputs, outputs]`: a transposed view of the stored layout on a GPU, a
+  # contiguous copy on the host (see `Device#prefers_transposed_weights?`).
   class Llama < Module
     # Sizes of the model, and the constants of its rotary embeddings and norms.
     record Config,
@@ -194,9 +195,9 @@ module Tensomite
     # 3. Undoes llama.cpp's reordering of each head's query and key rows,
     #    which pairs features `(2i, 2i + 1)` for its own rotary embeddings,
     #    back to Hugging Face's `(i, i + width/2)`.
-    # 4. Views each float `Linear` weight, stored `[outputs, inputs]`, as its
-    #    transpose, tensomite's `[inputs, outputs]`. Quantised weights stay as
-    #    they are stored, which is the layout `Linear` applies them in.
+    # 4. Transposes each float `Linear` weight, stored `[outputs, inputs]`, into
+    #    tensomite's `[inputs, outputs]`, as `Module.transposed` does. Quantised
+    #    weights stay as they are stored, the layout `Linear` applies them in.
     def self.load(file : GGUF, device : Device = CPU.default, dtype : DType = DType::F32) : Llama
       config = config(file)
       model = new(config, Builder.new(device: device, init: Init.placeholder))
@@ -209,7 +210,7 @@ module Tensomite
         if TRANSPOSED.matches?(name)
           heads = name.ends_with?("q_proj.weight") ? config.heads : name.ends_with?("k_proj.weight") ? config.kv_heads : nil
           value = unpermute(value, heads) if heads
-          value = value.transpose.detach unless value.dtype.block?
+          value = Module.transposed(value) unless value.dtype.block?
         end
         expected = value.dtype.block? && TRANSPOSED.matches?(name) ? param.shape.reverse : param.shape
         raise ShapeError.new("#{key}: #{file.path} holds #{value.shape}, the model #{expected}") unless value.shape == expected

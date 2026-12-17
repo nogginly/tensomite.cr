@@ -32,11 +32,16 @@ describe "Llama's joined projections" do
     end
   end
 
-  it "keep float weights as transposed views of the stored layout" do
-    model = Llama.load(DIR)
-    q = model.named_params["model.layers.0.self_attn.q_proj.weight"].value
-    q.shape.should eq [32, 32]
-    q.view.strides[0].should eq 1
+  (DEVICES + GPUS).each do |device|
+    it "keep float weights #{device.prefers_transposed_weights? ? "as transposed views of the stored layout" : "contiguous"} on #{device.class}" do
+      {Llama.load(DIR, device), Llama.load("#{DIR}/model.gguf", device)}.each do |model|
+        q = model.named_params["model.layers.0.self_attn.q_proj.weight"].value
+        q.shape.should eq [32, 32]
+        q.dtype.should eq DType::F32
+        stride = device.prefers_transposed_weights? ? q.view.strides[0] : q.view.strides[1]
+        stride.should eq 1
+      end
+    end
   end
 
   (DEVICES + GPUS).select(&.shape_invariant?).each do |device|

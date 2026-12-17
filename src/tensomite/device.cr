@@ -116,6 +116,14 @@ module Tensomite
     # around it, such as batch size or prompt chunking (level 2 of Decision K).
     abstract def shape_invariant? : Bool
 
+    # Returns true when the device's one-row products read a weight fastest as a
+    # transposed view of `[outputs, inputs]`, as PyTorch and GGUF store a
+    # `Linear`'s, so that loading keeps that layout rather than copying it
+    # into `[inputs, outputs]`. Host devices copy.
+    def prefers_transposed_weights? : Bool
+      false
+    end
+
     # Returns true when the device computes `Op::Attention` itself, so that
     # `Tensor.attention` makes one; host devices compute attention as its
     # composite.

@@ -241,6 +241,13 @@ module Tensomite
     # How `MatMul` divides its work; see `MatMulMode`.
     property matmul_mode = MatMulMode::Auto
 
+    # Decoding products read a transposed weight in two passes about as fast as
+    # a contiguous one, and SmolLM2 decodes slightly faster so; see
+    # `Device#prefers_transposed_weights?`.
+    def prefers_transposed_weights? : Bool
+      true
+    end
+
     # How a quantised matmul divides its work; see `BlockMatMulMode`.
     property block_mode = BlockMatMulMode.from_env
 
