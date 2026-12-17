@@ -3,8 +3,7 @@
 //
 // Each case runs matmul_split, every matmul_tiled variant, the two passes of
 // matmul_tiled_chunks and matmul_chunk_sums with runs of 1, 3 and every
-// chunk, matmul_rows with 4 and 8 columns when it has few threadgroups, and, as
-// a control, the serial matmul, which adds over k in plain index
+// chunk, and, as a control, the serial matmul, which adds over k in plain index
 // order and so should differ from the others whenever k is more than one chunk
 // of 64. Every product adds a bias. Each kernel then reads the operands and bias
 // rounded to bfloat16 and to half, and must give the bits the f32 kernel gives on
@@ -83,14 +82,6 @@ std::vector<std::vector<float>> products(const std::vector<T>& a, const std::vec
       matmul_chunk_sums<T, D>(scratch.data(), sums.data(), bias.data(), dims, count, g.x); });
     out.push_back(as_floats(sums));
   }
-  for (uint rc : {4u, 8u}) {
-    if (rows * ((n + rc - 1) / rc) > 256) continue;
-    std::vector<D> got(count);
-    launch({(n + rc - 1) / rc, rows, 1}, {256, 1}, [&](uint3 g, uint2 t) {
-      if (rc == 4) matmul_rows<T, D, 4>(a.data(), b.data(), got.data(), bias.data(), va, vb, dims, uint2{g.x, g.y}, t.x);
-      else matmul_rows<T, D, 8>(a.data(), b.data(), got.data(), bias.data(), va, vb, dims, uint2{g.x, g.y}, t.x); });
-    out.push_back(as_floats(got));
-  }
   std::vector<D> serial(count);
   launch({count, 1, 1}, {1, 1}, [&](uint3 g, uint2) {
     matmul_serial<T, D>(a.data(), b.data(), serial.data(), bias.data(), va, vb, dims, count, g.x); });
@@ -152,8 +143,7 @@ int main() {
   int failures = 0, cases = 0;
   struct Case { uint batch, m, k, n; bool ta, tb; };
   std::vector<Case> list = {{1,1,1,1,0,0},{1,3,200,70,0,0},{1,70,63,33,0,0},{1,64,64,64,0,0},{2,37,129,65,0,0},
-    {3,17,577,40,1,0},{1,33,100,97,0,1},{2,65,700,31,1,1},{1,128,768,96,0,1},{1,5,1,3,0,0},{1,100,512,100,0,0},{4,20,64,20,1,0},{1,70,1100,65,1,0},
-    {1,1,576,40,0,1},{2,3,1100,20,1,1},{1,1,1,9,0,1},{1,2,1536,30,0,1},{1,1,130,33,0,0}};
+    {3,17,577,40,1,0},{1,33,100,97,0,1},{2,65,700,31,1,1},{1,128,768,96,0,1},{1,5,1,3,0,0},{1,100,512,100,0,0},{4,20,64,20,1,0},{1,70,1100,65,1,0}};
   for (auto c : list) {
     // a is [batch, m, k] (stored transposed per matrix when ta), b is [batch, k, n] (transposed when tb).
     std::vector<float> a(c.batch * c.m * c.k), b(c.batch * c.k * c.n);

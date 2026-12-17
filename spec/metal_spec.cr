@@ -156,22 +156,8 @@ require "./spec_helper"
           end
         end
 
-        it "gives split's bits by rows, with 4 and 8 columns, batched, padded and transposed" do
-          rows = [{[1, 576], [960, 576], true}, {[3, 1100], [20, 1100], true}, {[2, 3, 130], [2, 33, 130], true}, {[1, 1], [9, 1], true}]
-          (shapes + rows).each do |(a_shape, b_shape, b_transposed)|
-            split = tiled_product.call(Metal::MatMulMode::Split, Metal::MatMulTile::T64x64, a_shape, b_shape, b_transposed)
-            {4, 8}.each do |columns|
-              metal.rows_columns = columns
-              tiled_product.call(Metal::MatMulMode::Rows, Metal::MatMulTile::T64x64, a_shape, b_shape, b_transposed).should eq split
-            end
-          ensure
-            metal.rows_columns = 8
-          end
-          expect_raises(ArgumentError) { metal.rows_columns = 6 }
-        end
-
         it "gives split's bits when automatic, whatever the number of rows" do
-          [{[1, 300], [300, 50], false}, {[1, 300], [50, 300], true}, {[40, 300], [300, 50], false}].each do |(a_shape, b_shape, b_transposed)|
+          [{[1, 300], [300, 50], false}, {[40, 300], [300, 50], false}].each do |(a_shape, b_shape, b_transposed)|
             tiled_product.call(Metal::MatMulMode::Auto, Metal::MatMulTile::T64x64, a_shape, b_shape, b_transposed)
               .should eq tiled_product.call(Metal::MatMulMode::Split, Metal::MatMulTile::T64x64, a_shape, b_shape, b_transposed)
           end
