@@ -66,13 +66,15 @@ module Tensomite
     # an F32 product of 16-bit operands.
     private ELEMENT_KERNELS = BINARY.values + UNARY.values +
                               %w[softmax softmax_scaled log_softmax layernorm rmsnorm rope attention attention_ragged matmul_tiled_chunks_64x64]
-    private MATMUL_KERNELS = %w[matmul matmul_split matmul_chunk_sums matmul_tiled_32x32 matmul_tiled_64x64 matmul_tiled_32x64]
+    private MATMUL_KERNELS = %w[matmul matmul_split matmul_rows4 matmul_rows8 matmul_chunk_sums matmul_tiled_32x32 matmul_tiled_64x64 matmul_tiled_32x64]
     private TYPED          = ELEMENT_KERNELS.flat_map { |name| %w[f32 bf16 f16].map { |kind| "#{name}_#{kind}" } } +
                              MATMUL_KERNELS.flat_map { |name| %w[f32 bf16 bf16_f32 f16 f16_f32].map { |kind| "#{name}_#{kind}" } }
     private FLOAT16  = %w[copy_into_u16 write_rows_u16 gather_u16 convert_f32_bf16 convert_f32_f16 convert_bf16_f32 convert_f16_f32 convert_bf16_f16 convert_f16_bf16]
     private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 dropout_f32 softmax_grad_f32 log_softmax_grad_f32 layernorm_grad_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
     private OPTIONAL = %w[matmul_atomic_f32 block_matmul_unordered_f32]
     private COLS     = 32
+    # Threads in each threadgroup of `MatMulMode::Rows`.
+    private ROWS_THREADS = 256
     # SIMD groups in each threadgroup of a quantised matmul on lanes.
     private BLOCK_GROUPS = 4
     # Outputs from which an unordered quantised matmul gives each SIMD group four.
@@ -115,10 +117,16 @@ module Tensomite
       # chunk order. Bit-identical to `Split`, with many more threadgroups when
       # there are few blocks of outputs and a long `k`.
       TiledTwoPass
+      # As `Split`, but `#rows_columns` columns per threadgroup, each copying
+      # runs of its weights into threadgroup memory, adjacent threads reading
+      # adjacent elements: bit-identical to `Split`, and faster for few rows by
+      # a weight in `Tensor#linear`'s layout, whose columns are contiguous.
+      Rows
       # `Tiled` for products of at least `TILED_ROWS` rows, or `TiledTwoPass`
       # when they have fewer than `TWO_PASS_BLOCKS` blocks of outputs and at
-      # least `TWO_PASS_CHUNKS` chunks of `k`; `Split` for fewer rows, as in
-      # decoding one token. Bit-identical to all three. The default.
+      # least `TWO_PASS_CHUNKS` chunks of `k`; for fewer rows, as in decoding
+      # one token, `Rows` when the weight's columns are contiguous and `Split`
+      # otherwise. Bit-identical to all of them. The default.
       Auto
     end
 
@@ -179,6 +187,14 @@ module Tensomite
 
     # How `MatMul` divides its work; see `MatMulMode`.
     property matmul_mode = MatMulMode::Auto
+
+    # The output columns a threadgroup of `MatMulMode::Rows` computes: 4 or 8.
+    getter rows_columns = 8
+
+    def rows_columns=(columns : Int32) : Int32
+      raise ArgumentError.new("rows_columns must be 4 or 8, not #{columns}") unless columns.in?(4, 8)
+      @rows_columns = columns
+    end
 
     # How a quantised matmul divides its work; see `BlockMatMulMode`.
     property block_mode = BlockMatMulMode.from_env
@@ -578,6 +594,8 @@ module Tensomite
         rows, cols = matmul_tile.block
         groups = {(n + cols - 1) // cols, (m + rows - 1) // rows, node.size // (m * n)}
         dispatch_groups(matmul_tile.kernel(kind), groups, {cols // TILE_PATCH, rows // TILE_PATCH}, buffers, constants)
+      in .rows?
+        dispatch_groups("matmul_rows#{rows_columns}_#{kind}", {(n + rows_columns - 1) // rows_columns, node.size // n}, {ROWS_THREADS, 1}, buffers, constants)
       in .split?, .auto?
         dispatch_groups("matmul_split_#{kind}", {(n + COLS - 1) // COLS, node.size // n}, {COLS, SLICES}, buffers, constants)
       in .atomic?
@@ -595,8 +613,14 @@ module Tensomite
     # Returns `#matmul_mode`, or for `Auto` the mode it picks for a product.
     private def resolved_mode(node : Node, m : Int32, k : Int32, n : Int32) : MatMulMode
       return matmul_mode unless matmul_mode.auto?
-      return MatMulMode::Split if m < TILED_ROWS
+      return (b_columns_contiguous?(node) ? MatMulMode::Rows : MatMulMode::Split) if m < TILED_ROWS
       two_pass?(node, m, k, n) ? MatMulMode::TiledTwoPass : MatMulMode::Tiled
+    end
+
+    # Returns true when each column of a product's second operand is contiguous
+    # along `k`, as a weight `Tensor#linear` transposes is.
+    private def b_columns_contiguous?(node : Node) : Bool
+      node.srcs[1].view.strides[-2] == 1
     end
 
     # Returns true when a product has fewer than `TWO_PASS_BLOCKS` blocks of
