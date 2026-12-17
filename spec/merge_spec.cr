@@ -32,6 +32,27 @@ describe "Llama's joined projections" do
     end
   end
 
+  (DEVICES + GPUS).each do |device|
+    it "keep float weights #{device.prefers_transposed_weights? ? "as transposed views of the stored layout" : "contiguous"} on #{device.class}" do
+      {Llama.load(DIR, device), Llama.load("#{DIR}/model.gguf", device)}.each do |model|
+        q = model.named_params["model.layers.0.self_attn.q_proj.weight"].value
+        q.shape.should eq [32, 32]
+        q.dtype.should eq DType::F32
+        stride = device.prefers_transposed_weights? ? q.view.strides[0] : q.view.strides[1]
+        stride.should eq 1
+      end
+    end
+  end
+
+  (DEVICES + GPUS).select(&.shape_invariant?).each do |device|
+    it "give the bits of contiguous weights on #{device.class}" do
+      copied = Llama.load(DIR, device)
+      copied.params.each { |param| param.value = param.value.contiguous.detach }
+      copied.merge_projections
+      logits(Llama.load(DIR, device), ids).should eq logits(copied, ids)
+    end
+  end
+
   it "hold each weight once, as views of the joined one" do
     model = Llama.load("#{DIR}/model-q4_0.gguf")
     q, k, v = %w[q_proj k_proj v_proj].map { |part| model.named_params["model.layers.0.self_attn.#{part}.weight"].value }

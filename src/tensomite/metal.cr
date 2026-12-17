@@ -180,6 +180,12 @@ module Tensomite
     # How `MatMul` divides its work; see `MatMulMode`.
     property matmul_mode = MatMulMode::Auto
 
+    # Split-K products read a transposed weight's contiguous columns fastest
+    # when decoding one token; see `Device#prefers_transposed_weights?`.
+    def prefers_transposed_weights? : Bool
+      true
+    end
+
     # How a quantised matmul divides its work; see `BlockMatMulMode`.
     property block_mode = BlockMatMulMode.from_env
 

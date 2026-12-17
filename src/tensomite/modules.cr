@@ -32,8 +32,9 @@ module Tensomite
     # Returns `nil`, and changes nothing, when the parts have biases or weights
     # of different dtypes.
     #
-    # Quantised weights, `[outputs, inputs]`, are joined by rows, and `F32`
-    # ones, `[inputs, outputs]`, by columns. Each output is computed as the
+    # Quantised weights, `[outputs, inputs]`, are joined by rows, and float
+    # ones, `[inputs, outputs]`, by columns, kept as transposed views when every
+    # part is one, as loaded weights are. Each output is computed as the
     # part's own product computes it, so the results keep their bits on every
     # device whose products do not depend on their shape.
     def self.merge(parts : Array(Linear)) : Tensor?
@@ -43,6 +44,9 @@ module Tensomite
       if dtype.block?
         merged = Tensor.cat_rows(values)
         axis = 0
+      elsif values.all? { |value| value.view.strides[0] == 1 && value.shape[0] > 1 }
+        merged = Tensor.cat(values.map(&.transpose), 0).detach.transpose
+        axis = 1
       else
         merged = Tensor.cat(values, 1).detach
         axis = 1
