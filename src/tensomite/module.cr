@@ -175,8 +175,8 @@ module Tensomite
     # are skipped, so a model can load part of a larger file.
     #
     # Tensors whose names match *transposed* hold their parameter's transpose, as
-    # PyTorch stores a `Linear`'s weight, `[outputs, inputs]`; each is copied into
-    # the parameter's layout as it loads.
+    # PyTorch stores a `Linear`'s weight, `[outputs, inputs]`; each loads as a
+    # transposed view of the stored layout, which one-row products read fastest.
     #
     # A float tensor, `F32`, `BF16` or `F16`, loads into a float parameter of
     # any of the three: it is converted, on the device, to *dtype*, or by
@@ -255,7 +255,7 @@ module Tensomite
           raise DTypeError.new("#{name}: #{file.path} holds #{entry.dtype}, the model #{param.value.dtype}")
         end
         value = Module.converted(file[prefix + name, param.value.device], dtype || param.value.dtype)
-        param.value = flip ? value.transpose.contiguous.detach : value
+        param.value = flip ? value.transpose.detach : value
       end
       self
     end
