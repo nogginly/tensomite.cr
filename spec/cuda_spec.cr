@@ -231,6 +231,16 @@ require "./spec_helper"
         end
       end
 
+      it "gives split's bits in warps, with few rows, batched, padded and transposed" do
+        warps = [{[1, 576], [960, 576], true}, {[3, 1100], [20, 1100], true}, {[2, 3, 130], [2, 33, 130], true},
+                 {[1, 1], [9, 1], true}, {[1, 600], [600, 13], false}]
+        (shapes + warps).each do |(a_shape, b_shape, b_transposed)|
+          split = tiled_product.call(CUDA::MatMulMode::Split, CUDA::MatMulTile::T64x64, a_shape, b_shape, b_transposed)
+          tiled_product.call(CUDA::MatMulMode::Warps, CUDA::MatMulTile::T64x64, a_shape, b_shape, b_transposed).should eq split
+          tiled_product.call(CUDA::MatMulMode::Auto, CUDA::MatMulTile::T64x64, a_shape, b_shape, b_transposed).should eq split
+        end
+      end
+
       it "gives split's bits in tiled two passes, for few blocks and a long k, batched and transposed" do
         long = [{[70, 1100], [1100, 65], false}, {[3, 20, 300], [3, 300, 40], false}, {[100, 700], [130, 700], true}, {[16, 257], [257, 64], false}, {[320, 600], [600, 512], false}]
         (shapes + long).each do |(a_shape, b_shape, b_transposed)|

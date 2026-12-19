@@ -1,7 +1,8 @@
 """Prints a REGISTER line (see emulate.h) for each kernel in a CUDA source file.
 
 A kernel is a function declared `extern "C" __global__`, or one a
-MATMUL_SERIAL, CHUNK_SUMS, MATMUL_SPLIT, MATMUL_CHUNKS, TILED or TILED_CHUNKS
+MATMUL_SERIAL, CHUNK_SUMS, MATMUL_SPLIT, MATMUL_WARPS, MATMUL_CHUNKS, TILED or
+TILED_CHUNKS
 macro defines, or one of the _f32, _bf16 and _f16 kernels a BINARY, UNARY or
 FOR_FLOATS line defines. One that uses shared memory, directly or through
 the tiled matmul templates, or warp shuffles, is marked to
@@ -24,7 +25,7 @@ for macro, name in re.findall(r"^FOR_FLOATS\((\w+), (\w+)\)", source, re.M):
         print(f"REGISTER({name}_{kind}, {'false' if macro in UNSHARED else 'true'})")
 for name in re.findall(r"^(?:MATMUL_SERIAL|CHUNK_SUMS)\((\w+),", source, re.M):
     print(f"REGISTER({name}, false)")
-for name in re.findall(r"^(?:TILED|TILED_CHUNKS|MATMUL_SPLIT|MATMUL_CHUNKS)\((\w+),", source, re.M):
+for name in re.findall(r"^(?:TILED|TILED_CHUNKS|MATMUL_SPLIT|MATMUL_WARPS|MATMUL_CHUNKS)\((\w+),", source, re.M):
     print(f"REGISTER({name}, true)")
 parts = re.split(r'(?=^extern "C" __global__ void )', source, flags=re.M)
 for part in parts:

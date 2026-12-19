@@ -604,6 +604,74 @@ MATMUL_SPLIT(matmul_split_bf16_f32, bf16, float)
 MATMUL_SPLIT(matmul_split_f16, f16, f16)
 MATMUL_SPLIT(matmul_split_f16_f32, f16, float)
 
+// Products of few rows by a b whose columns are contiguous along k, as loaded
+// weights are on CUDA (see Device#prefers_transposed_weights?), in one pass.
+//
+// A warp owns one output and walks k in groups of SLICES chunks. Lane l reads
+// elements l and l + 32 of each chunk of the group, so that a warp's reads are
+// contiguous, and works out their products. Every lane then adds each chunk's
+// products in index order, taking them from their lanes by shuffles, with the
+// group's chunk sums kept apart so that their additions overlap, and adds the
+// chunk sums to the output's total in chunk order. Every warp of a block runs
+// the same loops, whether or not its column is inside b.
+//
+// Bit-identical to matmul_split: the same products, chunk sums and order, with
+// exact zeros for the chunks past k that complete a group.
+#define WARPS 8u
+
+template <typename T, typename D>
+__device__ void matmul_warps(const T* a, const T* b, D* dst, const View& va, const View& vb,
+                             const T* bias, unsigned int m, unsigned int k, unsigned int n) {
+    unsigned int lane = threadIdx.x % 32u, col = blockIdx.x * WARPS + threadIdx.x / 32u;
+    unsigned int out_row = blockIdx.y;
+    unsigned int batch = out_row / m, row = out_row % m;
+    bool live = col < n;
+    int pa = offset_of(va, batch * m * k) + int(row) * stride_of(va, va.ndim - 2);
+    int pb = live ? offset_of(vb, batch * k * n) + int(col) * stride_of(vb, vb.ndim - 1) : 0;
+    int sa = stride_of(va, va.ndim - 1), sb = stride_of(vb, vb.ndim - 2);
+    unsigned int chunks = (k + CHUNK - 1) / CHUNK;
+    float total = 0.0f;
+    for (unsigned int first = 0; first < chunks; first += SLICES) {
+        float low[SLICES], high[SLICES], sums[SLICES];
+#pragma unroll
+        for (unsigned int g = 0; g < SLICES; g++) {
+            unsigned int s = (first + g) * CHUNK + lane;
+            low[g] = live && s < k ? element(a, pa + int(s) * sa) * element(b, pb + int(s) * sb) : 0.0f;
+            high[g] = live && s + 32u < k ? element(a, pa + int(s + 32u) * sa) * element(b, pb + int(s + 32u) * sb) : 0.0f;
+            sums[g] = 0.0f;
+        }
+        for (unsigned int i = 0; i < 32u; i++) {
+#pragma unroll
+            for (unsigned int g = 0; g < SLICES; g++) {
+                float product = __shfl_sync(0xffffffffu, low[g], int(i));
+                if ((first + g) * CHUNK + i < k) sums[g] = sums[g] + product;
+            }
+        }
+        for (unsigned int i = 0; i < 32u; i++) {
+#pragma unroll
+            for (unsigned int g = 0; g < SLICES; g++) {
+                float product = __shfl_sync(0xffffffffu, high[g], int(i));
+                if ((first + g) * CHUNK + 32u + i < k) sums[g] = sums[g] + product;
+            }
+        }
+#pragma unroll
+        for (unsigned int g = 0; g < SLICES; g++) total = total + sums[g];
+    }
+    if (lane == 0 && live) store(dst, out_row * n + col, with_bias(total, bias, col));
+}
+
+#define MATMUL_WARPS(name, T, D)                                                                       \
+    extern "C" __global__ void name(const T* a, const T* b, D* dst, View va, View vb, const T* bias,   \
+                                    unsigned int m, unsigned int k, unsigned int n) {                  \
+        matmul_warps(a, b, dst, va, vb, bias, m, k, n);                                                \
+    }
+
+MATMUL_WARPS(matmul_warps_f32, float, float)
+MATMUL_WARPS(matmul_warps_bf16, bf16, bf16)
+MATMUL_WARPS(matmul_warps_bf16_f32, bf16, float)
+MATMUL_WARPS(matmul_warps_f16, f16, f16)
+MATMUL_WARPS(matmul_warps_f16_f32, f16, float)
+
 // Two-pass matrix products, for products of few rows, as in decoding one token,
 // where split-K has too few blocks and reads a transposed b across its rows.
 //

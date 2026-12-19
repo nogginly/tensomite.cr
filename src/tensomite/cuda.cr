@@ -108,6 +108,8 @@ module Tensomite
     private DECODE_COLS = 128
     private DECODE_ROWS =  16
     private CHUNK       =  64
+    # Warps in each block of `MatMulMode::Warps`.
+    private WARPS = 8
     # Query rows a block of band attention takes, keys a tile holds, and the
     # widest head, as `cuda/kernels.cu` defines them.
     private BAND_ROWS    =  32
@@ -137,12 +139,18 @@ module Tensomite
       # chunk order. Bit-identical to `Split`, with many more blocks when there
       # are few blocks of outputs and a long `k`.
       TiledTwoPass
+      # One warp per output, its lanes reading adjacent elements of `k` and
+      # adding each chunk in index order by shuffles, then the chunks in order:
+      # bit-identical to `Split`, in one kernel, for few rows by a b whose
+      # columns are contiguous along `k`, as a loaded weight's are.
+      Warps
       # `Tiled` for products of at least `TILED_ROWS` rows, or `TiledTwoPass`
       # when they have fewer than `TWO_PASS_BLOCKS` blocks of outputs and at
       # least `TWO_PASS_CHUNKS` chunks of `k`. Below that, as in decoding one
-      # token, `Split` when b's columns are contiguous in memory and `TwoPass`
-      # when they are not, as in a transposed b. Bit-identical to all four. The
-      # default.
+      # token, `Split` when b's rows are contiguous in memory; otherwise `Warps`
+      # for fewer than `WARP_ROWS` rows when b's columns are contiguous, as in a
+      # transposed b, and `TwoPass` for the rest. Bit-identical to all of them.
+      # The default.
       Auto
     end
 
@@ -169,6 +177,10 @@ module Tensomite
 
     # The fewest rows for which `MatMulMode::Auto` uses the tiled matmul.
     TILED_ROWS = 16
+
+    # The fewest rows for which `MatMulMode::Auto` uses `TwoPass` rather than
+    # `Warps`, which reads b once for each row.
+    WARP_ROWS = 4
 
     # `MatMulMode::Auto` uses `TiledTwoPass` for a product of fewer blocks of
     # 64 x 64 outputs than this, with at least `TWO_PASS_CHUNKS` chunks of 64
@@ -836,7 +848,8 @@ module Tensomite
     # one block per `#matmul_tile` outputs of each batch matrix, with a thread per
     # `TILE_PATCH` x `TILE_PATCH` patch. `TwoPass` launches one block per
     # `DECODE_COLS` columns, chunk of `k` and `DECODE_ROWS` rows of each batch
-    # matrix, then one thread per output.
+    # matrix, then one thread per output. `Warps` launches one block per
+    # `WARPS` columns of each output row, a warp per output.
     private def launch_matmul(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
       a, b = node.srcs[0], node.srcs[1]
       m, k, n = a.shape[-2], a.shape[-1], b.shape[-1]
@@ -855,13 +868,13 @@ module Tensomite
           rows, cols = matmul_tile.block
           grid = {(n + cols - 1) // cols, (m + rows - 1) // rows, node.size // (m * n)}
           context.launch(kernels[matmul_tile.kernel(kind)], grid, {cols // TILE_PATCH, rows // TILE_PATCH}, *args)
-        elsif matmul_mode.split? || b.view.strides.last == 1
-          context.launch(kernels["matmul_split_#{kind}"], {(n + COLS - 1) // COLS, node.size // n, 1}, {COLS, SLICES}, *args)
         else
-          launch_two_pass(kernels, node, output, m, k, n)
+          launch_few_rows(kernels, node, output, args)
         end
       in .two_pass?
         launch_two_pass(kernels, node, output, m, k, n)
+      in .warps?
+        launch_warps(kernels, node, *args)
       end
     end
 
@@ -870,6 +883,26 @@ module Tensomite
     private def matmul_kind(node : Node) : String
       operands = node.srcs.first.dtype
       node.dtype == operands ? kind(operands) : "#{kind(operands)}_f32"
+    end
+
+    # Launches a product of fewer than `TILED_ROWS` rows, or any under `Split`:
+    # split when b's rows are contiguous, else in warps for fewer than
+    # `WARP_ROWS` rows when its columns are, else in two passes.
+    private def launch_few_rows(kernels : Kernels, node : Node, output : CUDABuffer, args) : Nil
+      a, b = node.srcs[0], node.srcs[1]
+      m, k, n = a.shape[-2], a.shape[-1], b.shape[-1]
+      if matmul_mode.split? || b.view.strides.last == 1
+        context.launch(kernels["matmul_split_#{matmul_kind(node)}"], {(n + COLS - 1) // COLS, node.size // n, 1}, {COLS, SLICES}, *args)
+      elsif m < WARP_ROWS && b.view.strides[-2] == 1
+        launch_warps(kernels, node, *args)
+      else
+        launch_two_pass(kernels, node, output, m, k, n)
+      end
+    end
+
+    private def launch_warps(kernels : Kernels, node : Node, *args) : Nil
+      n = node.shape[-1]
+      context.launch(kernels["matmul_warps_#{matmul_kind(node)}"], {(n + WARPS - 1) // WARPS, node.size // n, 1}, {WARPS * 32, 1}, *args)
     end
 
     private def launch_two_pass(kernels : Kernels, node : Node, output : CUDABuffer, m : Int32, k : Int32, n : Int32) : Nil

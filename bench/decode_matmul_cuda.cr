@@ -1,6 +1,6 @@
 # Times the products of decoding one SmolLM2-135M token on CUDA, on the GPU
-# alone, split and in two passes, with F32 and BF16 weights in both layouts:
-# [k, n] contiguous, and [n, k] transposed, as `Llama` loads its weights.
+# alone, split, in two passes and in warps, with F32 and BF16 weights in both
+# layouts: [k, n] contiguous, and [n, k] transposed, as `Llama` loads them.
 #
 #     crystal run --release -Dcuda bench/decode_matmul_cuda.cr
 #
@@ -30,7 +30,7 @@ end
 
 abort "no CUDA GPU" unless CUDA.available?
 cuda = CUDA.default
-modes = [CUDA::MatMulMode::Split, CUDA::MatMulMode::TwoPass]
+modes = [CUDA::MatMulMode::Split, CUDA::MatMulMode::TwoPass, CUDA::MatMulMode::Warps]
 
 puts "#{cuda.name}; µs per product, and GB/s of weights read"
 puts
