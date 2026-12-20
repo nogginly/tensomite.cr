@@ -85,7 +85,7 @@ Tensomite is a Crystal tensor library with lazy tensors, automatic gradients, op
 
 ## Limits
 
-- Train in `F32`, with `I32` for ids; `F16` and `BF16` weights load as `F32` unless asked otherwise. A model converted with `model.to(DType::BF16)` runs inference in half the memory, but training it updates 16-bit weights directly, and small updates round away.
+- Train in `F32`, with `I32` for ids; `F16` and `BF16` weights load as `F32` unless asked otherwise. A model converted with `model.to(DType::BF16)` trains with 16-bit activations and gradients while the optimizer updates `F32` master copies of its weights (saved in `optimizer.state`); it saves activation memory and speeds GPU products, not optimizer memory. Prefer `BF16` to `F16`, which has no loss scaling.
 - Quantised weights (`Q8_0`, `Q4_0`, `Q4_1`) cannot be trained: gradients do not pass through them. Train in `F32`, then `model.quantize(DType::Q8_0)`.
 - A transformer's attention keeps `[batch, heads, length, length]` weights per layer for the backward pass, so memory grows with the square of the context. `Builder.new(attention_form: ...)`, or `model.attention_form = ...` on `GPT2` and `Llama`, picks how attention trains:
 

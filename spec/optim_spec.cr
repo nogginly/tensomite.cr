@@ -242,3 +242,73 @@ describe "Optimizer#updates" do
     File.delete(path) if path && File.exists?(path)
   end
 end
+
+# Returns *values* as a 16-bit tensor of *dtype*, rounded from `F32`.
+private def half(values : Array(Float32), shape : Array(Int32), dtype : DType) : Tensor
+  Tensor.from(values, shape).to(dtype).realize.detach
+end
+
+describe "Optimizer with 16-bit params" do
+  [DType::BF16, DType::F16].each do |dtype|
+    it "updates #{dtype} params through F32 master copies, step after step" do
+      start = [half(random_values(6, 1), [2, 3], dtype), half(random_values(3, 2), [3], dtype)]
+      grads = ->(step : Int32) { [half(random_values(6, 30 + step), [2, 3], dtype), half(random_values(3, 40 + step), [3], dtype)] }
+      narrow = AdamW.new(lr: 0.01)
+      wide = AdamW.new(lr: 0.01)
+      p = start
+      q = start.map(&.to(DType::F32))
+      3.times do |step|
+        p = narrow.step(p, grads.call(step))
+        q = wide.step(q, grads.call(step).map(&.to(DType::F32)))
+        p.map(&.dtype).should eq [dtype, dtype]
+        p.map(&.to(DType::F32).to_a(Float32)).should eq q.map(&.to(dtype).to(DType::F32).to_a(Float32))
+      end
+    end
+  end
+
+  it "accumulates updates smaller than the dtype's spacing" do
+    param = Parameter.new(half([1.0_f32], [1], DType::BF16))
+    optimizer = SGD.new([param], lr: 0.001)
+    10.times { optimizer.step(param.value.sum) }
+    param.value.to(DType::F32).to_a(Float32).should eq [0.98828125_f32]
+  end
+
+  it "saves and restores the master copies, so the next step has the same bits" do
+    start = [half(random_values(6, 1), [2, 3], DType::BF16)]
+    grad = ->(step : Int32) { [half(random_values(6, 30 + step), [2, 3], DType::BF16)] }
+    straight = AdamW.new(lr: 0.01)
+    p = start
+    3.times { |i| p = straight.step(p, grad.call(i)) }
+
+    first = AdamW.new(lr: 0.01)
+    q = start
+    2.times { |i| q = first.step(q, grad.call(i)) }
+    first.state.keys.sort!.should eq ["m.0", "master.0", "v.0"]
+    path = File.tempname("optimizer", ".safetensors")
+    SafeTensors.write(path, first.state)
+    resumed = AdamW.new(lr: 0.01).restore(SafeTensors.open(path), steps: first.steps)
+    q = resumed.step(q, grad.call(2))
+    q.map(&.to(DType::F32).to_a(Float32)).should eq p.map(&.to(DType::F32).to_a(Float32))
+  ensure
+    File.delete(path) if path && File.exists?(path)
+  end
+
+  it "copies a param afresh when its value was replaced between steps" do
+    param = Parameter.new(half([1.0_f32], [1], DType::BF16))
+    optimizer = SGD.new([param], lr: 0.001)
+    4.times { optimizer.step(param.value.sum) }
+    param.value = half([2.0_f32], [1], DType::BF16)
+    optimizer.step(param.value.sum)
+    param.value.to(DType::F32).to_a(Float32).should eq [2.0_f32]
+    optimizer.state["master.0"].to_a(Float32).should eq [1.999_f32]
+  end
+
+  it "drops the master copy of a param converted to F32" do
+    param = Parameter.new(half([1.0_f32], [1], DType::BF16))
+    optimizer = SGD.new([param], lr: 0.001)
+    optimizer.step(param.value.sum)
+    param.value = param.value.to(DType::F32).realize.detach
+    optimizer.step(param.value.sum)
+    optimizer.state.keys.should eq [] of String
+  end
+end

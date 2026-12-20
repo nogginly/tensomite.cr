@@ -6,6 +6,7 @@
 #     scripts/fetch_gpt2.sh && scripts/fetch_shakespeare.sh
 #     crystal run --release bench/train_gpt2.cr -- --device metal --steps 20
 #     crystal run --release -Dcuda bench/train_gpt2.cr -- --device cuda --profile 5
+#     crystal run --release -Dcuda bench/train_gpt2.cr -- --device cuda --dtype BF16
 #
 # `--profile N`, with `--device metal` or `cuda`, profiles N steps after three to
 # warm up and exits, as `examples/shakespeare.cr --profile` does.
@@ -26,6 +27,7 @@ model_dir, data_path, device_name = "models/gpt2", "data/shakespeare/input.txt",
 batch, context, steps, lr, seed = 8, 256, 20, 1e-4, 1337
 eval_batches, sample_length = 4, 40
 profile_steps = nil.as(Int32?)
+dtype = DType::F32
 devices = {"cpu" => -> { CPU.default.as(Device) }, "blas" => -> { BLAS.default.as(Device) }}
 {% if flag?(:darwin) && flag?(:aarch64) %}
   devices["metal"] = -> { Metal.default.as(Device) }
@@ -42,6 +44,7 @@ OptionParser.parse do |parser|
   parser.on("--context N", "Tokens per sequence (#{context})") { |value| context = value.to_i }
   parser.on("--steps N", "Training steps (#{steps})") { |value| steps = value.to_i }
   parser.on("--lr X", "Learning rate (#{lr})") { |value| lr = value.to_f }
+  parser.on("--dtype NAME", "F32, BF16 or F16: the weights, activations and gradients; AdamW updates F32 master copies of 16-bit weights (#{dtype})") { |name| dtype = DType.parse(name) }
   parser.on("--seed N", "Random seed (#{seed})") { |value| seed = value.to_i }
   parser.on("--profile N", "With --device metal or cuda: profile N steps after three warm-up steps, and exit") { |value| profile_steps = value.to_i }
   parser.on("-h", "--help", "Show this help") { puts parser; exit }
@@ -49,7 +52,7 @@ end
 device = devices[device_name]?.try(&.call) || abort "unknown device #{device_name}; this build has #{devices.keys.join(", ")}"
 
 heads = JSON.parse(File.read(File.join(model_dir, "config.json")))["n_head"].as_i
-model = GPT2.load(File.join(model_dir, "model.safetensors"), heads: heads, device: device)
+model = GPT2.load(File.join(model_dir, "model.safetensors"), heads: heads, device: device, dtype: dtype)
 bpe = BPE.from_files(File.join(model_dir, "vocab.json"), File.join(model_dir, "merges.txt"))
 abort "--context #{context} exceeds the model's #{model.config.context}" if context > model.config.context
 
@@ -58,10 +61,12 @@ tokens = bpe.encode(File.read(data_path))
 split = tokens.size * 9 // 10
 train, val = tokens[0, split], tokens[split..]
 params = model.params.sum(0_i64, &.value.size)
-puts "#{File.basename(model_dir)}: #{model.config.layers} layers, width #{model.config.width}, #{(params / 1e6).round(1)}M params on #{device_name}"
+puts "#{File.basename(model_dir)}: #{model.config.layers} layers, width #{model.config.width}, #{(params / 1e6).round(1)}M #{dtype} params on #{device_name}"
 puts "#{data_path}: #{tokens.size} tokens, tokenised in #{(Time.instant - start).total_seconds.round(1)} s; #{train.size} to train on"
-# Weights, gradients, and AdamW's m and v, each a float per parameter.
-puts "weights, gradients and AdamW state: #{(params * 4 * 4 / 1e9).round(2)} GB in F32"
+# Weights and gradients in the model's dtype; AdamW's m and v, and for 16-bit
+# weights their master copies, in F32.
+per_param = dtype.f32? ? 16 : 2 * 2 + 3 * 4
+puts "weights, gradients and AdamW state: #{(params * per_param / 1e9).round(2)} GB"
 
 rng = Random.new(seed)
 # Returns inputs `[batch, context]` and next-token targets for random windows of *data*.
