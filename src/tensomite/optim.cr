@@ -107,14 +107,18 @@ module Tensomite
       grads = grads.map_with_index { |grad, i| params[i].dtype.float16? ? grad.to(DType::F32) : grad }
       if scale
         grads = grads.map { |grad| (grad * (1.0 / scale)).as(Tensor) }
-        check = Tensor.stack(grads.map(&.sum)).sum
+        sums = grads.map(&.sum)
+        check = Tensor.stack(sums).sum
         also += [check]
       end
       updated = updates(wide, grads).map_with_index do |value, i|
         next value unless params[i].dtype.float16?
         keep(@master, i, value).to(params[i].dtype)
       end
-      Tensor.realize(updated + @kept.map { |(state, i, _)| state[i] } + also, release: release)
+      # Each gradient's sum is realised beside its update, so that the gradient
+      # is released after both rather than kept for the check at the end.
+      first = sums ? updated.zip(sums).flat_map { |(value, sum)| [sum, value] } : updated
+      Tensor.realize(first + @kept.map { |(state, i, _)| state[i] } + also, release: release)
       if check && !check.to_a(Float32).first.finite?
         @kept.reverse_each { |(state, i, previous)| previous ? (state[i] = previous) : state.delete(i) }
         @kept.clear
