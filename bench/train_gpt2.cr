@@ -143,5 +143,6 @@ end
 steady = times.size > 1 ? times[1..].sort[(times.size - 1) // 2] : times.first
 puts "median step: #{steady.round(1)} ms, #{(batch * context / (steady / 1000)).round(0)} tokens/s"
 puts "peak device memory over the steps: #{(device.peak_live_bytes / 1e9).round(2)} GB"
+puts "loss scale: #{optimizer.loss_scale}, #{optimizer.skipped_steps} steps skipped" if dtype.f16?
 puts "after: validation loss #{evaluate.call.round(4)}"
 puts "after: #{sample.call.inspect}"
