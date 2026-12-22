@@ -13,6 +13,20 @@ module Tensomite
   # realised ones to pass to the next forward pass, since tensors are immutable.
   # Either way the optimizer keeps its own state, such as momentum, per param in
   # the order given.
+  #
+  # A `BF16` or `F16` param trains with an `F32` master copy, as in mixed
+  # precision: its gradient is widened, the update applies to the copy in `F32`,
+  # and the param's new value is the copy rounded to the param's dtype. Small
+  # updates thus accumulate in the copy rather than rounding away, and settings
+  # such as `eps` or `1 - lr * weight_decay` keep `F32` precision. The copy is
+  # part of `#state`, as `"master.0"` and so on, and is taken afresh from a param
+  # whose value was replaced since the last step.
+  #
+  # ```
+  # model.to(DType::BF16) # weights, activations and gradients in 16 bits
+  # optimizer = AdamW.new(model.params, lr: 1e-4)
+  # optimizer.step(model.call(inputs).cross_entropy(targets))
+  # ```
   abstract class Optimizer
     # The number of steps taken.
     getter steps = 0
@@ -27,16 +41,52 @@ module Tensomite
     # The step's intermediate tensors, from the forward pass that made *loss* to
     # the gradients, give their memory back as soon as the step no longer needs
     # them, and cannot be read afterwards; *loss* can.
+    #
+    # With an `F16` param, the step scales the loss before differentiating and
+    # divides the gradients by the scale in `F32`, so that small gradients do
+    # not round to zero in `F16`. If any gradient is then infinite or `NaN`,
+    # the step changes nothing, not even `#steps`, and halves the scale; after
+    # `GROWTH_INTERVAL` steps in a row without, it doubles the scale.
     def step(loss : Tensor) : Float32
       slots = @slots || raise Error.new("step(loss) needs an optimizer created with parameters")
       values = slots.map(&.value)
-      grads = Tensomite.grad(loss, values)
-      slots.zip(apply(values, grads, [loss], release: true)) { |slot, updated| slot.value = updated }
-      loss.to_a(Float32).first
+      if values.any?(&.dtype.f16?)
+        @scaling = true
+        scale = @loss_scale
+        grads = Tensomite.grad((loss.dtype.f32? ? loss : loss.to(DType::F32)) * scale, values)
+      else
+        grads = Tensomite.grad(loss, values)
+      end
+      slots.zip(apply(values, grads, [loss], release: true, scale: scale)) { |slot, updated| slot.value = updated }
+      case loss.dtype
+      when .bf16? then loss.to_a(BF16).first.to_f32
+      when .f16?  then loss.to_a(F16).first.to_f32
+      else             loss.to_a(Float32).first
+      end
     end
 
+    # The scale the next step multiplies the loss by when the optimizer updates
+    # an `F16` param.
+    getter loss_scale : Float64 = LOSS_SCALE
+
+    # The number of steps skipped for infinite or `NaN` gradients.
+    getter skipped_steps = 0
+
+    # The loss scale a new optimizer starts with.
+    LOSS_SCALE = 32768.0
+
+    # The number of steps in a row with finite gradients after which the loss
+    # scale doubles.
+    GROWTH_INTERVAL = 2000
+
+    @finite_steps = 0
+
+    # Whether a step has scaled the loss, so that `#state` holds the scale.
+    @scaling = false
+
     # Returns *params* moved against *grads*, one gradient per param, realised and
-    # detached from the graphs that made them.
+    # detached from the graphs that made them. The gradients are used as given,
+    # without loss scaling.
     def step(params : Array(Tensor), grads : Array(Tensor)) : Array(Tensor)
       apply(params, grads)
     end
@@ -44,28 +94,78 @@ module Tensomite
     # Computes every update, the optimizer's new state and *also* in one
     # realisation, so that the device is waited for once per step; with
     # *release*, giving back intermediates' memory as it goes (see
-    # `Tensor.realize`).
-    private def apply(params : Array(Tensor), grads : Array(Tensor), also = [] of Tensor, release : Bool = false) : Array(Tensor)
+    # `Tensor.realize`). With *scale*, the gradients are divided by it, and if
+    # any is not finite the step is undone and *params* returned as they were.
+    private def apply(params : Array(Tensor), grads : Array(Tensor), also = [] of Tensor, release : Bool = false,
+                      scale : Float64? = nil) : Array(Tensor)
       raise ShapeError.new("#{grads.size} gradients for #{params.size} params") unless grads.size == params.size
       params.zip(grads).each do |(param, grad)|
         raise ShapeError.new("gradient #{grad.shape} for param #{param.shape}") unless param.shape == grad.shape
       end
       @steps += 1
-      updated = updates(params, grads)
-      Tensor.realize(updated + @kept.map { |(state, i)| state[i] } + also, release: release)
-      @kept.each { |(state, i)| state[i] = state[i].detach }
+      wide = params.map_with_index { |param, i| master(i, param) }
+      grads = grads.map_with_index { |grad, i| params[i].dtype.float16? ? grad.to(DType::F32) : grad }
+      if scale
+        grads = grads.map { |grad| (grad * (1.0 / scale)).as(Tensor) }
+        sums = grads.map(&.sum)
+        check = Tensor.stack(sums).sum
+        also += [check]
+      end
+      updated = updates(wide, grads).map_with_index do |value, i|
+        next value unless params[i].dtype.float16?
+        keep(@master, i, value).to(params[i].dtype)
+      end
+      # Each gradient's sum is realised beside its update, so that the gradient
+      # is released after both rather than kept for the check at the end.
+      first = sums ? updated.zip(sums).flat_map { |(value, sum)| [sum, value] } : updated
+      Tensor.realize(first + @kept.map { |(state, i, _)| state[i] } + also, release: release)
+      if check && !check.to_a(Float32).first.finite?
+        @kept.reverse_each { |(state, i, previous)| previous ? (state[i] = previous) : state.delete(i) }
+        @kept.clear
+        @steps -= 1
+        @skipped_steps += 1
+        @finite_steps = 0
+        @loss_scale /= 2
+        return params
+      end
+      if scale && (@finite_steps += 1) >= GROWTH_INTERVAL
+        @loss_scale *= 2
+        @finite_steps = 0
+      end
+      @kept.each { |(state, i, _)| state[i] = state[i].detach }
       @kept.clear
-      updated.map(&.detach)
+      updated.map(&.detach).tap { |values| values.each_with_index { |value, i| @issued[i] = value } }
     end
 
-    # State computed this step, as {table, index}: realised with the updates,
-    # then detached.
-    @kept = [] of {Hash(Int32, Tensor), Int32}
+    # The `F32` copy of each 16-bit param, by index, that the updates apply to.
+    @master = {} of Int32 => Tensor
+
+    # The value of each param that the last step returned, by index.
+    @issued = {} of Int32 => Tensor
+
+    # Returns the tensor param *index*'s update applies to: *param* itself, or
+    # for a 16-bit *param*, its `F32` master copy. The copy is taken from *param*
+    # when there is none, or when *param* is no longer the value the last step
+    # returned, as when the weights were replaced between steps.
+    private def master(index : Int32, param : Tensor) : Tensor
+      unless param.dtype.float16?
+        @master.delete(index)
+        return param
+      end
+      kept = @master[index]?
+      issued = @issued[index]?
+      return kept if kept && (issued.nil? || (issued.node.same?(param.node) && issued.view == param.view))
+      @master[index] = param.to(DType::F32).realize.detach
+    end
+
+    # State computed this step, as {table, index, previous entry}: realised with
+    # the updates, then detached, or put back if the step is undone.
+    @kept = [] of {Hash(Int32, Tensor), Int32, Tensor?}
 
     # Stores *value*, lazy, as *state*'s entry for param *index*, and returns it.
     # It is realised and detached with the step's updates.
     protected def keep(state : Hash(Int32, Tensor), index : Int32, value : Tensor) : Tensor
-      @kept << {state, index}
+      @kept << {state, index, state[index]?}
       state[index] = value
     end
 
@@ -84,9 +184,12 @@ module Tensomite
     protected abstract def update(index : Int32, param : Tensor, grad : Tensor) : Tensor
 
     # Returns the state the optimizer carries from step to step, such as AdamW's
-    # `m` and `v`, as realised tensors named `"m.0"`, `"v.0"` and so on by param
-    # index: the form `SafeTensors.write` saves and `#restore` takes back. Its
-    # step count is `#steps`, saved separately.
+    # `m` and `v` and the master copies of 16-bit params, as realised tensors
+    # named `"m.0"`, `"v.0"`, `"master.0"` and so on by param index, and once it
+    # has scaled a loss, `"loss_scale"`: the scale, the steps in a row with
+    # finite gradients and the steps skipped. This is the form
+    # `SafeTensors.write` saves and `#restore` takes back. Its step count is
+    # `#steps`, saved separately.
     #
     # ```
     # SafeTensors.write("optimizer.safetensors", optimizer.state)
@@ -95,7 +198,8 @@ module Tensomite
     # ```
     def state : Hash(String, Tensor)
       result = {} of String => Tensor
-      tables.each { |name, table| table.each { |index, tensor| result["#{name}.#{index}"] = tensor } }
+      all_tables.each { |name, table| table.each { |index, tensor| result["#{name}.#{index}"] = tensor } }
+      result["loss_scale"] = Tensor.from([@loss_scale.to_f32, @finite_steps.to_f32, @skipped_steps.to_f32], [3]) if @scaling
       result
     end
 
@@ -105,15 +209,28 @@ module Tensomite
     # has params, and to *device* otherwise. Raises `Error` for a name it does
     # not keep.
     def restore(file : SafeTensors, steps : Int32, device : Device = CPU.default) : self
-      tables.each_value(&.clear)
+      all_tables.each_value(&.clear)
+      @issued.clear
+      @loss_scale, @finite_steps, @skipped_steps, @scaling = LOSS_SCALE, 0, 0, false
       file.names.each do |name|
+        if name == "loss_scale"
+          scale, finite, skipped = file[name, CPU.default].to_a(Float32)
+          @loss_scale, @finite_steps, @skipped_steps, @scaling = scale.to_f64, finite.to_i, skipped.to_i, true
+          next
+        end
         table_name, _, index = name.rpartition('.')
-        table = tables[table_name]? || raise Error.new("#{self.class} keeps no state named #{name}")
+        table = all_tables[table_name]? || raise Error.new("#{self.class} keeps no state named #{name}")
         at = (slots = @slots) ? slots[index.to_i].value.device : device
         table[index.to_i] = file[name, at]
       end
       @steps = steps
       self
+    end
+
+    # The tables of state the optimizer keeps per param index, by name, with
+    # the master copies of 16-bit params as `"master"`.
+    private def all_tables : Hash(String, Hash(Int32, Tensor))
+      tables.merge({"master" => @master})
     end
 
     # The tables of state the optimizer keeps per param index, by name.

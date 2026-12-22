@@ -242,3 +242,128 @@ describe "Optimizer#updates" do
     File.delete(path) if path && File.exists?(path)
   end
 end
+
+# Returns *values* as a 16-bit tensor of *dtype*, rounded from `F32`.
+private def half(values : Array(Float32), shape : Array(Int32), dtype : DType) : Tensor
+  Tensor.from(values, shape).to(dtype).realize.detach
+end
+
+describe "Optimizer with 16-bit params" do
+  [DType::BF16, DType::F16].each do |dtype|
+    it "updates #{dtype} params through F32 master copies, step after step" do
+      start = [half(random_values(6, 1), [2, 3], dtype), half(random_values(3, 2), [3], dtype)]
+      grads = ->(step : Int32) { [half(random_values(6, 30 + step), [2, 3], dtype), half(random_values(3, 40 + step), [3], dtype)] }
+      narrow = AdamW.new(lr: 0.01)
+      wide = AdamW.new(lr: 0.01)
+      p = start
+      q = start.map(&.to(DType::F32))
+      3.times do |step|
+        p = narrow.step(p, grads.call(step))
+        q = wide.step(q, grads.call(step).map(&.to(DType::F32)))
+        p.map(&.dtype).should eq [dtype, dtype]
+        p.map(&.to(DType::F32).to_a(Float32)).should eq q.map(&.to(dtype).to(DType::F32).to_a(Float32))
+      end
+    end
+  end
+
+  it "accumulates updates smaller than the dtype's spacing" do
+    param = Parameter.new(half([1.0_f32], [1], DType::BF16))
+    optimizer = SGD.new([param], lr: 0.001)
+    10.times { optimizer.step(param.value.sum) }
+    param.value.to(DType::F32).to_a(Float32).should eq [0.98828125_f32]
+  end
+
+  it "saves and restores the master copies, so the next step has the same bits" do
+    start = [half(random_values(6, 1), [2, 3], DType::BF16)]
+    grad = ->(step : Int32) { [half(random_values(6, 30 + step), [2, 3], DType::BF16)] }
+    straight = AdamW.new(lr: 0.01)
+    p = start
+    3.times { |i| p = straight.step(p, grad.call(i)) }
+
+    first = AdamW.new(lr: 0.01)
+    q = start
+    2.times { |i| q = first.step(q, grad.call(i)) }
+    first.state.keys.sort!.should eq ["m.0", "master.0", "v.0"]
+    path = File.tempname("optimizer", ".safetensors")
+    SafeTensors.write(path, first.state)
+    resumed = AdamW.new(lr: 0.01).restore(SafeTensors.open(path), steps: first.steps)
+    q = resumed.step(q, grad.call(2))
+    q.map(&.to(DType::F32).to_a(Float32)).should eq p.map(&.to(DType::F32).to_a(Float32))
+  ensure
+    File.delete(path) if path && File.exists?(path)
+  end
+
+  it "copies a param afresh when its value was replaced between steps" do
+    param = Parameter.new(half([1.0_f32], [1], DType::BF16))
+    optimizer = SGD.new([param], lr: 0.001)
+    4.times { optimizer.step(param.value.sum) }
+    param.value = half([2.0_f32], [1], DType::BF16)
+    optimizer.step(param.value.sum)
+    param.value.to(DType::F32).to_a(Float32).should eq [2.0_f32]
+    optimizer.state["master.0"].to_a(Float32).should eq [1.999_f32]
+  end
+
+  it "drops the master copy of a param converted to F32" do
+    param = Parameter.new(half([1.0_f32], [1], DType::BF16))
+    optimizer = SGD.new([param], lr: 0.001)
+    optimizer.step(param.value.sum)
+    param.value = param.value.to(DType::F32).realize.detach
+    optimizer.step(param.value.sum)
+    optimizer.state.keys.should eq [] of String
+  end
+end
+
+# Returns the loss `(param * k).sum`, computed in `F32` from *param*.
+private def scaled_sum(param : Parameter, k : Float64) : Tensor
+  (param.value.to(DType::F32) * k).sum
+end
+
+describe "Optimizer loss scaling" do
+  it "keeps F16 gradients that would round to zero" do
+    param = Parameter.new(half([1.0_f32], [1], DType::F16))
+    optimizer = SGD.new([param], lr: 1e6)
+    optimizer.step(scaled_sum(param, 1e-8))
+    optimizer.state["master.0"].to_a(Float32).first.should be_close(0.99, 1e-4)
+  end
+
+  it "skips steps with infinite gradients, halving the scale, then steps as F32 does" do
+    param = Parameter.new(half([1.0_f32], [1], DType::F16))
+    optimizer = SGD.new([param], lr: 0.01)
+    4.times { optimizer.step(scaled_sum(param, 10.0)) }
+    {optimizer.steps, optimizer.skipped_steps, optimizer.loss_scale}.should eq({1, 3, 4096.0})
+    optimizer.state["master.0"].to_a(Float32).should eq [1.0_f32 - 0.01_f32 * 10]
+  end
+
+  it "leaves the state of a skipped step as it was" do
+    run = ->(ks : Array(Float64)) do
+      param = Parameter.new(half(random_values(3, 5), [3], DType::F16))
+      optimizer = AdamW.new([param], lr: 0.01)
+      ks.each { |k| optimizer.step(scaled_sum(param, k)) }
+      {optimizer, param.value.to(DType::F32).to_a(Float32)}
+    end
+    skipping, with_skip = run.call([1.0, 1e9, 1.0])
+    plain, without = run.call([1.0, 1.0])
+    {skipping.steps, skipping.skipped_steps}.should eq({2, 1})
+    with_skip.should eq without
+    %w[m.0 v.0 master.0].each { |name| skipping.state[name].to_a(Float32).should eq plain.state[name].to_a(Float32) }
+  end
+
+  it "doubles the scale after GROWTH_INTERVAL finite steps" do
+    param = Parameter.new(half([1.0_f32], [1], DType::F16))
+    optimizer = SGD.new([param], lr: 0.0)
+    Optimizer::GROWTH_INTERVAL.times { optimizer.step(scaled_sum(param, 1.0)) }
+    optimizer.loss_scale.should eq Optimizer::LOSS_SCALE * 2
+  end
+
+  it "saves and restores the scale" do
+    param = Parameter.new(half([1.0_f32], [1], DType::F16))
+    optimizer = SGD.new([param], lr: 0.01)
+    2.times { optimizer.step(scaled_sum(param, 10.0)) }
+    path = File.tempname("optimizer", ".safetensors")
+    SafeTensors.write(path, optimizer.state)
+    resumed = SGD.new([param], lr: 0.01).restore(SafeTensors.open(path), steps: optimizer.steps)
+    {resumed.loss_scale, resumed.skipped_steps}.should eq({8192.0, 2})
+  ensure
+    File.delete(path) if path && File.exists?(path)
+  end
+end
