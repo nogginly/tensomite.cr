@@ -27,6 +27,11 @@ using std::min;
 inline std::barrier<>* current_barrier;
 enum class mem_flags { mem_threadgroup };
 inline void threadgroup_barrier(mem_flags) { current_barrier->arrive_and_wait(); }
+// Atomics on device memory, as GCC's builtins.
+typedef int atomic_int;
+enum memory_order { memory_order_relaxed };
+inline int atomic_fetch_add_explicit(int* p, int v, memory_order) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+inline void atomic_store_explicit(int* p, int v, memory_order) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
 // MSL's precise maths, as the C++ library's correctly rounded functions; the
 // Metal compiler's may differ in the last place, so a check compares a kernel
 // only with itself on other types.

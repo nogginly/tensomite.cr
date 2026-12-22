@@ -76,6 +76,16 @@ module Tensomite
     # `g - exp(y) · Σ g`, from the gradient (source 0) and the log-softmax's
     # output (source 1).
     LogSoftmaxGrad
+    # Cross-entropy of each row of `F32` scores (source 0, `[rows, classes]`)
+    # against the `I32` class in source 1, `[rows]`: `-LogSoftmax` at that class,
+    # with the bits of `log_softmax.pick` negated, or -0 where the class is
+    # `Node#ignore`. The log-softmax is never stored.
+    CrossEntropy
+    # The gradient of `CrossEntropy`'s scores, fused, per row: with g, source 0,
+    # `[rows]`, and the scores and classes as sources 1 and 2, what
+    # `LogSoftmaxGrad` gives for the gradient `Place` makes of `-g`, bit for bit,
+    # without storing either; rows whose class is `Node#ignore` are zero.
+    CrossEntropyGrad
     # Layer normalisation of each row along the last axis, by `Node#epsilon`, then
     # scaled and offset by sources 1 and 2 (weight and bias, expanded to the
     # output shape), fused.

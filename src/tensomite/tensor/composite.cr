@@ -55,8 +55,11 @@ module Tensomite
     # sum and the mean's count, and their loss is 0 with `:none`. With every
     # row ignored, the mean is NaN.
     #
-    # Each row's entry is picked on the device (`#pick`), so the targets are
-    # never read on the host and nothing waits for the device. A target outside
+    # With `F32` logits, each row's loss is one fused op (`Op::CrossEntropy`),
+    # and its gradient another, which give the bits of the composite
+    # `-log_softmax.pick(targets)` without storing the log-softmax or the
+    # `[n, classes]` gradient `pick` passes back; other dtypes run the composite.
+    # The targets are never read on the host and nothing waits for the device. A target outside
     # the classes that is not *ignore_index* raises `ExecutionError` when the
     # loss is realised.
     #
@@ -71,12 +74,16 @@ module Tensomite
       raise ShapeError.new("#{targets.size} targets for #{rows} rows") unless targets.size == rows
       raise DTypeError.new("targets must be I32, not #{targets.dtype}") unless targets.dtype.i32?
       ids = targets.reshape([rows])
-      picked = log_softmax.pick(ids, ignore_index)
-      return -picked if reduction.none?
-      return -picked.sum if reduction.sum?
-      return -picked.mean unless ignore_index
+      losses = if dtype.f32? && shape[1] > 0
+                 Tensor.lazy(Node.new(Op::CrossEntropy, [self, ids], [rows], dtype, device, ignore: ignore_index))
+               else
+                 -log_softmax.pick(ids, ignore_index)
+               end
+      return losses if reduction.none?
+      return losses.sum if reduction.sum?
+      return losses.mean unless ignore_index
       kept = scalar(1).expand(shape).pick(ids, ignore_index).sum
-      -(picked.sum / kept)
+      losses.sum / kept
     end
 
     # Returns layer normalisation over the last axis: each row is shifted to mean 0,

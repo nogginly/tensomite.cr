@@ -150,8 +150,11 @@ module Tensomite
       in Op::Dropout
         # The same mask and scale, on the gradient.
         [Tensor.lazy(Node.new(Op::Dropout, [g], g.shape, g.dtype, g.device, scale: node.scale, dropout: node.dropout))] of Tensor?
-      in Op::SoftmaxGrad, Op::LogSoftmaxGrad, Op::LayerNormGrad
+      in Op::SoftmaxGrad, Op::LogSoftmaxGrad, Op::LayerNormGrad, Op::CrossEntropyGrad
         raise Error.new("#{node.op} has no gradient")
+      in Op::CrossEntropy
+        # The scores' gradient, per row, as one `CrossEntropyGrad`.
+        [Tensor.lazy(Node.new(Op::CrossEntropyGrad, [g, a, b], a.shape, a.dtype, a.device, ignore: node.ignore)), nil] of Tensor?
       in Op::LogSoftmax
         # dx = g - exp(y) · Σ g, per row, as one `LogSoftmaxGrad`.
         [Tensor.lazy(Node.new(Op::LogSoftmaxGrad, [g, result], result.shape, result.dtype, result.device))] of Tensor?

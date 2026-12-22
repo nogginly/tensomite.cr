@@ -1,7 +1,8 @@
 // Checks that the elementwise kernels, the forward row ops, rotary embeddings
 // and fused attention, emulated on the CPU, give on bfloat16 and half sources
 // the bits of their f32 kernels on those values widened, rounded once to the
-// sources' type. Built and run by run.sh, which extracts the kernels into
+// sources' type; and that the cross-entropy kernels give the bits of the
+// kernels of the composite they replace. Built and run by run.sh, which extracts the kernels into
 // rows.inc.
 #include "shim.h"
 #include "rows.inc"
@@ -158,8 +159,37 @@ template <typename T> int check_all() {
   return failures;
 }
 
+// Counts the rows where cross_entropy_f32, or cross_entropy_grad_f32 for a
+// gradient g, differs from what log_softmax_f32, pick_f32 negated, place_f32
+// of -g and log_softmax_grad_f32 give; every third row is ignored.
+int check_cross_entropy(uint rows, uint n) {
+  auto x = values(rows * n), g = values(rows);
+  for (auto& v : x) v *= 4;
+  std::vector<int> ids(rows);
+  for (uint r = 0; r < rows; r++) ids[r] = r % 3 == 1 ? -1 : (r * 37 + 5) % n;
+  View v = dense({(int)rows, (int)n}), vi = dense({(int)rows}), vg = vi;
+  uint threads = Ops<float>::row_threads(n);
+  int ignoring = 1, ignore = -1, errors[3] = {0, 0, 0};
+  std::vector<float> ls(rows * n), loss(rows), grad(rows * n), placed(rows * n, 0.0f), want(rows * n);
+  launch(rows, threads, [&](uint r, uint t) { log_softmax_rows<float>(x.data(), ls.data(), v, n, r, t, threads); });
+  launch(rows, threads, [&](uint r, uint t) { cross_entropy_f32(x.data(), ids.data(), loss.data(), errors, v, vi, n, ignoring, ignore, r, t, threads); });
+  launch(rows, threads, [&](uint r, uint t) { cross_entropy_grad_f32(g.data(), x.data(), ids.data(), grad.data(), errors, vg, v, vi, n, ignoring, ignore, r, t, threads); });
+  for (uint r = 0; r < rows; r++) if (ids[r] != ignore) placed[r * n + ids[r]] = 0.0f + -g[r];
+  float scale = 1.0f; uint flags = 0;
+  launch(rows, threads, [&](uint r, uint t) { log_softmax_grad_f32(placed.data(), ls.data(), want.data(), v, v, n, scale, flags, r, t, threads); });
+  int bad = errors[0] != 0;
+  for (uint r = 0; r < rows; r++) {
+    float picked = ids[r] == ignore ? 0.0f : ls[r * n + ids[r]];
+    bool differs = bits(loss[r]) != bits(-picked);
+    for (uint j = 0; j < n; j++) differs |= bits(grad[r * n + j]) != bits(want[r * n + j]);
+    bad += differs;
+  }
+  printf("%s cross_entropy  f32, %u columns\n", bad ? "FAIL" : "ok  ", n);
+  return bad != 0;
+}
+
 int main() {
-  int failures = check_all<bf16>() + check_all<f16>();
+  int failures = check_all<bf16>() + check_all<f16>() + check_cross_entropy(7, 70) + check_cross_entropy(4, 3000);
   printf("%d kernels differ\n", failures);
   return failures != 0;
 }

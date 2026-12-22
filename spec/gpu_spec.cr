@@ -139,6 +139,19 @@ describe "GPU devices against the CPU" do
         fused.to_a(Float32).should eq composite.to_a(Float32)
       end
 
+      it "gives cross-entropy the composite's bits, loss and gradient, as fused ops" do
+        cross_entropy_cases(gpu).each { |(fused, composite)| fused.should eq composite }
+      end
+
+      it "raises for a cross-entropy target out of range, forward and gradient" do
+        logits = random(gpu, [3, 4], 1)
+        targets = Tensor.from([0, 4, 1], [3], gpu)
+        expect_raises(ExecutionError, /index 4 out of range/) { logits.cross_entropy(targets).realize }
+        loss = (logits * 1f32).cross_entropy(targets, reduction: :none)
+        grad = Tensomite.grad(loss.sum, [logits]).first
+        expect_raises(ExecutionError, /index 4 out of range/) { grad.realize }
+      end
+
       it "gives causal attention the composite's bits, forward and gradient" do
         q, k, v = band_qkv(gpu, 2, 2, 100, 8, 1)
         [nil, 0, 20, 70].each do |window|

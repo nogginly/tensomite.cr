@@ -155,9 +155,11 @@ module Tensomite
       in Op::Rope         then rope(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::Softmax, Op::SoftmaxGrad, Op::LogSoftmax, Op::LogSoftmaxGrad, Op::LayerNorm, Op::LayerNormGrad, Op::RMSNorm
         rows(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
-      in Op::Dropout         then dropout(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
-      in Op::Attention       then attention(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
-      in Op::RaggedAttention then raise Error.new("ragged attention runs only on GPUs")
+      in Op::CrossEntropy     then cross_entropy(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
+      in Op::CrossEntropyGrad then cross_entropy_grad(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
+      in Op::Dropout          then dropout(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
+      in Op::Attention        then attention(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
+      in Op::RaggedAttention  then raise Error.new("ragged attention runs only on GPUs")
       in Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad, Op::BandKeyValueGrad, Op::FlashAttention
         band(node, Slice.new(dst.to_unsafe.as(Float32*), dst.size))
       in Op::Kernel
@@ -732,6 +734,66 @@ module Tensomite
         raise ExecutionError.new("index #{id} out of range for #{columns} columns") unless 0 <= id < columns
         dst[row * columns + id] = T.zero + xs[values.view.offset_of(row)]
       end
+    end
+
+    # Writes each row's cross-entropy, `-(shifted[id] - log(sum))`, with
+    # `shifted = x - max` and the sum of `exp(shifted)` folded as `LogSoftmax`
+    # folds them; -0 for an ignored row.
+    private def cross_entropy(node : Node, dst : Slice(Float32)) : Nil
+      scores, ids = node.srcs
+      n = scores.shape[1]
+      xs, stride = elements(Float32, scores), scores.view.run_stride
+      idx = elements(Int32, ids)
+      dst.size.times do |row|
+        id = idx[ids.view.offset_of(row)]
+        next dst[row] = -0f32 if id == node.ignore
+        raise ExecutionError.new("index #{id} out of range for #{n} columns") unless 0 <= id < n
+        pos = scores.view.offset_of(row * n)
+        HostDevice.check_run(pos, n, stride, xs.size) { describe(node) }
+        top, log_total = log_softmax_terms(xs.to_unsafe + pos, stride, n)
+        dst[row] = -((xs[pos + id * stride] - top) - log_total)
+      end
+    end
+
+    # Writes each row of the scores' gradient as `LogSoftmaxGrad` writes it for
+    # the row `Place` makes of `-g`: `g' = 0 + -g` at the class and 0 elsewhere,
+    # their sum folded from zero, then `g' - exp(y) · sum` with `y = (x - max) -
+    # log(sum)` as `LogSoftmax` computes it. An ignored row is all zero.
+    private def cross_entropy_grad(node : Node, dst : Slice(Float32)) : Nil
+      g, scores, ids = node.srcs
+      n = scores.shape[1]
+      gs, xs, stride = elements(Float32, g), elements(Float32, scores), scores.view.run_stride
+      idx = elements(Int32, ids)
+      (dst.size // n).times do |row|
+        id = idx[ids.view.offset_of(row)]
+        row_out = dst.to_unsafe + row * n
+        if id == node.ignore
+          n.times { |j| row_out[j] = 0f32 }
+          next
+        end
+        raise ExecutionError.new("index #{id} out of range for #{n} columns") unless 0 <= id < n
+        pos = scores.view.offset_of(row * n)
+        HostDevice.check_run(pos, n, stride, xs.size) { describe(node) }
+        row_in = xs.to_unsafe + pos
+        top, log_total = log_softmax_terms(row_in, stride, n)
+        placed = 0f32 + -gs[g.view.offset_of(row)]
+        total = 0f32
+        n.times { |j| total += j == id ? placed : 0f32 }
+        n.times do |j|
+          y = (row_in[j * stride] - top) - log_total
+          row_out[j] = (j == id ? placed : 0f32) - Maths.exp(y) * total
+        end
+      end
+    end
+
+    # Returns a row's maximum, folded from the first element, and the log of the
+    # sum of `exp(x - max)`, folded from zero, as `LogSoftmax` computes them.
+    private def log_softmax_terms(row_in : Float32*, stride : Int32, n : Int32) : {Float32, Float32}
+      top = row_in[0]
+      (1...n).each { |j| top = (v = row_in[j * stride]) > top ? v : top }
+      total = 0f32
+      n.times { |j| total += Maths.exp(row_in[j * stride] - top) }
+      {top, Maths.log(total)}
     end
 
     # Gathers rows of a block-format table, dequantising each (see `Quant.gather`).

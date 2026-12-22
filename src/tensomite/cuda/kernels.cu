@@ -1115,6 +1115,74 @@ __device__ void log_softmax_rows(const T* a, T* dst, const View& v, unsigned int
 
 FOR_FLOATS(SOFTMAX_KERNEL, log_softmax)
 
+// Cross-entropy of each row of `n` scores against its class, a block per row:
+// -((x[id] - max) - log(sum)), with the maximum and the sum of exp(x - max)
+// folded as log_softmax_rows folds them, so it is log_softmax's entry negated,
+// bit for bit; -0 for an ignored row. A class out of range is reported.
+extern "C" __global__ void cross_entropy_f32(const float* a, const int* ids, float* dst, int* errors, View v,
+                                             View vi, unsigned int n, int ignoring, int ignore) {
+    __shared__ float partial[REDUCE_THREADS];
+    __shared__ float shared;
+    unsigned int row = blockIdx.x, t = threadIdx.x, threads = blockDim.x;
+    int id = ids[offset_of(vi, row)];
+    if (ignoring && id == ignore) {
+        if (t == 0) dst[row] = -0.0f;
+        return;
+    }
+    if (id < 0 || id >= int(n)) {
+        if (t == 0) {
+            report(errors, id, int(n));
+            dst[row] = 0.0f;
+        }
+        return;
+    }
+    unsigned int base = row * n;
+    int start = offset_of(v, base), stride = run_stride(v);
+    float top = row_max(a, v, base, n, partial, &shared, t, threads);
+    float total;
+    ROW_SUM(total, float shifted = a[start + int(s) * stride] - top; acc = acc + expf(shifted);)
+    if (t == 0) {
+        float log_total = logf(total);
+        float shifted = a[start + id * stride] - top;
+        float y = shifted - log_total;
+        dst[row] = -y;
+    }
+}
+
+// The gradient of cross_entropy_f32's scores, a block per row: what
+// log_softmax_grad_f32 writes for the row place_f32 makes of -g, 0 + -g at the
+// class and 0 elsewhere, summed as it sums g, with y recomputed as
+// log_softmax_rows computes it. An ignored row, or one whose class is out of
+// range, is zero.
+extern "C" __global__ void cross_entropy_grad_f32(const float* g, const float* a, const int* ids, float* dst, int* errors,
+                                                  View vg, View v, View vi, unsigned int n, int ignoring, int ignore) {
+    __shared__ float partial[REDUCE_THREADS];
+    __shared__ float shared;
+    unsigned int row = blockIdx.x, t = threadIdx.x, threads = blockDim.x;
+    unsigned int base = row * n;
+    int id = ids[offset_of(vi, row)];
+    bool ignored = ignoring && id == ignore;
+    if (ignored || id < 0 || id >= int(n)) {
+        if (!ignored && t == 0) report(errors, id, int(n));
+        OWN_ELEMENTS(dst[base + s] = 0.0f;)
+        return;
+    }
+    int start = offset_of(v, base), stride = run_stride(v);
+    float top = row_max(a, v, base, n, partial, &shared, t, threads);
+    float total;
+    ROW_SUM(total, float shifted = a[start + int(s) * stride] - top; acc = acc + expf(shifted);)
+    float log_total = logf(total);
+    float placed = 0.0f + -g[offset_of(vg, row)];
+    float gsum;
+    ROW_SUM(gsum, acc = acc + (int(s) == id ? placed : 0.0f);)
+    OWN_ELEMENTS(
+        float shifted = a[start + int(s) * stride] - top;
+        float y = shifted - log_total;
+        float e = expf(y);
+        float p = e * gsum;
+        dst[base + s] = (int(s) == id ? placed : 0.0f) - p;)
+}
+
 // Layer norm's gradients, per row, with the bits of the composite of primitives:
 // mean = Σx / n, centred = x - mean, σ = sqrt(Σcentred² / n + epsilon) and
 // x̂ = centred / σ, each sum in chunk order as sum_f32 adds. When `with_g` is 0,

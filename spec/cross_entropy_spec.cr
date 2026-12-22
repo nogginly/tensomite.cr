@@ -50,6 +50,23 @@ describe "Tensor#cross_entropy" do
     loss.to_a(Float32).should eq logits.cross_entropy(targets).to_a(Float32)
   end
 
+  it "gives the composite's bits, loss and gradient, with F32 logits, as one fused op" do
+    DEVICES.each do |device|
+      cross_entropy_cases(device).each { |(fused, composite)| fused.should eq composite }
+      x = Tensor.from(random_values(12, 1), [3, 4], device)
+      t = Tensor.from([0, 1, 2], [3], device)
+      x.cross_entropy(t, reduction: :none).node.op.should eq Op::CrossEntropy
+      Tensomite.grad(x.cross_entropy(t), [x]).first.node.op.should eq Op::CrossEntropyGrad
+    end
+  end
+
+  it "runs the composite for 16-bit logits" do
+    x = Tensor.from(random_values(12, 1), [3, 4]).to(DType::BF16)
+    loss = x.cross_entropy(Tensor.from([0, 1, 2], [3]), reduction: :none)
+    loss.node.op.should_not eq Op::CrossEntropy
+    loss.dtype.should eq DType::BF16
+  end
+
   it "gives the bits, value and gradient, of picking each row's target by a flat gather" do
     DEVICES.each do |device|
       ids = [3, 49, 0, 17, 17, 8, 22]
