@@ -1560,6 +1560,95 @@ kernel void log_softmax_rows(device const T* a [[buffer(0)]],
 
 FLOAT_INSTANCES(log_softmax, log_softmax_rows)
 
+// Cross-entropy of each row of `n` scores against its class, a threadgroup per
+// row: -((x[id] - max) - log(sum)), with the maximum and the sum of
+// exp(x - max) folded as log_softmax_rows folds them, so it is log_softmax's
+// entry negated, bit for bit; -0 for an ignored row. A class out of range is
+// reported.
+kernel void cross_entropy_f32(device const float* a [[buffer(0)]],
+                              device const int* ids [[buffer(1)]],
+                              device float* dst [[buffer(2)]],
+                              device atomic_int* errors [[buffer(3)]],
+                              constant View& v [[buffer(4)]],
+                              constant View& vi [[buffer(5)]],
+                              constant uint& n [[buffer(6)]],
+                              constant int& ignoring [[buffer(7)]],
+                              constant int& ignore [[buffer(8)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint t [[thread_position_in_threadgroup]],
+                              uint threads [[threads_per_threadgroup]]) {
+    threadgroup float partial[REDUCE_THREADS];
+    threadgroup float shared;
+    int id = ids[offset_of(vi, row)];
+    if (ignoring && id == ignore) {
+        if (t == 0) dst[row] = -0.0f;
+        return;
+    }
+    if (id < 0 || id >= int(n)) {
+        if (t == 0) {
+            report(errors, id, int(n));
+            dst[row] = 0.0f;
+        }
+        return;
+    }
+    uint base = row * n;
+    int start = offset_of(v, base), stride = run_stride(v);
+    float top = row_max(a, v, base, n, partial, &shared, t, threads);
+    float total;
+    ROW_SUM(total, float shifted = a[start + int(s) * stride] - top; acc = acc + precise::exp(shifted);)
+    if (t == 0) {
+        float log_total = precise::log(total);
+        float shifted = a[start + id * stride] - top;
+        float y = shifted - log_total;
+        dst[row] = -y;
+    }
+}
+
+// The gradient of cross_entropy_f32's scores, a threadgroup per row: what
+// log_softmax_grad_f32 writes for the row place_f32 makes of -g, 0 + -g at the
+// class and 0 elsewhere, summed as it sums g, with y recomputed as
+// log_softmax_rows computes it. An ignored row, or one whose class is out of
+// range, is zero.
+kernel void cross_entropy_grad_f32(device const float* g [[buffer(0)]],
+                                   device const float* a [[buffer(1)]],
+                                   device const int* ids [[buffer(2)]],
+                                   device float* dst [[buffer(3)]],
+                                   device atomic_int* errors [[buffer(4)]],
+                                   constant View& vg [[buffer(5)]],
+                                   constant View& v [[buffer(6)]],
+                                   constant View& vi [[buffer(7)]],
+                                   constant uint& n [[buffer(8)]],
+                                   constant int& ignoring [[buffer(9)]],
+                                   constant int& ignore [[buffer(10)]],
+                                   uint row [[threadgroup_position_in_grid]],
+                                   uint t [[thread_position_in_threadgroup]],
+                                   uint threads [[threads_per_threadgroup]]) {
+    threadgroup float partial[REDUCE_THREADS];
+    threadgroup float shared;
+    uint base = row * n;
+    int id = ids[offset_of(vi, row)];
+    bool ignored = ignoring && id == ignore;
+    if (ignored || id < 0 || id >= int(n)) {
+        if (!ignored && t == 0) report(errors, id, int(n));
+        OWN_ELEMENTS(dst[base + s] = 0.0f;)
+        return;
+    }
+    int start = offset_of(v, base), stride = run_stride(v);
+    float top = row_max(a, v, base, n, partial, &shared, t, threads);
+    float total;
+    ROW_SUM(total, float shifted = a[start + int(s) * stride] - top; acc = acc + precise::exp(shifted);)
+    float log_total = precise::log(total);
+    float placed = 0.0f + -g[offset_of(vg, row)];
+    float gsum;
+    ROW_SUM(gsum, acc = acc + (int(s) == id ? placed : 0.0f);)
+    OWN_ELEMENTS(
+        float shifted = a[start + int(s) * stride] - top;
+        float y = shifted - log_total;
+        float e = precise::exp(y);
+        float p = e * gsum;
+        dst[base + s] = (int(s) == id ? placed : 0.0f) - p;)
+}
+
 // Layer norm's gradients, per row, with the bits of the composite of primitives:
 // mean = Σx / n, centred = x - mean, σ = sqrt(Σcentred² / n + epsilon) and
 // x̂ = centred / σ, each sum in chunk order as sum_f32 adds. When `with_g` is 0,

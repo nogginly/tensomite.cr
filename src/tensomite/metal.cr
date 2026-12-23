@@ -70,7 +70,7 @@ module Tensomite
     private TYPED          = ELEMENT_KERNELS.flat_map { |name| %w[f32 bf16 f16].map { |kind| "#{name}_#{kind}" } } +
                              MATMUL_KERNELS.flat_map { |name| %w[f32 bf16 bf16_f32 f16 f16_f32].map { |kind| "#{name}_#{kind}" } }
     private FLOAT16  = %w[copy_into_u16 write_rows_u16 gather_u16 convert_f32_bf16 convert_f32_f16 convert_bf16_f32 convert_f16_f32 convert_bf16_f16 convert_f16_bf16]
-    private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 dropout_f32 softmax_grad_f32 log_softmax_grad_f32 layernorm_grad_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
+    private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 dropout_f32 softmax_grad_f32 log_softmax_grad_f32 cross_entropy_f32 cross_entropy_grad_f32 layernorm_grad_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
     private OPTIONAL = %w[matmul_atomic_f32 block_matmul_unordered_f32]
     private COLS     = 32
     # SIMD groups in each threadgroup of a quantised matmul on lanes.
@@ -430,6 +430,7 @@ module Tensomite
       when Op::Unview                                      then return encode_unview(node, output)
       when Op::MatMul                                      then encode_matmul(node, output)
       when Op::Kernel, Op::Dropout, Op::Rope               then encode_pointwise(node, output)
+      when Op::CrossEntropy, Op::CrossEntropyGrad          then encode_cross_entropy(node, output)
       when Op::Attention, Op::RaggedAttention, Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad,
            Op::BandKeyValueGrad, Op::FlashAttention
         encode_attention(node, output)
@@ -961,6 +962,25 @@ module Tensomite
           name = "#{node.op == Op::Softmax ? "softmax" : "log_softmax"}_#{kind(node.dtype)}"
           dispatch_groups(name, {rows, 1}, {threads, 1}, [mtl(src), output.mtl], [view_args(src.view), u32(n)])
         end
+      end
+    end
+
+    # Cross-entropy, or its scores' gradient: a threadgroup per row, with a
+    # thread per chunk of the row up to `REDUCE_THREADS`, as a log-softmax runs.
+    private def encode_cross_entropy(node : Node, output : MetalBuffer) : Nil
+      grad = node.op == Op::CrossEntropyGrad
+      g, scores, ids = grad ? node.srcs : {node.srcs[0], node.srcs[0], node.srcs[1]}
+      rows, n = scores.shape
+      return if rows == 0
+      threads = Math.min((n + REDUCE_CHUNK - 1) // REDUCE_CHUNK, REDUCE_THREADS)
+      ignore = node.ignore
+      flags = [u32(n), i32(ignore ? 1 : 0), i32(ignore || 0)]
+      if grad
+        dispatch_groups("cross_entropy_grad_f32", {rows, 1}, {threads, 1}, [mtl(g), mtl(scores), mtl(ids), output.mtl, errors.mtl],
+          [view_args(g.view), view_args(scores.view), view_args(ids.view)] + flags)
+      else
+        dispatch_groups("cross_entropy_f32", {rows, 1}, {threads, 1}, [mtl(scores), mtl(ids), output.mtl, errors.mtl],
+          [view_args(scores.view), view_args(ids.view)] + flags)
       end
     end
 

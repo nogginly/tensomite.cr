@@ -121,3 +121,40 @@ def within_rounding(actual : Array(Array(Float32)), expected : Array(Array(Float
     got.zip(want) { |a, e| (a - e).abs.should be <= bound }
   end
 end
+
+# Returns the cross-entropy of *logits* against *ids* as the composite
+# `-log_softmax.pick` computes it, with *reduction*, as `Tensor#cross_entropy`
+# reduced it before the fused op.
+def composite_cross_entropy(logits : Tensor, ids : Tensor, reduction : Reduction, ignore : Int32?) : Tensor
+  picked = logits.log_softmax.pick(ids, ignore)
+  return -picked if reduction.none?
+  return -picked.sum if reduction.sum?
+  return -picked.mean unless ignore
+  -(picked.sum / Tensor.scalar(1, logits.dtype, logits.device).expand(logits.shape).pick(ids, ignore).sum)
+end
+
+# Returns, for each case of cross-entropy on *device* (each reduction, ignored
+# rows, weighted rows, transposed and long rows), the loss and the logits'
+# gradient from `Tensor#cross_entropy` and from the composite, flattened.
+def cross_entropy_cases(device : Device) : Array({Array(Float32), Array(Float32)})
+  results = [] of {Array(Float32), Array(Float32)}
+  [{7, 50, false}, {5, 700, false}, {6, 40, true}, {3, 5000, false}].each_with_index do |(rows, classes, transposed), seed|
+    values = random_values(rows * classes, 10 + seed).map { |x| x * 8 }
+    logits = transposed ? Tensor.from(values, [classes, rows], device).transpose : Tensor.from(values, [rows, classes], device)
+    ids = Array.new(rows) { |i| (i * 37 + seed) % classes }
+    with_ignored = ids.map_with_index { |id, i| i % 3 == 1 ? -1 : id }
+    weights = Tensor.from(random_values(rows, 20 + seed), [rows], device)
+    [{ids, nil}, {with_ignored, -1}].each do |(targets, ignore)|
+      t = Tensor.from(targets, [rows], device)
+      [Reduction::Mean, Reduction::Sum, Reduction::None].each do |reduction|
+        pair = [logits.cross_entropy(t, reduction, ignore), composite_cross_entropy(logits, t, reduction, ignore)].map do |loss|
+          scalar = reduction.none? ? (loss * weights).sum : loss
+          grad = Tensomite.grad(scalar, [logits]).first
+          loss.to_a(Float32) + grad.to_a(Float32)
+        end
+        results << {pair[0], pair[1]}
+      end
+    end
+  end
+  results
+end

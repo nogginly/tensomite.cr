@@ -531,6 +531,7 @@ module Tensomite
       when Op::Unview                                                                                                      then return launch_unview(kernels, node, output)
       when Op::MatMul                                                                                                      then launch_matmul(kernels, node, output)
       when Op::Softmax, Op::SoftmaxGrad, Op::LogSoftmax, Op::LogSoftmaxGrad, Op::LayerNorm, Op::LayerNormGrad, Op::RMSNorm then launch_row_op(kernels, node, output)
+      when Op::CrossEntropy, Op::CrossEntropyGrad                                                                          then launch_cross_entropy(kernels, node, output)
       when Op::Kernel, Op::Dropout, Op::Rope                                                                               then launch_pointwise(kernels, node, output)
       when Op::Attention, Op::RaggedAttention, Op::BandStats, Op::BandAttention, Op::BandRowGrad, Op::BandQueryGrad,
            Op::BandKeyValueGrad, Op::FlashAttention
@@ -1024,6 +1025,25 @@ module Tensomite
       else
         name = "#{node.op == Op::Softmax ? "softmax" : "log_softmax"}_#{kind(node.dtype)}"
         context.launch(kernels[name], rows, threads, pointer(src), output.pointer, view_args(src.view), n.to_u32)
+      end
+    end
+
+    # Cross-entropy, or its scores' gradient: a block per row, with a thread
+    # per chunk of the row up to `REDUCE_THREADS`, as a log-softmax runs.
+    private def launch_cross_entropy(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
+      grad = node.op == Op::CrossEntropyGrad
+      g, scores, ids = grad ? node.srcs : {node.srcs[0], node.srcs[0], node.srcs[1]}
+      rows, n = scores.shape
+      return if rows == 0
+      threads = Math.min((n + REDUCE_CHUNK - 1) // REDUCE_CHUNK, REDUCE_THREADS)
+      ignore = node.ignore
+      @errors_pending = true
+      if grad
+        context.launch(kernels["cross_entropy_grad_f32"], rows, threads, pointer(g), pointer(scores), pointer(ids), output.pointer,
+          errors, view_args(g.view), view_args(scores.view), view_args(ids.view), n.to_u32, ignore ? 1 : 0, ignore || 0)
+      else
+        context.launch(kernels["cross_entropy_f32"], rows, threads, pointer(scores), pointer(ids), output.pointer, errors,
+          view_args(scores.view), view_args(ids.view), n.to_u32, ignore ? 1 : 0, ignore || 0)
       end
     end
 
