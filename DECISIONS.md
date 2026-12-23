@@ -654,6 +654,8 @@ G-05's remaining part before G-09's compile time, as a pair of ops (decided). `P
 
 A fused cross-entropy for large vocabularies goes into M14, scale (decided; #183). With G-05's `Pick` and `Place`, cross-entropy in a GPT-2 small training step on the GB10 is three passes over the `[2048, 50257]` scores: `LogSoftmax` 13.9 ms, `LogSoftmaxGrad` 10.3 and `Place` 2.1, about 26 ms of 384, each limited by memory. One kernel per row that gives the loss and the gradient `softmax − one_hot` directly, as llm.c's does, would store neither the log-softmax nor `Place`'s zeros, saving an estimated 10 to 15 ms a step. It is a new kernel on three devices whose bits cannot match the composite's, so it waits for M14 rather than taking M13's last effort from readiness.
 
+Built in M14 as two ops, `CrossEntropy` and `CrossEntropyGrad`, for `F32` logits; 16-bit logits keep the composite. The bits do match the composite's, on every device: a row's gradient has one nonzero before the softmax, so each of the composite's terms can be computed in its order without storing the row. A GPT-2 small step takes 379.6 ms instead of 384.0 on the GB10, and 720.8 instead of 741.3 on the M5 Pro.
+
 <a id="decision-eb"></a>
 ## EB: the compile time of an app
 
@@ -708,3 +710,17 @@ FlashAttention-2 is a third `AttentionForm`, `Flash`, that `Tensor.attention(cau
 ## EL: task guides at the root, for people and any agent
 
 The skills move from `.claude/skills/` to `skills/`, as documentation as much as configuration, and grow to four: `use-tensomite`, `train-a-model`, `run-a-model` and `finetune-a-model` (decided; Q-FL, Q-FM). Each is a task-shaped guide a person can read and, in the Agent Skills format, a skill any agent that reads that format can load; nothing in them is specific to one agent. `.claude/skills` is a link to `skills/`, so this repository's own Claude sessions still load them, and `skills/README.md` says how a dependent project installs them from `lib/tensomite/skills/`. CI type-checks each guide's `example.cr`, which catches an API change but not stale advice, as `train-a-model` showed by missing `:flash` until this change. This supersedes where Decision DM put them.
+
+<a id="decision-em"></a>
+## EM: 16-bit compute, models and training
+
+`BF16` and `F16` are dtypes that tensors compute in, set per model, with all arithmetic in `F32` and one rounding per result (decided; G-08, #164).
+
+- **Set on the model.** `Module#to(dtype)` or `load(dtype:)` converts a whole model, rather than an autocast scope that picks a dtype per op. `F32` stays the default, a file's 16-bit tensors are read in their own dtype, and a model with quantised weights stays in `F32`.
+- **Logits in `F32`.** The head keeps its product's `F32` sums, so sampling and the loss lose nothing to rounding.
+- **Native kernels on the GPUs.** Matrix products, data movement, elementwise ops, softmax, the norms, rotary embeddings and fused attention read and write 16 bits, with the host's rounding; other ops widen to `F32` on the GPU. Widening around every op took 1,478 launches a decoded token on the GB10 against 424 in `F32`, and was slower than `F32`.
+- **Weights as transposed views on the GPUs.** A loaded `Linear` weight keeps the file's layout there, which split products read faster; host devices copy it contiguous, since `BLAS` decodes about 7% slower from views. SmolLM2-135M in `BF16` went from 7.04 to 4.41 ms a token on the M5 Pro and from 4.00 to 3.77 on the GB10.
+- **`F32` master copies in the optimizer.** An update smaller than a 16-bit weight's spacing would otherwise round away. Weights and optimizer state therefore take as much memory as in `F32`; the activations are what shrink.
+- **Dynamic loss scaling for `F16`.** Without it GPT-2's small gradients round to 0 and training diverges. The scale starts at 32768, halves on a step whose gradients are not finite, which is undone, and doubles after 2,000 finite steps in a row.
+
+After 20 steps of GPT-2 small the validation loss is 3.604 in `BF16` and `F16` against 3.596 in `F32`. Training is no faster in 16 bits, because the kernels multiply in `F32`. Tensor cores and the M5's matrix units might be, but would not keep the host's bits; whether to use them is open.

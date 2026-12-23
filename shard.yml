@@ -1,5 +1,5 @@
 name: tensomite
-version: 0.10.0
+version: 0.11.0
 license: MPL-2.0
 authors:
   - nogginly <nogginly@icloud.com>
@@ -12,6 +12,7 @@ crystal: ">= 1.22.0"
 development_dependencies:
   ameba:
     github: crystal-ameba/ameba
+    version: 1.7.0
 
 targets:
   server:
