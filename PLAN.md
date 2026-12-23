@@ -162,7 +162,7 @@ Met (25 Oct 2026, the Linux container and the M5 Pro):
     - A configurable BPE pre-tokenizer pattern, and a tokenizer exported from `tiktoken` (D-01, #166); the compile time of an app, measured (G-09, #165).
     - Exit: every gap above closed in the library, with specs on every device (Decision EC).
     - Met (21 Nov 2026, 0.8.0): every item above is on `main`; `tiktoken` encodings match bit for bit through `scripts/tiktoken_to_json.py`; an app's rebuild takes 2.2 s on the GB10 and 1.7 s on the M5 Pro with `-O3`, within 1 ms a training step of `--release` on the GPUs (Decision EB). The port, its data tools and its own exit (its GPT model and MuonAdamW matching the PyTorch original, and a scaled-down run inside its time budget) live in their own repository, with tensomite as a dependency; gaps it finds come back as issues under #156.
-14. **Scale (later).** 64-bit element counts and offsets (G-01, #157), fused causal and windowed attention for training (G-07, #163), `BF16` and `F16` compute (G-08, #164), and a fused cross-entropy (#183, Decision EA): what a full-size autoresearch run needs once the port's scaled-down one works. At 16 sequences of 2,048 tokens a micro-batch fits under 2 GiB, and composite attention gives the same answer, so none blocked M13.
+14. **Scale (later).** 64-bit element counts and offsets (G-01, #157), fused causal and windowed attention for training (G-07, #163), `BF16` and `F16` compute (G-08, #164), and a fused cross-entropy (#183, Decision EA): what a full-size autoresearch run needs once the port's scaled-down one works. At 16 sequences of 2,048 tokens a micro-batch fits under 2 GiB, and composite attention gives the same answer, so none blocked M13. On `main`: attention for training (Decisions EJ and EK), 16-bit compute (Decision EM) and the fused cross-entropy (Decision EA). Element counts past 2³¹ are deferred (Decision EF).
 
 
 **Apps (Decisions BT to CF).** Not a milestone: apps under `apps/` that use tensomite as a library on real work, and find what the library still lacks. Two so far.
@@ -314,6 +314,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EJ](DECISIONS.md#decision-ej): fused attention for training, with the composite's bits first (decided).
 - [EK](DECISIONS.md#decision-ek): FlashAttention-2 chosen per call, set per model (decided).
 - [EL](DECISIONS.md#decision-el): task guides at the root, for people and any agent (decided).
+- [EM](DECISIONS.md#decision-em): `BF16` and `F16` compute, models and training (decided).
 
 ## Risks
 

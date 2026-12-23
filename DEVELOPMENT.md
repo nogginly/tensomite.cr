@@ -89,7 +89,7 @@ src/tensomite/buffer_pool.cr  BufferPool
 src/tensomite/optim.cr      SGD and AdamW
 src/tensomite/dropout.cr    Dropout: seeded masks for a forward pass
 src/tensomite/maths.cr      Maths: exp, log and tanh in pure Crystal, so host loops vectorise
-src/tensomite/f16.cr, bf16.cr   F16 and BF16: half-precision values, widened to F32
+src/tensomite/f16.cr, bf16.cr   F16 and BF16: half-precision values, converted to and from F32
 src/tensomite/quant.cr      Quant: block formats, the oracle and threaded quantised matmul, gathers
 src/tensomite/profile_report.cr  ProfileReport: the GPU profilers' Markdown tables
 src/tensomite/cuda.cr       opt-in CUDA (-Dcuda): versions, GPUs, NVRTC, contexts, the device
