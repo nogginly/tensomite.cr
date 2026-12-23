@@ -131,6 +131,8 @@ end
 puts "before: validation loss #{evaluate.call.round(4)}"
 puts "before: #{sample.call.inspect}"
 times = [] of Float64
+# Frees what the validation pass and the sample left, so the peak is the steps' own.
+GC.collect
 device.reset_peak
 steps.times do |step|
   started = Time.instant
