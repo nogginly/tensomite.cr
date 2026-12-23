@@ -26,14 +26,14 @@ private def post_chat(url : String, body) : HTTP::Client::Response
 end
 
 describe "Server::Engine chatting" do
-  dir = llama_dir
-  engine = Server::Engine.load(dir, nil, CPU.default)
+  model_dir = llama_dir
+  engine = Server::Engine.load(model_dir, nil, CPU.default)
   bpe = BPE.from_json(TOKENIZER)
   model = Llama.load(LLAMA_FIXTURE)
   question = [Server::Message.new("user", "What is 12 + 345?")]
 
   it "loads a Llama-family directory, with its default system message" do
-    engine.name.should eq File.basename(dir)
+    engine.name.should eq File.basename(model_dir)
     engine.chat?.should be_true
     engine.system.should eq SYSTEM
   end
