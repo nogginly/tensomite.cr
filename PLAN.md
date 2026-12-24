@@ -163,6 +163,13 @@ Met (25 Oct 2026, the Linux container and the M5 Pro):
     - Exit: every gap above closed in the library, with specs on every device (Decision EC).
     - Met (21 Nov 2026, 0.8.0): every item above is on `main`; `tiktoken` encodings match bit for bit through `scripts/tiktoken_to_json.py`; an app's rebuild takes 2.2 s on the GB10 and 1.7 s on the M5 Pro with `-O3`, within 1 ms a training step of `--release` on the GPUs (Decision EB). The port, its data tools and its own exit (its GPT model and MuonAdamW matching the PyTorch original, and a scaled-down run inside its time budget) live in their own repository, with tensomite as a dependency; gaps it finds come back as issues under #156.
 14. **Scale (later).** 64-bit element counts and offsets (G-01, #157), fused causal and windowed attention for training (G-07, #163), `BF16` and `F16` compute (G-08, #164), and a fused cross-entropy (#183, Decision EA): what a full-size autoresearch run needs once the port's scaled-down one works. At 16 sequences of 2,048 tokens a micro-batch fits under 2 GiB, and composite attention gives the same answer, so none blocked M13. On `main`: attention for training (Decisions EJ and EK), 16-bit compute (Decision EM) and the fused cross-entropy (Decision EA). Element counts past 2³¹ are deferred (Decision EF).
+15. **Current chat models (Decision EN).** A separate project can build a chat server on tensomite for small open models of today, not only Llama-family ones. Text only: vision and audio parts of a file are skipped. Each part ends with one model running.
+    - Part 1, Ministral 3 3B: YaRN rotary scaling and the query scaling that goes with it past the original context; GGUF architectures and tensors mapped by name, with a file's vision tensors skipped; the `tekken` pre-tokeniser; `top_p` and `min_p` sampling; chat templates beyond ChatML.
+    - Part 2, Qwen3-4B: query and key norms; safetensors split over several files; the `qwen2` pre-tokeniser, and the NFC normaliser of its `tokenizer.json`.
+    - Part 3, Gemma 4 12B: layers that alternate windowed and full attention, each with its own head width, key and value heads and rotary settings, and caches that drop what a window no longer sees; norms after the attention and the MLP; GELU gating; soft-capped logits; Gemma's tokeniser; `Q6_K`, which its published `Q4_0` file uses for one tensor, the embeddings.
+    - Part 4, Muse Glimmer 1.5 30B: attention gated by a sigmoid, scaled query and key norms, layers without rotary embeddings, and `Q4_K`, the format of its published GGUF.
+    - Exit: each model's greedy continuation matches the reference implementation's on fixed prompts, on the CPU and on one GPU; each chats through the OpenAI-style API with its own template; and decode speed is recorded beside llama.cpp's.
+    - Open: where the serving engine lives (Q-GY), how chat templates run (Q-GZ), and whether mixture-of-experts models follow, starting with Inkling 2 Mini (Q-HA).
 
 
 **Apps (Decisions BT to CF).** Not a milestone: apps under `apps/` that use tensomite as a library on real work, and find what the library still lacks. Two so far.
@@ -315,6 +322,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EK](DECISIONS.md#decision-ek): FlashAttention-2 chosen per call, set per model (decided).
 - [EL](DECISIONS.md#decision-el): task guides at the root, for people and any agent (decided).
 - [EM](DECISIONS.md#decision-em): `BF16` and `F16` compute, models and training (decided).
+- [EN](DECISIONS.md#decision-en): the next models, dense ones first (decided; the engine's home, templates and mixture-of-experts models open).
 
 ## Risks
 
