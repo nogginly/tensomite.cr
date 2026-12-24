@@ -29,7 +29,7 @@ Master copy        |none |4
 AdamW `m` and `v`  |8    |8     
 Total              |16   |16    
 
-For GPT-2 small's 124.4M parameters that is 1.99 GB either way. The peak over a training step at batch 8, context 256, still fell: from 4.27 to 3.93 GB on the GB10 and from 4.75 to 4.17 GB on the M5 Pro.
+For GPT-2 small's 124.4M parameters that is 1.99 GB either way. The peak over a training step at batch 8, context 256, is still lower: 4.17 GB against 4.65 on the GB10, and 4.17 against 4.75 on the M5 Pro, measured before the fused cross-entropy. These peaks include dead tensors and have moved by up to 0.4 GB from one version to the next, so take the saving as rough ([Q-GT](q-gt-one-peak-two-live-sizes.md) says why).
 
 ```mermaid
 flowchart LR
