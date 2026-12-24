@@ -1,6 +1,15 @@
 require "./spec_helper"
 
 describe "Device#live_bytes and #peak_live_bytes" do
+  # The counts cover the whole device, so other specs' dead tensors must not be
+  # collected while an example compares them.
+  around_each do |example|
+    GC.disable
+    example.run
+  ensure
+    GC.enable
+  end
+
   (DEVICES + GPUS).each do |device|
     describe device.class do
       it "counts a realised tensor's bytes, and keeps the peak when it is released" do

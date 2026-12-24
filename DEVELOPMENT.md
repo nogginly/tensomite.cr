@@ -47,20 +47,20 @@ crystal build --release examples/shakespeare.cr -o shakespeare
 
 **High system time is OpenBLAS, not the collector.** OpenBLAS's worker threads busy-wait between calls, so `time` reports several times the wall time in `user` and `sys`. `OPENBLAS_NUM_THREADS=1` removes it, at little cost to the wall time of these small models.
 
-**Random order.** `ops test_specs` runs `crystal spec --order random`, which ends with `Randomized with seed: N`. To replay that order, as when a failure appears only sometimes, run `crystal spec --order N`.
+**Random order.** `ops test_specs`, `ops test_apps` and CI run `crystal spec --order random`, which ends with `Randomized with seed: N`. To replay that order, as when a failure appears only sometimes, run `crystal spec --order N` with the same files. A failure that comes and goes under one seed depends on something else, such as when the garbage collector runs.
 
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main` and on every pull request, whatever its base, so stacked PRs are checked too. It runs on Linux, with OpenBLAS installed, and on macOS, with Accelerate:
 
-Step                                   |Linux|macOS
----------------------------------------|-----|-----
-`crystal spec --release`               |yes  |yes  
-Type-check `bench/`, `examples/`       |yes  |yes  
-Cross-compile the Metal path           |yes  |     
-CUDA specs on the host stub            |yes  |     
-Formatting check                       |yes  |     
-`bin/ameba src/ spec/ bench/ examples/`|yes  |     
+Step                                         |Linux|macOS
+---------------------------------------------|-----|-----
+`crystal spec --release`, and the apps' specs|yes  |yes  
+Type-check `bench/`, `examples/`             |yes  |yes  
+Cross-compile the Metal path                 |yes  |     
+CUDA specs on the host stub                  |yes  |     
+Formatting check                             |yes  |     
+`bin/ameba src/ spec/ bench/ examples/`      |yes  |     
 
 - **Crystal is pinned** in the job matrix (currently 1.22.0). Bump it there, together with `crystal:` in `shard.yml` when the minimum changes.
 - **The cache** holds `lib/`, `shard.lock` and `bin/ameba`. Its key combines the OS, the Crystal version and a hash of `shard.yml`. `shard.lock` is not committed (this is a library), so `shard.yml` stands in for it. The Crystal version is in the key because `bin/ameba` is compiled with it.

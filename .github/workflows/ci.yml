@@ -58,15 +58,18 @@ jobs:
         if: ${{ hashFiles('spec/fixtures/gpt2/expected.json') != '' }}
         run: scripts/fetch_gpt2.sh models/gpt2
 
+      # Every spec run is in random order and ends with its seed, which `--order N`
+      # replays.
+      #
       # Release mode keeps bounds and overflow checks, and runs GPT-2 small's
       # exit specs about five times faster than a debug build.
       - name: Run specs
         env:
           TENSOMITE_GPT2_DIR: models/gpt2
-        run: crystal spec --release
+        run: crystal spec --release --order random
 
       - name: Run the apps' specs
-        run: crystal spec apps/server/spec apps/finetune/spec
+        run: crystal spec --order random apps/server/spec apps/finetune/spec
 
       - name: Type-check benchmarks and examples
         run: |
@@ -87,7 +90,7 @@ jobs:
         run: |
           dir="$(scripts/cuda_stub/setup.sh /tmp/tensomite-cuda | tail -1)"
           LIBRARY_PATH="$dir" LD_LIBRARY_PATH="$dir" TENSOMITE_CUDA_KERNELS="$dir/libkernels.so" \
-            crystal spec -Dcuda spec/cuda_spec.cr spec/gpu_spec.cr spec/device_spec.cr spec/gpt2_spec.cr
+            crystal spec -Dcuda --order random spec/cuda_spec.cr spec/gpu_spec.cr spec/device_spec.cr spec/gpt2_spec.cr
 
       # Metal code builds only for Apple Silicon; cross-compiling checks it without linking.
       - name: Cross-compile the Metal path (Linux)
