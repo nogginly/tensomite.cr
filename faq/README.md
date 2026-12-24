@@ -28,6 +28,10 @@ flowchart LR
     training --> band["Band attention for training"]
     order --> band
     band --> flash["Flash attention for training"]
+    training --> bits["Training in 16 bits"]
+    order --> bits
+    training --> peak["Cross-entropy and peak memory"]
+    bits --> peak
     autograd --> guides["Guides and other uses"]
     style order stroke:#1971c2,stroke-width:3px
 ```
@@ -280,23 +284,45 @@ Question                                              |In one line
 
 The running example continues the band's: one layer's attention, `[4, 4, 2048, 64]`, and the small GPT-2's step at 2,048 positions, now with FlashAttention-2 as a third form. Decision EK.
 
-Question                                                   |In one line
------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------
-[Q-FD](q-fd-a-form-not-a-flag.md)                          |Why `form: :flash` rather than `exact: false`? One word for the choice already existed: `AttentionForm`.
-[Q-FE](q-fe-within-rounding-and-the-same-every-run.md)     |What should a spec demand of an answer that can't match? Within 1e-5 of the largest value, and the same bits every run.
-[Q-FI](q-fi-the-two-columns-that-replace-two-sweeps.md)    |How do two extra columns save two sweeps? They are `BandStats`' answer, and `D = g · o` needs no keys.
-[Q-FC](q-fc-a-2000-fold-gap-that-isnt.md)                  |Why doesn't a 2,000-fold saving make the pass 2,000 times faster? It saved 5.8 ms of 35; the rest is untouched.
-[Q-FF](q-ff-every-device-even-blas.md)                     |Why could flash run on `BLAS` when the band can't? It has no bits to keep, so `BLAS`'s order doesn't matter.
-[Q-FH](q-fh-why-blas-falls-back.md)                        |Why does `BLAS` fall back after all? Flash's scalar kernel took 40 times BLAS's `sgemm`.
-[Q-FK](q-fk-two-runs-that-drift-apart.md)                  |Two runs drift apart: is one wrong? Not unless the forms differ by more than seeds do.
+Question                                               |In one line                                                                                                            
+-------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------
+[Q-FD](q-fd-a-form-not-a-flag.md)                      |Why `form: :flash` rather than `exact: false`? One word for the choice already existed: `AttentionForm`.               
+[Q-FE](q-fe-within-rounding-and-the-same-every-run.md) |What should a spec demand of an answer that can't match? Within 1e-5 of the largest value, and the same bits every run.
+[Q-FI](q-fi-the-two-columns-that-replace-two-sweeps.md)|How do two extra columns save two sweeps? They are `BandStats`' answer, and `D = g · o` needs no keys.                 
+[Q-FC](q-fc-a-2000-fold-gap-that-isnt.md)              |Why doesn't a 2,000-fold saving make the pass 2,000 times faster? It saved 5.8 ms of 35; the rest is untouched.        
+[Q-FF](q-ff-every-device-even-blas.md)                 |Why could flash run on `BLAS` when the band can't? It has no bits to keep, so `BLAS`'s order doesn't matter.           
+[Q-FH](q-fh-why-blas-falls-back.md)                    |Why does `BLAS` fall back after all? Flash's scalar kernel took 40 times BLAS's `sgemm`.                               
+[Q-FK](q-fk-two-runs-that-drift-apart.md)              |Two runs drift apart: is one wrong? Not unless the forms differ by more than seeds do.                                 
+
+## Training in 16 bits
+
+The running example: GPT-2 small, 124.4M parameters, trained in `BF16` and `F16` against `F32` (`bench/train_gpt2.cr`). Decision EM.
+
+Question                                    |In one line                                                                                                       
+--------------------------------------------|------------------------------------------------------------------------------------------------------------------
+[Q-GL](q-gl-what-a-master-copy-saves.md)    |What does 16-bit training save, if each weight keeps an `F32` copy? Nothing on the weights; the activations halve.
+[Q-GM](q-gm-an-error-above-100-percent.md)  |How can underflow cause an error above 100%? Lost terms leave a sum that no longer cancels.                       
+[Q-GN](q-gn-a-scale-that-leaves-no-trace.md)|Why does the loss scale leave `F32` gradients bit-identical? A power of two moves only the exponent.              
+
+## Cross-entropy and peak memory
+
+The running example continues: one training step of GPT-2 small at batch 8, context 256, whose logits are `[2048, 50257]`. Decisions EA and EM.
+
+Question                                        |In one line                                                                                                      
+------------------------------------------------|-----------------------------------------------------------------------------------------------------------------
+[Q-GP](q-gp-recomputing-against-reading-back.md)|Why can recomputing beat reading back? The stored answer was as large as the logits, and had to be written first.
+[Q-GQ](q-gq-a-peak-that-hardly-moved.md)        |Why did removing 0.8 GB lower the peak by 0.11? The peak is the highest moment, and another one took over.       
+[Q-GR](q-gr-gradients-counted-once.md)          |Why leave gradients out of the starting memory? The step makes them, so they are in its growth already.          
+[Q-GS](q-gs-what-a-skipped-step-holds.md)       |What does a skipped step hold that a normal one doesn't? Nothing more: both hold the old and the new state.      
+[Q-GT](q-gt-one-peak-two-live-sizes.md)         |Does the same peak mean the same needs? Not by itself: it includes tensors the collector has yet to free.        
 
 ## Guides and other uses
 
 The running example: the four guides in `skills/`, and `examples/fit_trajectory.cr`, which recovers a ball's drag through 120 time steps. Decision EL.
 
-Question                                                   |In one line
------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------
-[Q-FL](q-fl-guides-for-people-and-agents.md)               |Why several narrow guides rather than one? A guide loads only when its task matches, and carries that job alone.
-[Q-FN](q-fn-a-simulation-is-a-deep-network.md)             |Why is fitting through a simulation like training a deep network? Each time step is a layer sharing the same weights.
+Question                                      |In one line                                                                                                          
+----------------------------------------------|---------------------------------------------------------------------------------------------------------------------
+[Q-FL](q-fl-guides-for-people-and-agents.md)  |Why several narrow guides rather than one? A guide loads only when its task matches, and carries that job alone.     
+[Q-FN](q-fn-a-simulation-is-a-deep-network.md)|Why is fitting through a simulation like training a deep network? Each time step is a layer sharing the same weights.
 
-Q-C and Q-P were labels on a decision and a list, not questions, so they have no page; nor do Q-BQ, Q-BS and Q-CD, which were decisions, recorded in `DECISIONS.md`. Q-CK, Q-CM, Q-CW and Q-CZ were questions about preferences or decisions, recorded in `DECISIONS.md` where they led to one. After Q-DE, the labels Q-DA to Q-DG were reused in conversation for requests to run checks and for choices of what came next, recorded in `DECISIONS.md` where they led to one; the pages continue from Q-DH. After Q-DK, the labels Q-DL to Q-DY, Q-EL, Q-EU, Q-EY and Q-EZ were requests to run checks and choices of what came next, and Q-EC to Q-EJ and Q-EQ were not used; the pages continue from Q-DZ. Q-FG (staging the flash work in three PRs) and Q-FM (whether to draft the guides and an example) were choices of what came next, and Q-FJ (whether to go further than flash) is open.
+Q-C and Q-P were labels on a decision and a list, not questions, so they have no page; nor do Q-BQ, Q-BS and Q-CD, which were decisions, recorded in `DECISIONS.md`. Q-CK, Q-CM, Q-CW and Q-CZ were questions about preferences or decisions, recorded in `DECISIONS.md` where they led to one. After Q-DE, the labels Q-DA to Q-DG were reused in conversation for requests to run checks and for choices of what came next, recorded in `DECISIONS.md` where they led to one; the pages continue from Q-DH. After Q-DK, the labels Q-DL to Q-DY, Q-EL, Q-EU, Q-EY and Q-EZ were requests to run checks and choices of what came next, and Q-EC to Q-EJ and Q-EQ were not used; the pages continue from Q-DZ. Q-FG (staging the flash work in three PRs) and Q-FM (whether to draft the guides and an example) were choices of what came next, and Q-FJ (whether to go further than flash) is open. Q-GC (whether the profile's shape table hides rows that round to 0) was a choice of what came next. The labels from Q-FO to Q-GK, and Q-GO, were asked while 16-bit decoding was built and have no page yet.
