@@ -130,3 +130,35 @@ describe "Loading in 16 bits" do
     relative_error(model.forward(IDS, model.new_cache).to_a(Float32), expected).should be < 0.05
   end
 end
+
+# A sequence that a small model learns part of in a few dozen steps.
+LEARNABLE = Array.new(600) { |i| (i * i // 3 + i * 7) % 50 }
+
+# The most a tiny GPT-2's training loss in 16 bits may differ from `F32`'s at any
+# of 40 steps, while the loss falls from 3.9 to 2.2.
+CURVE_TOLERANCE = 0.01
+
+# Returns the loss at each of 40 steps of a tiny GPT-2 trained in *dtype*.
+private def loss_curve(device : Device, dtype : DType) : Array(Float32)
+  model = tiny_gpt2(device).to(dtype)
+  optimizer = AdamW.new(model.params, lr: 3e-3)
+  Array.new(40) do |step|
+    starts = Array.new(2) { |row| (step * 37 + row * 131) % 500 }
+    inputs = Tensor.from(starts.flat_map { |start| LEARNABLE[start, 16] }, [2, 16], device: device)
+    targets = Tensor.from(starts.flat_map { |start| LEARNABLE[start + 1, 16] }, [32], device: device)
+    optimizer.step(model.call(inputs).cross_entropy(targets))
+  end
+end
+
+# Without `SimDiscrete`, which runs the CPU's kernels.
+describe "Training in 16 bits" do
+  (DEVICES + GPUS).reject(SimDiscrete).each do |device|
+    it "follows F32's loss curve on #{device.class}" do
+      wide = loss_curve(device, DType::F32)
+      wide.last.should be < wide.first - 1
+      [DType::BF16, DType::F16].each do |dtype|
+        loss_curve(device, dtype).zip(wide) { |narrow, expected| narrow.should be_close(expected, CURVE_TOLERANCE) }
+      end
+    end
+  end
+end

@@ -723,4 +723,8 @@ The skills move from `.claude/skills/` to `skills/`, as documentation as much as
 - **`F32` master copies in the optimizer.** An update smaller than a 16-bit weight's spacing would otherwise round away. Weights and optimizer state therefore take as much memory as in `F32`; the activations are what shrink.
 - **Dynamic loss scaling for `F16`.** Without it GPT-2's small gradients round to 0 and training diverges. The scale starts at 32768, halves on a step whose gradients are not finite, which is undone, and doubles after 2,000 finite steps in a row.
 
-After 20 steps of GPT-2 small the validation loss is 3.604 in `BF16` and `F16` against 3.596 in `F32`. Training is no faster in 16 bits, because the kernels multiply in `F32`. Tensor cores and the M5's matrix units might be, but would not keep the host's bits; whether to use them is open.
+After 20 steps of GPT-2 small the validation loss is 3.604 in `BF16` and `F16` against 3.596 in `F32`. A tiny GPT-2's training loss stays within 0.01 of `F32`'s at each of 40 steps, which `spec/half_models_spec.cr` checks on the CPU, `BLAS` and any GPU; the largest gap over six seeds was 0.004. That holds for a stable run: at three times the learning rate the runs drift apart, by up to 1.1. `F32` training keeps the bits it had in 0.10.0 on the host devices and the CUDA stub.
+
+`bench/train_gpt2.cr`'s peak at batch 8, context 256 is 4.17 GB in `BF16` and `F16` on the GB10, against 4.65 in `F32`. On the M5 Pro it was 4.17 GB in `BF16` against 4.75, before the fused cross-entropy. The peak counts dead tensors not yet collected, and on the GB10 the figure for one dtype has moved by up to 0.4 GB from one version to the next, so the saving is known only roughly.
+
+Training is no faster in 16 bits, because the kernels multiply in `F32`. Tensor cores and the M5's matrix units might be, but would not keep the host's bits; whether to use them is open.
