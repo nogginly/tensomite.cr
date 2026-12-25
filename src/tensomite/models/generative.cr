@@ -1,7 +1,8 @@
 module Tensomite
   # What a decoder that generates text shares: a cache of every position run
   # so far, a forward pass through it, and generation. A model includes it
-  # and provides `config.layers`, `config.context` and a private
+  # and provides `config.layers`, `config.heads`, `config.context`, its
+  # parameters as `params`, as a `Module` does, and a private
   # `logits(ids : Array(Int32), cache : Cache, last : Bool = false) : Tensor`,
   # which returns the unrealised logits of *ids* after the positions in
   # *cache*, or with *last* those of the last of them only, and appends their
@@ -17,6 +18,16 @@ module Tensomite
   # model.generate(bpe.encode("Hello"), 12, stop: [eos])
   # ```
   module Generative
+    # The size in bytes that `#forward_last` keeps one layer's attention scores
+    # to, by running fewer positions at once as a sequence grows, though never
+    # fewer than `PREFILL_LEAST_ROWS`.
+    PREFILL_SCORES     = 512_i64 << 20
+    PREFILL_LEAST_ROWS = 32
+
+    # The most positions `#forward_last` runs at once. Fewer take less memory;
+    # which runs a prompt fastest depends on the device (`bench/prefill.cr`).
+    property prefill_rows : Int32 = 512
+
     # Keys and values of every position run so far, one
     # `CausalSelfAttention::Cache` per block.
     class Cache
@@ -34,6 +45,11 @@ module Tensomite
       def reset : Nil
         @layers.each(&.reset)
         @length = 0
+      end
+
+      # Returns every layer's keys and values.
+      protected def held : Array(Tensor)
+        @layers.flat_map { |layer| [layer.keys, layer.values].compact }
       end
 
       protected def advance(count : Int32) : Nil
@@ -104,22 +120,48 @@ module Tensomite
 
     # Runs *appends* as the batched `#forward` does, and returns realised logits
     # of each row's last new position, `[rows with new tokens, vocab]`, in row
-    # order, with the bits `#forward_last` gives each sequence alone.
+    # order, with the bits `#forward_last` gives each sequence alone. A row's
+    # long append runs in pieces, as there, before the rest.
     def forward_last(appends : Array(Array(Int32)), cache : BatchCache) : Tensor
+      check_appends(appends, cache)
+      loop do
+        pieces = appends.map_with_index { |ids, row| piece(ids.size, cache.length(row)) }
+        long = appends.map_with_index { |ids, row| pieces[row] < ids.size ? ids.first(pieces[row]) : [] of Int32 }
+        break if long.all?(&.empty?)
+        packed(long, cache, last: true)
+        appends = appends.map_with_index { |ids, row| ids[long[row].size..] }
+      end
       packed(appends, cache, last: true)
     end
 
-    private def packed(appends : Array(Array(Int32)), cache : BatchCache, last : Bool) : Tensor
+    # Raises unless *appends* has a list for each row of *cache*, some list has
+    # tokens, and each row has room for its own.
+    private def check_appends(appends : Array(Array(Int32)), cache : BatchCache) : Nil
       raise ShapeError.new("#{appends.size} appends for #{cache.size} rows") unless appends.size == cache.size
+      raise ShapeError.new("forward of no tokens") if appends.all?(&.empty?)
+      limit = Math.min(cache.capacity, config.context)
+      appends.each_with_index do |ids, row|
+        total = cache.length(row) + ids.size
+        raise ShapeError.new("#{total} positions exceed the #{limit} a row holds") if total > limit && !ids.empty?
+      end
+    end
+
+    # Returns how many of *count* new positions after *past* to run at once.
+    private def piece(count : Int32, past : Int32) : Int32
+      return 0 if count == 0
+      rows = Math.min(count, Math.max(prefill_rows, 1))
+      fitting = PREFILL_SCORES // (4_i64 * config.heads * (past + rows))
+      Math.min(rows, Math.max(fitting, PREFILL_LEAST_ROWS)).to_i
+    end
+
+    private def packed(appends : Array(Array(Int32)), cache : BatchCache, last : Bool) : Tensor
+      check_appends(appends, cache)
       rows = (0...appends.size).reject { |row| appends[row].empty? }
-      raise ShapeError.new("forward of no tokens") if rows.empty?
       ids = rows.map { |row| appends[row] }
       pasts = rows.map { |row| cache.length(row) }
-      limit = Math.min(cache.capacity, config.context)
-      ids.zip(pasts) do |row_ids, past|
-        raise ShapeError.new("#{past + row_ids.size} positions exceed the #{limit} a row holds") if past + row_ids.size > limit
-      end
-      result = packed_logits(ids, pasts, pack(rows, ids, pasts, cache.capacity), cache, last).realize
+      realize_weights if pasts.includes?(0)
+      result = packed_logits(ids, pasts, pack(rows, ids, pasts, cache.capacity), cache, last)
+      Tensor.realize([result], release: true)
       rows.each_with_index { |row, i| cache.advance(row, ids[i].size) }
       result
     end
@@ -155,9 +197,7 @@ module Tensomite
     # Runs *ids* at the positions following those in *cache*, appends their keys and
     # values to *cache*, and returns realised logits of shape `[ids.size, vocab]`.
     def forward(ids : Array(Int32), cache : Cache) : Tensor
-      result = logits(ids, cache).realize
-      cache.advance(count: ids.size)
-      result
+      run(ids, cache, last: false)
     end
 
     # Runs *ids* as `#forward` does, and returns realised logits of the last
@@ -165,10 +205,38 @@ module Tensomite
     # however many *ids* there are. Each row of the head depends only on its
     # own input row, so on a shape-invariant device the row has the bits of
     # `#forward`'s last.
+    #
+    # Long *ids* run in pieces of at most `#prefill_rows` positions, each after
+    # the ones before it in *cache*, since attention's memory grows with the
+    # positions run at once times those held.
     def forward_last(ids : Array(Int32), cache : Cache) : Tensor
-      result = logits(ids, cache, last: true).realize
+      total = cache.length + ids.size
+      limit = Math.min(cache.layers.first?.try(&.capacity) || config.context, config.context)
+      raise ShapeError.new("#{total} positions exceed the #{limit} the cache and the context hold") if total > limit
+      start = 0
+      while (count = piece(ids.size - start, cache.length)) < ids.size - start
+        run(ids[start, count], cache, last: true)
+        start += count
+      end
+      run(start == 0 ? ids : ids[start..], cache, last: true)
+    end
+
+    # Returns the realised logits of *ids*, or with *last* of the last of them,
+    # and advances *cache*. Everything computed on the way but the cache's keys
+    # and values gives its memory back as soon as it has been read.
+    private def run(ids : Array(Int32), cache : Cache, last : Bool) : Tensor
+      realize_weights if cache.length == 0
+      result = logits(ids, cache, last: last)
+      Tensor.realize([result] + cache.held, release: true)
       cache.advance(count: ids.size)
       result
+    end
+
+    # Computes any parameter that is still to be computed, so that a forward
+    # pass reads it rather than computes it and gives its memory back.
+    private def realize_weights : Nil
+      pending = params.map(&.value).reject(&.node.realized?)
+      Tensor.realize(pending) unless pending.empty?
     end
 
     # Returns *count* tokens generated after *prompt*, each chosen by *sampler* from
