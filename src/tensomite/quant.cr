@@ -1,16 +1,20 @@
 module Tensomite
   # How a GPU divides the work of a quantised matmul (`Tensor#linear` with a
-  # block-format weight). `Auto`, `Thread` and `Lanes` give the host's bits
+  # block-format weight). `Auto`, `Thread`, `Lanes` and `Tiled` give the host's bits
   # and differ only in speed; the others are for measurement only.
   enum BlockMatMulMode
-    # Lanes when the product has fewer than `.lanes_below` outputs, which leave
-    # one thread per output too few to fill the GPU, and threads otherwise.
+    # Whichever is fastest for the product's rows and outputs: tiles for many of
+    # both, from limits each device sets; otherwise lanes on CUDA and, on Metal,
+    # lanes or threads as `#lanes?` says.
     Auto
     # One thread per output, adding its blocks in order.
     Thread
     # 32 lanes per output: each lane takes whole blocks, and the lanes' sums
     # are added in block order.
     Lanes
+    # 64 x 64 outputs per thread block or threadgroup, which share their
+    # activations and weights through its memory.
+    Tiled
     # For measurement only: as `Lanes`, but each lane keeps one running sum
     # over its blocks and the lanes' sums are added in a tree, so the bits can
     # differ from the host's. It shows what adding in block order costs.
@@ -27,15 +31,22 @@ module Tensomite
     # activations, scale and d·Σq as `Lanes` does. Elsewhere, as `Lanes`.
     StreamActivations
 
-    # Returns the number of outputs below which `Auto` uses lanes. On the GB10,
-    # lanes decode SmolLM2's 49,152-word head faster than threads too.
+    # Returns the number of outputs below which `Auto` uses lanes on Metal,
+    # whatever the rows.
     def self.lanes_below : Int32
       65_536
     end
 
+    # Returns the number of rows below which `Auto` uses lanes on Metal,
+    # whatever the outputs.
+    def self.lanes_below_rows : Int32
+      16
+    end
+
     # Returns the mode `TENSOMITE_BLOCK_MATMUL` names (`auto`, `thread`,
-    # `lanes`, `unordered`, `loads`, `stream` or `stream_activations`), or `Auto` without it, so that the modes can be timed against
-    # each other without rebuilding.
+    # `lanes`, `tiled`, `unordered`, `loads`, `stream` or
+    # `stream_activations`), or `Auto` without it, so that the modes can be
+    # timed against each other without rebuilding.
     def self.from_env : BlockMatMulMode
       ENV["TENSOMITE_BLOCK_MATMUL"]?.try { |name| parse?(name) } || Auto
     end
@@ -48,11 +59,19 @@ module Tensomite
       ENV["TENSOMITE_LANE_OUTPUTS"]?.try(&.to_i?).try(&.clamp(1, 8)) || chosen
     end
 
-    # Returns true when a product of *outputs* outputs runs on lanes, in block
-    # order or not, or on a measurement kernel shaped as lanes.
-    def lanes?(outputs : Int32) : Bool
+    # Returns true when a product of *rows* rows and *outputs* outputs in all
+    # runs on tiles, on a device whose `Auto` uses them from *least_rows* rows
+    # and *least_outputs* outputs.
+    def tiles?(rows : Int32, outputs : Int32, least_rows : Int32, least_outputs : Int32) : Bool
+      tiled? || (auto? && rows >= least_rows && outputs >= least_outputs)
+    end
+
+    # Returns true when a product of *rows* rows and *outputs* outputs in all,
+    # not on tiles, runs on lanes, in block order or not, or on a measurement
+    # kernel shaped as lanes.
+    def lanes?(rows : Int32, outputs : Int32) : Bool
       return false if thread?
-      !auto? || outputs < BlockMatMulMode.lanes_below
+      !auto? || outputs < BlockMatMulMode.lanes_below || rows < BlockMatMulMode.lanes_below_rows
     end
   end
 

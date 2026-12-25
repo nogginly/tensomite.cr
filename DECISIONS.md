@@ -760,3 +760,19 @@ The questions it raised:
 - **Q-GY: where does the serving engine live?** In this shard, which stays whole (decided). It has three entry points: `tensomite/core` for tensors, gradients and devices, `tensomite` for the modules, optimisers and models on top, and `tensomite/serve`, which adds `Serve::Engine`; HTTP stays in `apps/server`. The fused AI ops are part of the op set that every device implements, so a second shard would need pluggable ops. `tensomite/blas`, `metal` and `cuda` require only the core, so a program that uses models must require `tensomite` itself. `scripts/spec_core.sh` runs the core's specs with nothing else loaded, in CI too.
 - **Q-GZ: how do chat templates run?** As one small Crystal template per model family, checked against fixtures that Python's Jinja2 renders from the published template (decided). A model whose published template is not one of those is refused for chat, rather than sent a wrong prompt. Crinja, a Crystal implementation of Jinja2, was tried at commit `652849e7`: it rendered SmolLM2's ChatML template as Jinja2 does, and none of Ministral 3's, Qwen3's, Gemma 4's, Muse Glimmer's or Inkling 2 Mini's. It lacks inline `if`, `not in`, slices, `namespace` and methods such as `startswith` and `get`, and it links libxml2, a third native seam.
 - **Q-HA: do mixture-of-experts models follow part 4?** Decided when part 4 is done, not before.
+
+## EO: tiles for quantised prefill
+
+Quantised products of many rows get a tiled kernel on both GPUs (decided). They ran one thread per output, each reading a whole row of weights from memory a byte at a time, so a prompt gained little from running its tokens together. Prefill of 4,096 tokens, 512 at a time, in tokens/s:
+
+Model                   |GB10, before|GB10, tiled|M5 Pro, before|M5 Pro, tiled
+------------------------|------------|-----------|--------------|-------------
+SmolLM2-135M, `F16` file|6,340       |as before  |3,274         |as before    
+SmolLM2-135M, `Q8_0`    |1,703       |7,692      |2,130         |not timed    
+Ministral 3 3B, `Q8_0`  |41          |1,281      |85            |320          
+
+The `F16` file runs in `F32` through the tiled matmul of Decision AD. The quantised kernel shares operands the same way. Its integer products are exact in any order, and it adds the blocks' contributions in block order, so it gives the host's bits, and prefill still equals decode.
+
+- **When tiles are used.** A tile takes about as long for one row as for its 64, so short products can lose. On the GB10 small products leave the GPU idle either way, and tiles won or came within about 10% from 4 rows and 24,576 outputs. On the M5 Pro they lost at 16 rows and won or tied at 32, for all five shapes of Ministral's layers; `Auto` uses them there from 24 rows, between the two, and 32,768 outputs.
+- **CUDA no longer gives a thread to each output.** Lanes were faster in every product measured, by 1.4 to 16 times. Ministral's head, one row of 131,072 outputs, takes 1.7 ms on lanes against 4.1.
+- **Metal gives fewer than 16 rows lanes, whatever the outputs.** The head takes 1.6 ms so, against 2.5 with a thread per output. From 16 rows, threads are as fast or faster.

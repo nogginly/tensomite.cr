@@ -18,6 +18,19 @@ template <typename T, typename S> T as_type(S s) { static_assert(sizeof(T) == si
 using std::rint;
 struct uint2 { uint x, y; };
 struct uint3 { uint x, y, z; };
+struct uint4 {
+  uint x, y, z, w;
+  uint4() = default;
+  explicit uint4(uint v) : x(v), y(v), z(v), w(v) {}
+  uint4 operator^(uint4 o) const { uint4 r; r.x = x ^ o.x; r.y = y ^ o.y; r.z = z ^ o.z; r.w = w ^ o.w; return r; }
+};
+struct char4 { signed char x, y, z, w; };
+struct float4 {
+  float x, y, z, w;
+  float4() = default;
+  explicit float4(char4 c) : x(c.x), y(c.y), z(c.z), w(c.w) {}
+};
+inline float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 #define kernel
 #define device
 #define constant

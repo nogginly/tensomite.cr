@@ -325,6 +325,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EL](DECISIONS.md#decision-el): task guides at the root, for people and any agent (decided).
 - [EM](DECISIONS.md#decision-em): `BF16` and `F16` compute, models and training (decided).
 - [EN](DECISIONS.md#decision-en): the next models, dense ones first (decided; mixture-of-experts models open).
+- [EO](DECISIONS.md#decision-eo): tiles for quantised prefill (decided, built and timed on both GPUs).
 
 ## Risks
 

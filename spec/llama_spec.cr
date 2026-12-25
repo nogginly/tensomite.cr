@@ -93,6 +93,76 @@ describe "Llama on the tiny Ministral 3 reference model" do
   end
 end
 
+describe "Generative#forward_last on a long prompt" do
+  config = Llama::Config.new(layers: 2, heads: 4, kv_heads: 2, width: 32, hidden: 64, head_width: 8, context: 1024, vocab: 50)
+  long = Array.new(150) { |i| i * 31 % 50 }
+
+  (DEVICES + GPUS).each do |device|
+    model = Llama.new(config, Builder.new(device: device, rng: Random.new(5)))
+    model.prefill_rows = 64
+    same = ->(got : Array(Float32), want : Array(Float32)) do
+      if device.shape_invariant?
+        got.should eq want
+      else
+        got.zip(want) { |a, b| a.should be_close(b, 1e-4 * Math.max(1f32, b.abs)) }
+      end
+    end
+
+    it "gives the last row of the prompt run whole, on #{device.class}" do
+      whole = model.forward(long, model.new_cache(200)).to_a(Float32).last(50)
+      cache = model.new_cache(200)
+      same.call(model.forward_last(long, cache).to_a(Float32), whole)
+      cache.length.should eq 150
+      after = model.forward(long + [7], model.new_cache(200)).to_a(Float32).last(50)
+      same.call(model.forward_last([7], cache).to_a(Float32), after)
+    end
+
+    it "gives each row of a batch its own, whatever their lengths, on #{device.class}" do
+      rows = [long, [] of Int32, long.first(3), long.first(64), long.first(65)]
+      cache = model.new_batch_cache(5, capacity: 200)
+      got = model.forward_last(rows, cache).to_a(Float32)
+      same.call(got, rows.reject(&.empty?).flat_map { |row| model.forward_last(row, model.new_cache(200)).to_a(Float32) })
+      (0...5).map { |row| cache.length(row) }.should eq [150, 0, 3, 64, 65]
+    end
+  end
+
+  model = Llama.new(config, Builder.new(rng: Random.new(5)))
+
+  it "keeps its scores to a budget, and layers' scratch memory to one layer's" do
+    peaks = [1, 4].map do |layers|
+      deep = Llama.new(config.copy_with(layers: layers), Builder.new)
+      cache = deep.new_cache(600)
+      deep.forward_last([1], cache)
+      GC.collect
+      before = deep.device.live_bytes
+      deep.device.reset_peak
+      deep.forward_last(Array.new(500, 3), cache)
+      deep.device.peak_live_bytes - before
+    end
+    peaks[1].should be < 1.5 * peaks[0]
+  end
+
+  it "refuses a prompt too long for the cache before running any of it" do
+    cache = model.new_cache(100)
+    model.prefill_rows = 64
+    expect_raises(ShapeError, /150 positions exceed the 100/) { model.forward_last(long, cache) }
+    cache.length.should eq 0
+    batch = model.new_batch_cache(2, capacity: 100)
+    expect_raises(ShapeError, /150 positions exceed the 100/) { model.forward_last([[1], long], batch) }
+    batch.length(0).should eq 0
+  end
+
+  it "keeps a growing cache's keys and values, and weights still to be computed" do
+    pending = Llama.new(config, Builder.new(rng: Random.new(5)))
+    pending.named_params.each_value { |param| param.value = param.value * 1.0_f32 }
+    cache = Generative::Cache.new(config.layers)
+    want = model.new_cache(200)
+    [long.first(5), [3], [4]].each do |ids|
+      pending.forward_last(ids, cache).to_a(Float32).should eq model.forward_last(ids, want).to_a(Float32)
+    end
+  end
+end
+
 describe "Llama on the tiny reference model" do
   dir = "#{__DIR__}/fixtures/tiny_llama"
   expected = LlamaExpected.read("#{dir}/logits.json")
