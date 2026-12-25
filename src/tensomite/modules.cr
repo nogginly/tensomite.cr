@@ -343,56 +343,115 @@ module Tensomite
 
   # Rotary position embeddings, as in Llama: each head's features are taken as
   # pairs `(i, i + width/2)`, and the pair at position `p` is rotated by the
-  # angle `p · θ^(-2i/width)`.
+  # angle `p · θ^(-2i/width)`, or by one *scaling* slows (see `Yarn`).
   #
-  # The cosines and sines of every position up to *context* are computed once,
-  # in `Float32` as PyTorch computes them, and kept on *device*; a 16-bit *x*
-  # is rotated by them rounded to its dtype, converted on first use.
+  # The cosines and sines are computed in `Float32`, as PyTorch computes them,
+  # and kept on *device* for the positions used so far, in tables that double
+  # when a later one is needed, up to *context*. A 16-bit *x* is rotated by them
+  # rounded to its dtype, converted on first use.
   #
   # ```
   # rope = RotaryEmbedding.new(64, context: 2048, theta: 10_000.0)
   # q = rope.call(q, start: past) # q is [batch, heads, length, 64]
   # ```
   class RotaryEmbedding
+    # YaRN's scaling, which stretches a model trained on *original_context*
+    # positions to *factor* times as many. Pairs that turn at least *beta_fast*
+    # times within the original context keep their speed, those that turn at
+    # most *beta_slow* times are slowed *factor* times, and those between are
+    # blended.
+    #
+    # *amplitude* multiplies the cosines and sines. With *query_beta*, queries
+    # at position `p` are multiplied by
+    # `1 + query_beta · ln(1 + ⌊p / original_context⌋)`, which sharpens
+    # attention as the text grows, as in Llama 4 and Ministral 3.
+    record Yarn, factor : Float64, original_context : Int32, beta_fast : Float64 = 32.0, beta_slow : Float64 = 1.0,
+      amplitude : Float64 = 1.0, query_beta : Float64 = 0.0 do
+      # Returns YaRN's usual amplitude for *factor*, with *weight* on its
+      # logarithm.
+      def self.amplitude(factor : Float64, weight : Float64 = 1.0) : Float64
+        factor <= 1 ? 1.0 : 0.1 * weight * Math.log(factor) + 1.0
+      end
+
+      # Returns the angle per position of each pair of a head of *width*
+      # features.
+      #
+      # 1. Finds the pairs that turn *beta_fast* and *beta_slow* times within
+      #    the original context, rounded outwards.
+      # 2. Ramps from the full speed at the first to the slowed one at the
+      #    second.
+      def frequencies(width : Int32, theta : Float64) : Array(Float32)
+        low = Math.max(pair_turning(beta_fast, width, theta).floor, 0.0).to_f32
+        high = Math.min(pair_turning(beta_slow, width, theta).ceil, width - 1.0).to_f32
+        high += 0.001_f32 if low == high
+        Array(Float32).new(width // 2) do |i|
+          period = theta.to_f32 ** ((2 * i).to_f32 / width)
+          full = 1.0_f32 - ((i - low) / (high - low)).clamp(0.0_f32, 1.0_f32)
+          1.0_f32 / (factor.to_f32 * period) * (1.0_f32 - full) + 1.0_f32 / period * full
+        end
+      end
+
+      # Returns the pair, as a fraction, that makes *turns* turns within the
+      # original context.
+      private def pair_turning(turns : Float64, width : Int32, theta : Float64) : Float64
+        width * Math.log(original_context / (turns * 2 * Math::PI)) / (2 * Math.log(theta))
+      end
+
+      # Returns the factor that multiplies queries at *position*.
+      def query_scale(position : Int32) : Float32
+        1.0_f32 + query_beta.to_f32 * Math.log(1.0_f32 + position // original_context)
+      end
+    end
+
+    # The rotations of packed positions, for `#call`: cosines and sines, each
+    # `[positions, 1, width]`, and the factors of `#scale_queries`,
+    # `[positions, 1, 1]`, when some differ from 1.
+    record Angles, cos : Tensor, sin : Tensor, query_scale : Tensor? = nil
+
+    # Positions the tables hold at first.
+    FIRST_POSITIONS = 4096
+
     getter width : Int32
     getter context : Int32
     getter theta : Float64
+    getter scaling : Yarn?
+
+    # Returns the number of positions the tables hold now.
+    getter positions : Int32
+
+    getter device : Device
+    @frequencies : Array(Float32)
     @cos : Tensor
     @sin : Tensor
-    @tables = {} of DType => {Tensor, Tensor}
+    @query_scale : Tensor?
+    @converted = {} of DType => {Tensor, Tensor}
 
-    def initialize(@width : Int32, @context : Int32, @theta : Float64 = 10_000.0, device : Device = CPU.default)
+    def initialize(@width : Int32, @context : Int32, @theta : Float64 = 10_000.0, @device : Device = CPU.default,
+                   @scaling : Yarn? = nil)
       raise ShapeError.new("rotary embeddings need an even width, not #{width}") unless width.even?
-      half = width // 2
-      frequencies = Array(Float32).new(half) { |i| 1.0_f32 / (theta.to_f32 ** ((2 * i).to_f32 / width)) }
-      cos = Array(Float32).new(context * width) { |idx| p, i = idx.divmod(width); Math.cos(p.to_f32 * frequencies[i % half]) }
-      sin = Array(Float32).new(context * width) { |idx| p, i = idx.divmod(width); Math.sin(p.to_f32 * frequencies[i % half]) }
-      @cos = Tensor.from(cos, [context, width], device).named("rope cos")
-      @sin = Tensor.from(sin, [context, width], device).named("rope sin")
+      @frequencies = scaling.try(&.frequencies(width, theta)) ||
+                     Array(Float32).new(width // 2) { |i| 1.0_f32 / (theta.to_f32 ** ((2 * i).to_f32 / width)) }
+      @positions = Math.min(context, FIRST_POSITIONS)
+      @cos, @sin, @query_scale = build(@positions)
     end
 
-    # Returns the cosines and sines of *positions*, each `[positions.size, 1,
-    # width]`, to rotate a packed `[positions.size, heads, width]` with `#call`.
-    def angles(positions : Array(Int32)) : {Tensor, Tensor}
+    # Returns the rotations of *positions*, to rotate a packed
+    # `[positions.size, heads, width]` with `#call`.
+    def angles(positions : Array(Int32)) : Angles
       unless positions.all? { |position| 0 <= position < context }
         raise ShapeError.new("rotary embeddings of context #{context} cannot rotate positions #{positions.minmax}")
       end
-      ids = Tensor.from(positions, [positions.size], @cos.device).named("positions")
+      reach(positions.max + 1)
+      ids = Tensor.from(positions, [positions.size], device).named("positions")
       shape = [positions.size, 1, width]
-      {@cos.gather(ids).reshape(shape), @sin.gather(ids).reshape(shape)}
-    end
-
-    # Returns the cosines and sines in *dtype*.
-    private def tables(dtype : DType) : {Tensor, Tensor}
-      return {@cos, @sin} if dtype.f32?
-      @tables[dtype] ||= {@cos.to(dtype).realize.detach, @sin.to(dtype).realize.detach}
+      scale = @query_scale.try(&.gather(ids).reshape([positions.size, 1, 1])) if scales_queries?(positions.max + 1)
+      Angles.new(@cos.gather(ids).reshape(shape), @sin.gather(ids).reshape(shape), scale)
     end
 
     # Returns *x*, `[tokens, heads, width]`, each token rotated by its entry of
     # *angles* (see `#angles`), as `#call` rotates it at its position.
-    def call(x : Tensor, angles : {Tensor, Tensor}) : Tensor
-      cos, sin = angles
-      x.dtype == cos.dtype ? x.rope(cos, sin) : x.rope(cos.to(x.dtype), sin.to(x.dtype))
+    def call(x : Tensor, angles : Angles) : Tensor
+      x.rope(angles.cos.to(x.dtype), angles.sin.to(x.dtype))
     end
 
     # Returns *x*, `[..., length, width]`, its rows rotated as positions
@@ -402,8 +461,57 @@ module Tensomite
       unless x.shape[-1] == width && start + length <= context
         raise ShapeError.new("rotary embeddings of width #{width} and context #{context} cannot rotate #{x.shape} from #{start}")
       end
+      reach(start + length)
       cos, sin = tables(x.dtype)
       x.rope(cos.slice(0, start, start + length), sin.slice(0, start, start + length))
+    end
+
+    # Returns *queries*, `[tokens, heads, width]`, multiplied by their
+    # positions' factors (see `Yarn`), or as they are when every factor is 1.
+    def scale_queries(queries : Tensor, angles : Angles) : Tensor
+      angles.query_scale.try { |scale| queries * scale.to(queries.dtype) } || queries
+    end
+
+    # Returns *queries*, `[..., length, width]` at positions `start...start +
+    # length`, multiplied as above.
+    def scale_queries(queries : Tensor, start : Int32 = 0) : Tensor
+      stop = start + queries.shape[-2]
+      return queries unless (scale = @query_scale) && scales_queries?(stop)
+      queries * scale.slice(0, start, stop).to(queries.dtype)
+    end
+
+    # Returns whether some position before *stop* has a query factor other
+    # than 1.
+    private def scales_queries?(stop : Int32) : Bool
+      (yarn = scaling) ? yarn.query_beta != 0 && stop > yarn.original_context : false
+    end
+
+    # Makes the tables hold at least *count* positions, at least doubling them.
+    private def reach(count : Int32) : Nil
+      return if count <= positions
+      @positions = Math.min(Math.max(positions * 2_i64, count), context).to_i
+      @cos, @sin, @query_scale = build(@positions)
+      @converted.clear
+    end
+
+    # Returns the cosines and sines of the first *count* positions, `[count,
+    # width]`, and their queries' factors, `[count, 1]`, if *scaling* has any.
+    private def build(count : Int32) : {Tensor, Tensor, Tensor?}
+      half = width // 2
+      amplitude = (scaling.try(&.amplitude) || 1.0).to_f32
+      cos = Array(Float32).new(count * width) { |idx| p, i = idx.divmod(width); Math.cos(p.to_f32 * @frequencies[i % half]) * amplitude }
+      sin = Array(Float32).new(count * width) { |idx| p, i = idx.divmod(width); Math.sin(p.to_f32 * @frequencies[i % half]) * amplitude }
+      yarn = scaling
+      scale = if yarn && yarn.query_beta != 0
+                Tensor.from(Array(Float32).new(count) { |position| yarn.query_scale(position) }, [count, 1], device).named("query scale")
+              end
+      {Tensor.from(cos, [count, width], device).named("rope cos"), Tensor.from(sin, [count, width], device).named("rope sin"), scale}
+    end
+
+    # Returns the cosines and sines in *dtype*.
+    private def tables(dtype : DType) : {Tensor, Tensor}
+      return {@cos, @sin} if dtype.f32?
+      @converted[dtype] ||= {@cos.to(dtype).realize.detach, @sin.to(dtype).realize.detach}
     end
   end
 
@@ -440,7 +548,8 @@ module Tensomite
     #
     # 1. Projects *x* to queries `[batch, heads, length, head width]`, and keys
     #    and values `[batch, kv_heads, length, head width]`.
-    # 2. Rotates queries and keys by position.
+    # 2. Rotates queries and keys by position, and scales the queries if *rope*
+    #    does (see `RotaryEmbedding::Yarn`).
     # 3. Appends the keys and values to *cache*, if given.
     # 4. Stacks each group's query heads as rows, `[batch, kv_heads, group *
     #    length, head width]`, so that one batched matmul scores them all
@@ -459,14 +568,14 @@ module Tensomite
     # rows, its mask and its cache: what `#forward` gives each sequence alone,
     # with the projections run once for them all.
     #
-    # *angles* are each packed position's cosines and sines (see
+    # *angles* are each packed position's rotation (see
     # `RotaryEmbedding#angles`), so that queries and keys are rotated in one op
     # each for every segment.
-    def forward(x : Tensor, pack : CausalSelfAttention::Pack, rope : RotaryEmbedding, angles : {Tensor, Tensor},
+    def forward(x : Tensor, pack : CausalSelfAttention::Pack, rope : RotaryEmbedding, angles : RotaryEmbedding::Angles,
                 cache : CausalSelfAttention::SharedCache) : Tensor
       q, k, v = project(x)
       total, head_width = x.shape[0], rope.width
-      q = rope.call(q.reshape([total, heads, head_width]), angles).reshape([total, heads * head_width])
+      q = rope.scale_queries(rope.call(q.reshape([total, heads, head_width]), angles), angles).reshape([total, heads * head_width])
       keys, values = cache.append(rope.call(k.reshape([total, kv_heads, head_width]), angles),
         v.reshape([total, kv_heads, head_width]), pack.slots)
       if Tensor.ragged_attention?(x.device, pack.table, head_width)
@@ -494,7 +603,7 @@ module Tensomite
       q = split(q, batch, length, heads, head_width)
       k = split(k, batch, length, kv_heads, head_width)
       v = split(v, batch, length, kv_heads, head_width)
-      q, k = rope.call(q, start), rope.call(k, start) unless rotated
+      q, k = rope.scale_queries(rope.call(q, start), start), rope.call(k, start) unless rotated
       k, v = held if held
       k, v = cache.append(k, v) if cache
       grouped = q.reshape([batch, kv_heads, group * length, head_width])

@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "json"
 
 # Attention of one batch row computed head by head, in Float64, each query head
 # using key and value head `head // group`, as Hugging Face's `repeat_kv` does.
@@ -165,5 +166,44 @@ describe "Llama's ops" do
     expected = mlp.down_proj.call(mlp.gate_proj.call(x).silu * mlp.up_proj.call(x)).to_a(Float32)
     expect_close mlp.call(x).to_a(Float32), expected
     mlp.named_params.keys.should eq ["gate_proj.weight", "up_proj.weight", "down_proj.weight"]
+  end
+end
+
+describe RotaryEmbedding::Yarn do
+  json = JSON.parse(File.read("#{__DIR__}/fixtures/tiny_ministral/yarn.json"))
+
+  it "gives Hugging Face's frequencies" do
+    json["cases"].as_a.each do |example|
+      rope = example["rope_parameters"]
+      yarn = RotaryEmbedding::Yarn.new(rope["factor"].as_f, rope["original_max_position_embeddings"].as_i)
+      got = yarn.frequencies(example["head_dim"].as_i, rope["rope_theta"].as_f)
+      want = example["frequencies"].as_a.map(&.as_f)
+      got.size.should eq want.size
+      got.zip(want) { |a, b| a.to_f64.should be_close(b, 1e-6 * b) }
+    end
+    RotaryEmbedding::Yarn.amplitude(4.0).should be_close(json["cases"][1]["amplitude"].as_f, 1e-12)
+  end
+
+  it "gives Hugging Face's query scales, 1 within the original context" do
+    yarn = RotaryEmbedding::Yarn.new(16.0, 16384, query_beta: 0.1)
+    json["positions"].as_a.zip(json["query_scales"].as_a) do |position, scale|
+      yarn.query_scale(position.as_i).to_f64.should be_close(scale.as_f, 1e-6)
+    end
+  end
+end
+
+describe "RotaryEmbedding's tables" do
+  it "grow to the positions used, with the same rotations" do
+    x = Tensor.from(Array.new(8) { |i| (i + 1).to_f32 }, [2, 4])
+    grown = RotaryEmbedding.new(4, context: 20_000)
+    grown.positions.should eq 4096
+    grown.call(x, 0).to_a(Float32)
+    grown.positions.should eq 4096
+    late = grown.call(x, 5000).to_a(Float32)
+    grown.positions.should eq 8192
+    grown.angles([19_999])
+    grown.positions.should eq 20_000
+    grown.call(x, 5000).to_a(Float32).should eq late
+    expect_raises(ShapeError) { grown.call(x, 19_999) }
   end
 end

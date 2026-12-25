@@ -1,7 +1,7 @@
 require "json"
 
 module Tensomite
-  # A Llama-family decoder, such as SmolLM2, loaded from a Hugging Face model
+  # A Llama-family decoder, such as SmolLM2 or Ministral 3, loaded from a Hugging Face model
   # directory (its `config.json` and `model.safetensors`) or from a GGUF file.
   #
   # ```
@@ -23,20 +23,18 @@ module Tensomite
     record Config,
       layers : Int32, heads : Int32, kv_heads : Int32, width : Int32, hidden : Int32,
       head_width : Int32, context : Int32, vocab : Int32,
-      rope_theta : Float64 = 10_000.0, eps : Float64 = 1e-5, tied : Bool = true do
+      rope_theta : Float64 = 10_000.0, eps : Float64 = 1e-5, tied : Bool = true,
+      rope_scaling : RotaryEmbedding::Yarn? = nil do
       # Returns the configuration in a Hugging Face `config.json`.
       #
       # Raises `Error` for a configuration this model would run wrongly, such as
-      # scaled rotary embeddings or biases in the MLP.
+      # rotary embeddings scaled other than by YaRN, or biases in the MLP.
       def self.from_json(json : String) : Config
         config = JSON.parse(json)
         unless config["rope_scaling"]?.try(&.raw).nil?
           raise Error.new("rope_scaling #{config["rope_scaling"].to_json} is not supported")
         end
         rope = config["rope_parameters"]? || config
-        unless rope["rope_type"]?.try(&.as_s).in?(nil, "default")
-          raise Error.new("rope_type #{rope["rope_type"]} is not supported")
-        end
         %w[attention_bias mlp_bias].each do |flag|
           raise Error.new("#{flag} is not supported") if config[flag]?.try(&.as_bool)
         end
@@ -49,7 +47,25 @@ module Tensomite
           context: config["max_position_embeddings"].as_i, vocab: config["vocab_size"].as_i,
           rope_theta: rope["rope_theta"]?.try { |theta| theta.as_f? || theta.as_i.to_f } || 10_000.0,
           eps: config["rms_norm_eps"]?.try { |eps| eps.as_f? || eps.as_i.to_f } || 1e-5,
-          tied: config["tie_word_embeddings"]?.try(&.as_bool) || false)
+          tied: config["tie_word_embeddings"]?.try(&.as_bool) || false, rope_scaling: rope_scaling(rope))
+      end
+
+      # Returns the scaling in `rope_parameters`, or `nil` for none, with the
+      # defaults Hugging Face gives what YaRN's leave out.
+      private def self.rope_scaling(rope : JSON::Any) : RotaryEmbedding::Yarn?
+        type = rope["rope_type"]?.try(&.as_s) || "default"
+        return if type == "default"
+        raise Error.new("rope_type #{type} is not supported") unless type == "yarn"
+        raise Error.new("YaRN without truncation is not supported") if rope["truncate"]?.try(&.as_bool?) == false
+        number = ->(key : String, default : Float64) { rope[key]?.try { |value| value.as_f? || value.as_i?.try(&.to_f) } || default }
+        factor, original = number.call("factor", 0.0), number.call("original_max_position_embeddings", 0.0)
+        raise Error.new("rope_parameters lacks YaRN's factor or original context") unless factor > 0 && original > 0
+        weight, all = number.call("mscale", 0.0), number.call("mscale_all_dim", 0.0)
+        weight, all = 1.0, 0.0 if weight == 0 || all == 0
+        amplitude = RotaryEmbedding::Yarn.amplitude(factor, weight) / RotaryEmbedding::Yarn.amplitude(factor, all)
+        RotaryEmbedding::Yarn.new(factor, original.to_i,
+          beta_fast: number.call("beta_fast", 32.0), beta_slow: number.call("beta_slow", 1.0),
+          amplitude: number.call("attention_factor", amplitude), query_beta: number.call("llama_4_scaling_beta", 0.0))
       end
     end
 
@@ -60,8 +76,8 @@ module Tensomite
     # its architecture's name, as `llama.block_count`. The head is tied unless
     # the file holds `output.weight`.
     #
-    # Raises `Error` for an architecture this model does not run, and for scaled
-    # rotary embeddings.
+    # Raises `Error` for an architecture this model does not run, and for rotary
+    # embeddings scaled other than by YaRN.
     def self.config(file : GGUF) : Config
       meta = file.metadata
       arch = meta["general.architecture"]?.try(&.as_s)
@@ -70,8 +86,6 @@ module Tensomite
       end
       find = ->(name : String) { meta["#{arch}.#{name}"]? }
       key = ->(name : String) { find.call(name) || raise Error.new("#{file.path} lacks #{arch}.#{name}") }
-      scaling = find.call("rope.scaling.type").try(&.as_s) || "none"
-      raise Error.new("#{file.path}: rope scaling #{scaling} is not supported") unless scaling == "none"
       width, heads = key.call("embedding_length").as_i, key.call("attention.head_count").as_i
       Config.new(
         layers: key.call("block_count").as_i, heads: heads,
@@ -82,7 +96,29 @@ module Tensomite
         vocab: find.call("vocab_size").try(&.as_i) || file.entries["token_embd.weight"].shape[0],
         rope_theta: find.call("rope.freq_base").try(&.as_f) || 10_000.0,
         eps: key.call("attention.layer_norm_rms_epsilon").as_f,
-        tied: !file.has_key?("output.weight"))
+        tied: !file.has_key?("output.weight"), rope_scaling: rope_scaling(file, arch))
+    end
+
+    # Returns the scaling of rotary embeddings and queries in the metadata of
+    # *file*, of architecture *arch*, or `nil` for none.
+    private def self.rope_scaling(file : GGUF, arch : String?) : RotaryEmbedding::Yarn?
+      type = file.metadata["#{arch}.rope.scaling.type"]?.try(&.as_s) || "none"
+      number = ->(name : String, default : Float64) do
+        file.metadata["#{arch}.#{name}"]?.try { |value| value.as_f? || value.as_i.to_f } || default
+      end
+      query_beta = number.call("attention.temperature_scale", 0.0)
+      if type == "none"
+        raise Error.new("#{file.path}: query scaling without YaRN is not supported") unless query_beta == 0
+        return
+      end
+      raise Error.new("#{file.path}: rope scaling #{type} is not supported") unless type == "yarn"
+      factor, original = number.call("rope.scaling.factor", 0.0), number.call("rope.scaling.original_context_length", 0.0)
+      raise Error.new("#{file.path} lacks YaRN's factor or original context") unless factor > 0 && original > 0
+      weight = number.call("rope.scaling.yarn_log_multiplier", 0.0)
+      amplitude = RotaryEmbedding::Yarn.amplitude(factor) / RotaryEmbedding::Yarn.amplitude(factor, weight)
+      RotaryEmbedding::Yarn.new(factor, original.to_i,
+        beta_fast: number.call("rope.scaling.yarn_beta_fast", 32.0), beta_slow: number.call("rope.scaling.yarn_beta_slow", 1.0),
+        amplitude: amplitude * number.call("rope.scaling.attn_factor", 1.0), query_beta: query_beta)
     end
 
     # The names of GGUF's tensors, by the names of this model's parameters,
@@ -126,7 +162,7 @@ module Tensomite
 
       # The block over several sequences' new positions packed together, each
       # segment's attention on its own cache (see `GroupedQueryAttention#forward`).
-      def forward(x : Tensor, pack : CausalSelfAttention::Pack, rope : RotaryEmbedding, angles : {Tensor, Tensor},
+      def forward(x : Tensor, pack : CausalSelfAttention::Pack, rope : RotaryEmbedding, angles : RotaryEmbedding::Angles,
                   cache : CausalSelfAttention::SharedCache) : Tensor
         x = x + @self_attn.call(@input_layernorm.call(x), pack, rope, angles, cache)
         x + @mlp.call(@post_attention_layernorm.call(x))
@@ -265,7 +301,7 @@ module Tensomite
       @attention_form = build.attention_form
       @model = Body.new(config, build)
       @lm_head = build.linear(config.width, config.vocab, bias: false) unless config.tied
-      @rope = RotaryEmbedding.new(config.head_width, config.context, config.rope_theta, device)
+      @rope = RotaryEmbedding.new(config.head_width, config.context, config.rope_theta, device, config.rope_scaling)
     end
 
     # Returns lazy logits `[batch * length, vocab]` for *ids*, `[batch, length]`
