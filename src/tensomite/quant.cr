@@ -1,9 +1,10 @@
 module Tensomite
   # How a GPU divides the work of a quantised matmul (`Tensor#linear` with a
-  # block-format weight). `Auto`, `Thread` and `Lanes` give the host's bits
+  # block-format weight). `Auto`, `Thread`, `Lanes` and `Tiled` give the host's bits
   # and differ only in speed; the others are for measurement only.
   enum BlockMatMulMode
-    # Lanes when the product has fewer than `.lanes_below` outputs, which leave
+    # `Tiled` on CUDA for a product of at least `.tiled_from` rows. Otherwise
+    # lanes when the product has fewer than `.lanes_below` outputs, which leave
     # one thread per output too few to fill the GPU, and threads otherwise.
     Auto
     # One thread per output, adding its blocks in order.
@@ -11,6 +12,9 @@ module Tensomite
     # 32 lanes per output: each lane takes whole blocks, and the lanes' sums
     # are added in block order.
     Lanes
+    # On CUDA, blocks of outputs that share their activations and weights
+    # through shared memory, for products of many rows. Elsewhere, as `Lanes`.
+    Tiled
     # For measurement only: as `Lanes`, but each lane keeps one running sum
     # over its blocks and the lanes' sums are added in a tree, so the bits can
     # differ from the host's. It shows what adding in block order costs.
@@ -33,9 +37,16 @@ module Tensomite
       65_536
     end
 
+    # Returns the number of rows from which `Auto` uses tiles, on devices that
+    # have them.
+    def self.tiled_from : Int32
+      16
+    end
+
     # Returns the mode `TENSOMITE_BLOCK_MATMUL` names (`auto`, `thread`,
-    # `lanes`, `unordered`, `loads`, `stream` or `stream_activations`), or `Auto` without it, so that the modes can be timed against
-    # each other without rebuilding.
+    # `lanes`, `tiled`, `unordered`, `loads`, `stream` or
+    # `stream_activations`), or `Auto` without it, so that the modes can be
+    # timed against each other without rebuilding.
     def self.from_env : BlockMatMulMode
       ENV["TENSOMITE_BLOCK_MATMUL"]?.try { |name| parse?(name) } || Auto
     end
@@ -46,6 +57,12 @@ module Tensomite
     # against each other without rebuilding.
     def self.lane_outputs(chosen : Int32) : Int32
       ENV["TENSOMITE_LANE_OUTPUTS"]?.try(&.to_i?).try(&.clamp(1, 8)) || chosen
+    end
+
+    # Returns true when a product of *rows* rows runs on tiles, on devices that
+    # have them.
+    def tiles?(rows : Int32) : Bool
+      tiled? || (auto? && rows >= BlockMatMulMode.tiled_from)
     end
 
     # Returns true when a product of *outputs* outputs runs on lanes, in block

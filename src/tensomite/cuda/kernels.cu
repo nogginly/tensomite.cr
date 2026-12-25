@@ -2266,3 +2266,132 @@ extern "C" __global__ void block_matmul_unordered_f32(const unsigned char* w, co
         if (lane == 0 && first + r < count) dst[first + r] = with_bias(sum, bias, (first + r) % n);
     }
 }
+
+// Outputs of a tile of a quantised matmul, rows by columns, the blocks of 32
+// values it takes at a time, and the side of each thread's patch of outputs.
+#define TILE_ROWS 64u
+#define TILE_COLS 64u
+#define TILE_BLOCKS 4u
+#define TILE_SIDE 4u
+
+// x · wᵀ for a block-format weight and many rows: one block of threads per
+// TILE_ROWS x TILE_COLS outputs, and one thread per TILE_SIDE x TILE_SIDE patch
+// of them, strided by the thread grid. It walks k by TILE_BLOCKS blocks:
+//
+// 1. The threads copy those blocks of the tile's activations and weights into
+//    shared memory, each word once, nibbles widened to bytes, with their scales.
+// 2. Each thread adds each block's contribution to each of its outputs.
+//
+// A block's integer dot product is exact, and contributions are added in block
+// order from zero with block_contribution's expressions, so the result has the
+// host's bits. The weights must start at an even byte offset.
+extern "C" __global__ void block_matmul_tiled_f32(const unsigned char* w, const float* scales, const float* sums,
+                                                  const signed char* qs, float* dst, const float* bias,
+                                                  unsigned int kind, unsigned int bytes, unsigned int offset,
+                                                  unsigned int n, unsigned int k, unsigned int count) {
+    constexpr unsigned int TX = TILE_COLS / TILE_SIDE, TY = TILE_ROWS / TILE_SIDE, THREADS = TX * TY;
+    // Word by word, each word's row padded by one, so that the reads of the
+    // inner loop avoid bank conflicts.
+    __shared__ int as[TILE_BLOCKS * 8 * (TILE_ROWS + 1)];
+    __shared__ int bs[TILE_BLOCKS * 8 * (TILE_COLS + 1)];
+    __shared__ float a_scales[TILE_BLOCKS * (TILE_ROWS + 1)], a_sums[TILE_BLOCKS * (TILE_ROWS + 1)];
+    __shared__ float b_scales[TILE_BLOCKS * (TILE_COLS + 1)], b_minimums[TILE_BLOCKS * (TILE_COLS + 1)];
+    unsigned int m = count / n, blocks = k / 32;
+    unsigned int row0 = blockIdx.y * TILE_ROWS, col0 = blockIdx.x * TILE_COLS;
+    unsigned int rows = min(TILE_ROWS, m - row0), cols = min(TILE_COLS, n - col0);
+    unsigned int t = threadIdx.y * TX + threadIdx.x;
+    // A stored block's words of quantised values, and the bytes before them.
+    unsigned int words = kind == 0 ? 8 : 4, head = kind == 2 ? 4 : 2;
+    float total[TILE_SIDE][TILE_SIDE];
+#pragma unroll
+    for (unsigned int i = 0; i < TILE_SIDE; i++)
+#pragma unroll
+        for (unsigned int j = 0; j < TILE_SIDE; j++) total[i][j] = 0.0f;
+    for (unsigned int first = 0; first < blocks; first += TILE_BLOCKS) {
+        unsigned int run = min(TILE_BLOCKS, blocks - first);
+        for (unsigned int e = t; e < rows * TILE_BLOCKS * 8; e += THREADS) {
+            unsigned int r = e / (TILE_BLOCKS * 8), s = e % (TILE_BLOCKS * 8);
+            if (s < run * 8) as[s * (TILE_ROWS + 1) + r] = ((const int*)(qs + (row0 + r) * k + first * 32))[s];
+        }
+        for (unsigned int e = t; e < rows * TILE_BLOCKS; e += THREADS) {
+            unsigned int r = e / TILE_BLOCKS, b = e % TILE_BLOCKS, at = (row0 + r) * blocks + first + b;
+            if (b < run) {
+                a_scales[b * (TILE_ROWS + 1) + r] = scales[at];
+                a_sums[b * (TILE_ROWS + 1) + r] = sums[at];
+            }
+        }
+        for (unsigned int e = t; e < cols * TILE_BLOCKS * words; e += THREADS) {
+            unsigned int c = e / (TILE_BLOCKS * words), b = e / words % TILE_BLOCKS, s = e % words;
+            if (b >= run) continue;
+            int word = word_at(w + offset + ((col0 + c) * blocks + first + b) * bytes + head + 4 * s);
+            int* to = bs + (b * 8 + s) * (TILE_COLS + 1) + c;
+            if (kind == 0) {
+                *to = word;
+            } else {
+                to[0] = word & 0x0f0f0f0f;
+                to[4 * (TILE_COLS + 1)] = (word >> 4) & 0x0f0f0f0f;
+            }
+        }
+        for (unsigned int e = t; e < cols * TILE_BLOCKS; e += THREADS) {
+            unsigned int c = e / TILE_BLOCKS, b = e % TILE_BLOCKS;
+            if (b >= run) continue;
+            const unsigned char* p = w + offset + ((col0 + c) * blocks + first + b) * bytes;
+            b_scales[b * (TILE_COLS + 1) + c] = block_half(p);
+            b_minimums[b * (TILE_COLS + 1) + c] = kind == 2 ? block_half(p + 2) : 0.0f;
+        }
+        __syncthreads();
+        for (unsigned int b = 0; b < run; b++) {
+            int dot[TILE_SIDE][TILE_SIDE], x_sum[TILE_SIDE];
+#pragma unroll
+            for (unsigned int i = 0; i < TILE_SIDE; i++) {
+                x_sum[i] = 0;
+#pragma unroll
+                for (unsigned int j = 0; j < TILE_SIDE; j++) dot[i][j] = 0;
+            }
+#pragma unroll
+            for (unsigned int s = 0; s < 8; s++) {
+                int x[TILE_SIDE], y[TILE_SIDE];
+#pragma unroll
+                for (unsigned int i = 0; i < TILE_SIDE; i++) {
+                    x[i] = as[(b * 8 + s) * (TILE_ROWS + 1) + threadIdx.y + i * TY];
+                    if (kind == 1) x_sum[i] = __dp4a(0x01010101, x[i], x_sum[i]);
+                }
+#pragma unroll
+                for (unsigned int j = 0; j < TILE_SIDE; j++) y[j] = bs[(b * 8 + s) * (TILE_COLS + 1) + threadIdx.x + j * TX];
+#pragma unroll
+                for (unsigned int i = 0; i < TILE_SIDE; i++)
+#pragma unroll
+                    for (unsigned int j = 0; j < TILE_SIDE; j++) dot[i][j] = __dp4a(x[i], y[j], dot[i][j]);
+            }
+            float d[TILE_SIDE], low[TILE_SIDE];
+#pragma unroll
+            for (unsigned int j = 0; j < TILE_SIDE; j++) {
+                d[j] = b_scales[b * (TILE_COLS + 1) + threadIdx.x + j * TX];
+                low[j] = b_minimums[b * (TILE_COLS + 1) + threadIdx.x + j * TX];
+            }
+#pragma unroll
+            for (unsigned int i = 0; i < TILE_SIDE; i++) {
+                float sx = a_scales[b * (TILE_ROWS + 1) + threadIdx.y + i * TY];
+                float mx = a_sums[b * (TILE_ROWS + 1) + threadIdx.y + i * TY];
+#pragma unroll
+                for (unsigned int j = 0; j < TILE_SIDE; j++) {
+                    float part;
+                    if (kind == 0) part = float(dot[i][j]) * (d[j] * sx);
+                    else if (kind == 1) part = float(dot[i][j] - 8 * x_sum[i]) * d[j] * sx;
+                    else part = (d[j] * sx) * float(dot[i][j]) + low[j] * mx;
+                    total[i][j] += part;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned int i = 0; i < TILE_SIDE; i++) {
+        unsigned int r = threadIdx.y + i * TY;
+#pragma unroll
+        for (unsigned int j = 0; j < TILE_SIDE; j++) {
+            unsigned int c = threadIdx.x + j * TX;
+            if (r < rows && c < cols) dst[(row0 + r) * n + col0 + c] = with_bias(total[i][j], bias, col0 + c);
+        }
+    }
+}

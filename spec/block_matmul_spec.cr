@@ -169,6 +169,22 @@ describe "Tensor#linear with block-format weights" do
       end
     end
 
+    it "gives the CPU's sums on #{gpu.class} for many rows, over more than one tile" do
+      many, cols, long = 70, 131, 224
+      xs, ws, offsets = random_values(many * long, 6), random_values((cols + 1) * long, 7), random_values(cols, 8)
+      BLOCK_FORMATS.each do |dtype|
+        expected, got = {CPU.default, gpu}.map do |dev|
+          weight = Tensor.from(ws, [cols + 1, long], dev).quantize(dtype).slice(0, 1, cols + 1)
+          Tensor.from(xs, [many, long], dev).linear(weight, Tensor.from(offsets, [cols], dev)).to_a(Float32)
+        end
+        if bit_exact?(gpu)
+          got.should eq expected
+        else
+          got.zip(expected) { |a, e| a.should be_close(e, 1e-2 * Math.max(1f32, e.abs)) }
+        end
+      end
+    end
+
     [1, 2, 4, 7, 8].each do |per|
       it "gives the host's sums on #{gpu.class} on lanes of #{per} outputs, groups straddling rows" do
         long = 1280

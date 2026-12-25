@@ -101,7 +101,10 @@ module Tensomite
     private ATTENTION_THREADS = 128
     private BLOCK             = 256
     # Warps in each block of a quantised matmul on lanes.
-    private BLOCK_WARPS =   4
+    private BLOCK_WARPS = 4
+    # Outputs on each side of a tile of a quantised matmul, as
+    # `cuda/kernels.cu` defines them.
+    private BLOCK_TILE  =  64
     private COLS        =  32
     private SLICES      =   8
     private TILE_PATCH  =   4
@@ -911,9 +914,10 @@ module Tensomite
 
     # Queues the kernels of an op that reads a block-format tensor and returns
     # true, or returns false for one with none: `BlockMatMul`, as a pass that
-    # quantises each block of the activations into scratch memory and then one
-    # thread per output or, as `#block_mode` says, one warp per output,
-    # `BLOCK_WARPS` to a block; and `Gather`, one thread per output element.
+    # quantises each block of the activations into scratch memory and then, as
+    # `#block_mode` says, one block per `BLOCK_TILE` x `BLOCK_TILE` outputs, one
+    # warp per output, `BLOCK_WARPS` to a block, or one thread per output; and
+    # `Gather`, one thread per output element.
     # A warp computes one output unless `TENSOMITE_LANE_OUTPUTS` says more:
     # on the GB10, two or four outputs a warp, sharing their activations, were
     # no faster than one, which leaves more warps to hide memory's latency.
@@ -931,7 +935,11 @@ module Tensomite
         run(kernels["quantize_rows_q8_f32"], blocks, pointer(x), scales, sums, qs, view_args(x.view), blocks.to_u32)
         kind, bytes, offset = block_args(w)
         args = {pointer(w), scales, sums, qs, output.pointer, bias_pointer(node), kind, bytes, offset, n.to_u32, k.to_u32, node.size.to_u32}
-        if block_mode.lanes?(node.size) && offset.even?
+        if block_mode.tiles?(node.size // n) && offset.even?
+          grid = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (node.size // n + BLOCK_TILE - 1) // BLOCK_TILE, 1}
+          side = BLOCK_TILE // TILE_PATCH
+          context.launch(kernels["block_matmul_tiled_f32"], grid, {side, side}, *args) if node.size > 0
+        elsif block_mode.lanes?(node.size) && offset.even?
           per = BlockMatMulMode.lane_outputs(1)
           groups = (node.size + BLOCK_WARPS * per - 1) // (BLOCK_WARPS * per)
           name = block_mode.unordered? ? "block_matmul_unordered_f32" : "block_matmul_lanes_f32"

@@ -760,3 +760,15 @@ The questions it raised:
 - **Q-GY: where does the serving engine live?** In this shard, which stays whole (decided). It has three entry points: `tensomite/core` for tensors, gradients and devices, `tensomite` for the modules, optimisers and models on top, and `tensomite/serve`, which adds `Serve::Engine`; HTTP stays in `apps/server`. The fused AI ops are part of the op set that every device implements, so a second shard would need pluggable ops. `tensomite/blas`, `metal` and `cuda` require only the core, so a program that uses models must require `tensomite` itself. `scripts/spec_core.sh` runs the core's specs with nothing else loaded, in CI too.
 - **Q-GZ: how do chat templates run?** As one small Crystal template per model family, checked against fixtures that Python's Jinja2 renders from the published template (decided). A model whose published template is not one of those is refused for chat, rather than sent a wrong prompt. Crinja, a Crystal implementation of Jinja2, was tried at commit `652849e7`: it rendered SmolLM2's ChatML template as Jinja2 does, and none of Ministral 3's, Qwen3's, Gemma 4's, Muse Glimmer's or Inkling 2 Mini's. It lacks inline `if`, `not in`, slices, `namespace` and methods such as `startswith` and `get`, and it links libxml2, a third native seam.
 - **Q-HA: do mixture-of-experts models follow part 4?** Decided when part 4 is done, not before.
+
+## EO: tiles for quantised prefill
+
+Quantised products of many rows get a tiled kernel, on CUDA first and then on Metal (decided). They ran one thread per output, each reading a whole row of weights from memory a byte at a time, so a prompt gained little from running its tokens together. Prefill of 4,096 tokens, 512 at a time:
+
+Model                   |GB10          |M5 Pro        
+------------------------|--------------|--------------
+SmolLM2-135M, `F16` file|6,340 tokens/s|3,274 tokens/s
+SmolLM2-135M, `Q8_0`    |1,703 tokens/s|2,130 tokens/s
+Ministral 3 3B, `Q8_0`  |41 tokens/s   |85 tokens/s   
+
+The `F16` file runs in `F32` through the tiled matmul of Decision AD, and beats weights a quarter of its size. The quantised kernel shares operands the same way. Its integer products are exact in any order, and it adds the blocks' contributions in block order, so it gives the host's bits, and prefill still equals decode.
