@@ -170,7 +170,8 @@ Met (25 Oct 2026, the Linux container and the M5 Pro):
     - Part 4, Muse Glimmer 1.5 30B: attention gated by a sigmoid, scaled query and key norms, layers without rotary embeddings, and `Q4_K`, the format of its published GGUF.
     - Exit: each model's greedy continuation matches the reference implementation's on fixed prompts, on the CPU and on one GPU; each chats through the OpenAI-style API with its own template; and decode speed is recorded beside llama.cpp's.
     - The serving engine moves into the shard as `tensomite/serve`, beside a `tensomite/core` without the AI layers (Q-GY).
-    - Open: how chat templates run (Q-GZ), and, once part 4 is done, whether mixture-of-experts models follow, starting with Inkling 2 Mini (Q-HA).
+    - Chat templates are written in Crystal, one per model family, and checked against the published ones' text (Q-GZ).
+    - Open until part 4 is done: whether mixture-of-experts models follow, starting with Inkling 2 Mini (Q-HA).
 
 
 **Apps (Decisions BT to CF).** Not a milestone: apps under `apps/` that use tensomite as a library on real work, and find what the library still lacks. Two so far.
@@ -323,7 +324,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EK](DECISIONS.md#decision-ek): FlashAttention-2 chosen per call, set per model (decided).
 - [EL](DECISIONS.md#decision-el): task guides at the root, for people and any agent (decided).
 - [EM](DECISIONS.md#decision-em): `BF16` and `F16` compute, models and training (decided).
-- [EN](DECISIONS.md#decision-en): the next models, dense ones first (decided; templates and mixture-of-experts models open).
+- [EN](DECISIONS.md#decision-en): the next models, dense ones first (decided; mixture-of-experts models open).
 
 ## Risks
 
