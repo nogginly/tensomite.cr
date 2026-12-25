@@ -3,9 +3,9 @@ module Tensomite
   # block-format weight). `Auto`, `Thread`, `Lanes` and `Tiled` give the host's bits
   # and differ only in speed; the others are for measurement only.
   enum BlockMatMulMode
-    # Tiles for a product of at least `.tiled_rows` rows and `.tiled_outputs`
-    # outputs. Otherwise lanes on CUDA; on Metal, lanes when the product has
-    # fewer than `.lanes_below` outputs, and threads for more.
+    # Whichever is fastest for the product's rows and outputs: tiles for many of
+    # both, from limits each device sets; otherwise lanes on CUDA and, on Metal,
+    # lanes or threads as `#lanes?` says.
     Auto
     # One thread per output, adding its blocks in order.
     Thread
@@ -31,21 +31,16 @@ module Tensomite
     # activations, scale and d·Σq as `Lanes` does. Elsewhere, as `Lanes`.
     StreamActivations
 
-    # Returns the number of outputs below which `Auto` uses lanes on Metal.
+    # Returns the number of outputs below which `Auto` uses lanes on Metal,
+    # whatever the rows.
     def self.lanes_below : Int32
       65_536
     end
 
-    # Returns the fewest rows for which `Auto` uses tiles.
-    def self.tiled_rows : Int32
-      4
-    end
-
-    # Returns the fewest outputs for which `Auto` uses tiles. A tile takes about
-    # as long for a few outputs as for all of its own, so a product of few is
-    # faster on lanes.
-    def self.tiled_outputs : Int32
-      24_576
+    # Returns the number of rows below which `Auto` uses lanes on Metal,
+    # whatever the outputs.
+    def self.lanes_below_rows : Int32
+      16
     end
 
     # Returns the mode `TENSOMITE_BLOCK_MATMUL` names (`auto`, `thread`,
@@ -65,16 +60,18 @@ module Tensomite
     end
 
     # Returns true when a product of *rows* rows and *outputs* outputs in all
-    # runs on tiles.
-    def tiles?(rows : Int32, outputs : Int32) : Bool
-      tiled? || (auto? && rows >= BlockMatMulMode.tiled_rows && outputs >= BlockMatMulMode.tiled_outputs)
+    # runs on tiles, on a device whose `Auto` uses them from *least_rows* rows
+    # and *least_outputs* outputs.
+    def tiles?(rows : Int32, outputs : Int32, least_rows : Int32, least_outputs : Int32) : Bool
+      tiled? || (auto? && rows >= least_rows && outputs >= least_outputs)
     end
 
-    # Returns true when a product of *outputs* outputs runs on lanes, in block
-    # order or not, or on a measurement kernel shaped as lanes.
-    def lanes?(outputs : Int32) : Bool
+    # Returns true when a product of *rows* rows and *outputs* outputs in all,
+    # not on tiles, runs on lanes, in block order or not, or on a measurement
+    # kernel shaped as lanes.
+    def lanes?(rows : Int32, outputs : Int32) : Bool
       return false if thread?
-      !auto? || outputs < BlockMatMulMode.lanes_below
+      !auto? || outputs < BlockMatMulMode.lanes_below || rows < BlockMatMulMode.lanes_below_rows
     end
   end
 

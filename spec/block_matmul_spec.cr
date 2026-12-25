@@ -169,7 +169,7 @@ describe "Tensor#linear with block-format weights" do
       end
     end
 
-    {BlockMatMulMode::Tiled => 70, BlockMatMulMode::Auto => 190}.each do |mode, many|
+    {BlockMatMulMode::Tiled => 70, BlockMatMulMode::Auto => 260}.each do |mode, many|
       it "gives the CPU's sums on #{gpu.class} in #{mode} mode for #{many} rows, over more than one tile" do
         cols, long = 131, 224
         xs, ws, offsets = random_values(many * long, 6), random_values((cols + 1) * long, 7), random_values(cols, 8)
@@ -235,13 +235,17 @@ describe "Tensor#linear with block-format weights" do
     end
   end
 
-  it "chooses tiles for many outputs over several rows" do
+  it "chooses tiles for enough rows and outputs, and lanes for few of either" do
     auto = BlockMatMulMode::Auto
-    auto.tiles?(8, 8 * 3072).should be_true
-    auto.tiles?(16, 16 * 1024).should be_false
-    auto.tiles?(1, 131_072).should be_false
-    BlockMatMulMode::Tiled.tiles?(1, 1).should be_true
-    BlockMatMulMode::Lanes.tiles?(512, 512 * 3072).should be_false
+    auto.tiles?(24, 24 * 3072, 24, 32_768).should be_true
+    auto.tiles?(16, 16 * 3072, 24, 32_768).should be_false
+    auto.tiles?(24, 24 * 1024, 24, 32_768).should be_false
+    BlockMatMulMode::Tiled.tiles?(1, 1, 24, 32_768).should be_true
+    BlockMatMulMode::Lanes.tiles?(512, 512 * 3072, 24, 32_768).should be_false
+    auto.lanes?(1, 131_072).should be_true
+    auto.lanes?(16, 16 * 3072).should be_true
+    auto.lanes?(16, 16 * 9216).should be_false
+    BlockMatMulMode::Thread.lanes?(1, 1).should be_false
   end
 
   it "reads rows of x through views, and a weight sliced by rows" do

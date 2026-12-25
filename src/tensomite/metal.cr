@@ -78,6 +78,11 @@ module Tensomite
     # Outputs on each side of a tile of a quantised matmul, as
     # `metal/kernels.metal` defines them.
     private BLOCK_TILE = 64
+    # The fewest rows and outputs of a quantised matmul that `Auto` gives tiles.
+    # A tile takes as long for a few of its rows as for all 64, and a layer's
+    # tiles fill the GPU, so a product of fewer rows is faster without them.
+    private BLOCK_TILED_ROWS    =     24
+    private BLOCK_TILED_OUTPUTS = 32_768
     # Outputs from which an unordered quantised matmul gives each SIMD group four.
     private LANE_GROUPED_FROM = 2048
     private SLICES            =    8
@@ -674,6 +679,7 @@ module Tensomite
       return if node.size == 0
       x, w, bias = node.srcs[0], node.srcs[1], node.srcs[2]?
       n, k = w.shape
+      rows = node.size // n
       blocks = x.size // DType.block_size
       # The scratch buffer holds each block's scale, then its d·Σq, then the
       # quantised activations.
@@ -688,11 +694,11 @@ module Tensomite
         per = BlockMatMulMode.lane_outputs(node.size >= LANE_GROUPED_FROM ? 4 : 1)
         groups = (node.size + BLOCK_GROUPS * per - 1) // (BLOCK_GROUPS * per)
         dispatch_groups_at("block_matmul_unordered_f32", groups, 32 * BLOCK_GROUPS, buffers, offsets, constants + [u32(per)])
-      elsif block_mode.tiles?(node.size // n, node.size) && tiles_fit? && w.dtype.bytes_for(w.view.offset).even?
+      elsif block_mode.tiles?(rows, node.size, BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS) && tiles_fit? && w.dtype.bytes_for(w.view.offset).even?
         side = BLOCK_TILE // TILE_PATCH
-        groups = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (node.size // n + BLOCK_TILE - 1) // BLOCK_TILE}
+        groups = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (rows + BLOCK_TILE - 1) // BLOCK_TILE}
         dispatch_groups_at("block_matmul_tiled_f32", groups, {side, side}, buffers, offsets, constants)
-      elsif block_mode.lanes?(node.size)
+      elsif block_mode.lanes?(rows, node.size)
         groups = (node.size + BLOCK_GROUPS - 1) // BLOCK_GROUPS
         dispatch_groups_at(lanes_kernel(w, k), groups, 32 * BLOCK_GROUPS, buffers, offsets, constants)
       else

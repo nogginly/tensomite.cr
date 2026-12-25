@@ -104,13 +104,18 @@ module Tensomite
     private BLOCK_WARPS = 4
     # Outputs on each side of a tile of a quantised matmul, as
     # `cuda/kernels.cu` defines them.
-    private BLOCK_TILE  =  64
-    private COLS        =  32
-    private SLICES      =   8
-    private TILE_PATCH  =   4
-    private DECODE_COLS = 128
-    private DECODE_ROWS =  16
-    private CHUNK       =  64
+    private BLOCK_TILE = 64
+    # The fewest rows and outputs of a quantised matmul that `Auto` gives tiles.
+    # A tile takes as long for a few of its outputs as for all, and a small
+    # product leaves the GPU idle either way, so its outputs decide.
+    private BLOCK_TILED_ROWS    =      4
+    private BLOCK_TILED_OUTPUTS = 24_576
+    private COLS                =     32
+    private SLICES              =      8
+    private TILE_PATCH          =      4
+    private DECODE_COLS         =    128
+    private DECODE_ROWS         =     16
+    private CHUNK               =     64
     # Query rows a block of band attention takes, keys a tile holds, and the
     # widest head, as `cuda/kernels.cu` defines them.
     private BAND_ROWS    =  32
@@ -936,7 +941,7 @@ module Tensomite
         run(kernels["quantize_rows_q8_f32"], blocks, pointer(x), scales, sums, qs, view_args(x.view), blocks.to_u32)
         kind, bytes, offset = block_args(w)
         args = {pointer(w), scales, sums, qs, output.pointer, bias_pointer(node), kind, bytes, offset, n.to_u32, k.to_u32, node.size.to_u32}
-        if block_mode.tiles?(node.size // n, node.size) && offset.even?
+        if block_mode.tiles?(node.size // n, node.size, BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS) && offset.even?
           grid = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (node.size // n + BLOCK_TILE - 1) // BLOCK_TILE, 1}
           side = BLOCK_TILE // TILE_PATCH
           context.launch(kernels["block_matmul_tiled_f32"], grid, {side, side}, *args)
