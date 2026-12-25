@@ -70,11 +70,14 @@ module Tensomite
     private TYPED          = ELEMENT_KERNELS.flat_map { |name| %w[f32 bf16 f16].map { |kind| "#{name}_#{kind}" } } +
                              MATMUL_KERNELS.flat_map { |name| %w[f32 bf16 bf16_f32 f16 f16_f32].map { |kind| "#{name}_#{kind}" } }
     private FLOAT16  = %w[copy_into_u16 write_rows_u16 gather_u16 convert_f32_bf16 convert_f32_f16 convert_bf16_f32 convert_f16_f32 convert_bf16_f16 convert_f16_bf16]
-    private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 dropout_f32 softmax_grad_f32 log_softmax_grad_f32 cross_entropy_f32 cross_entropy_grad_f32 layernorm_grad_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
+    private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 dropout_f32 softmax_grad_f32 log_softmax_grad_f32 cross_entropy_f32 cross_entropy_grad_f32 layernorm_grad_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_tiled_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
     private OPTIONAL = %w[matmul_atomic_f32 block_matmul_unordered_f32]
     private COLS     = 32
     # SIMD groups in each threadgroup of a quantised matmul on lanes.
     private BLOCK_GROUPS = 4
+    # Outputs on each side of a tile of a quantised matmul, as
+    # `metal/kernels.metal` defines them.
+    private BLOCK_TILE = 64
     # Outputs from which an unordered quantised matmul gives each SIMD group four.
     private LANE_GROUPED_FROM = 2048
     private SLICES            =    8
@@ -641,39 +644,15 @@ module Tensomite
 
     # Encodes an op that reads a block-format tensor and returns true, or false
     # for one with no kernel: `BlockMatMul`, as a pass that quantises each block
-    # of the activations and then one thread per output or, as `#block_mode`
-    # says, one SIMD group per output, `BLOCK_GROUPS` to a threadgroup; and
-    # `Gather`, one thread per output element. `Unordered`, for measurement,
-    # gives each SIMD group 4 outputs from `LANE_GROUPED_FROM` outputs and 1
-    # below, unless `TENSOMITE_LANE_OUTPUTS` says otherwise. The lanes kernel
-    # reads a byte at a time: wider reads and grouped outputs in block order
-    # were slower on the M5 Pro (Decision CX).
+    # of the activations and then, as `#block_mode` says, one threadgroup per
+    # `BLOCK_TILE` x `BLOCK_TILE` outputs, one SIMD group per output,
+    # `BLOCK_GROUPS` to a threadgroup, or one thread per output; and `Gather`,
+    # one thread per output element.
     private def encode_blocks(node : Node, output : MetalBuffer) : Bool
       return false unless node.dtype.f32? && node.srcs.all? { |src| src.ndim <= MAX_DIMS }
       case node.op
       when Op::BlockMatMul
-        x, w, bias = node.srcs[0], node.srcs[1], node.srcs[2]?
-        n, k = w.shape
-        blocks = x.size // DType.block_size
-        # The scratch buffer holds each block's scale, then its d·Σq, then the
-        # quantised activations.
-        scratch = scratch(blocks * 8 + x.size)
-        dispatch_at("quantize_rows_q8_f32", x.size, [metal(x.node.buffer!), scratch, scratch, scratch],
-          [0, 0, blocks * 4, blocks * 8], [view_args(x.view), u32(blocks)])
-        @profile.try { |profile| flush(quantize_label(x, profile)) if profile.per_kernel? }
-        dims = Slice[n.to_u32, k.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
-        buffers = [metal(w.node.buffer!), scratch, scratch, scratch, output, bias ? metal(bias.node.buffer!) : output]
-        offsets, constants = [0, 0, blocks * 4, blocks * 8, 0, 0], [blocks_args(w), dims, u32(node.size)]
-        if block_mode.unordered? && w.dtype.bytes_for(w.view.offset).even?
-          per = BlockMatMulMode.lane_outputs(node.size >= LANE_GROUPED_FROM ? 4 : 1)
-          groups = (node.size + BLOCK_GROUPS * per - 1) // (BLOCK_GROUPS * per)
-          dispatch_groups_at("block_matmul_unordered_f32", groups, 32 * BLOCK_GROUPS, buffers, offsets, constants + [u32(per)])
-        elsif block_mode.lanes?(node.size)
-          groups = (node.size + BLOCK_GROUPS - 1) // BLOCK_GROUPS
-          dispatch_groups_at(lanes_kernel(w, k), groups, 32 * BLOCK_GROUPS, buffers, offsets, constants)
-        else
-          dispatch_at("block_matmul_f32", node.size, buffers, offsets, constants)
-        end
+        encode_block_matmul(node, output)
       when Op::Gather
         table, ids = node.srcs
         rows, width = table.shape
@@ -683,6 +662,48 @@ module Tensomite
         return false
       end
       true
+    end
+
+    # BlockMatMul: a pass that quantises the activations, then the product as
+    # `#block_mode` says. `Unordered`, for measurement, gives each SIMD group 4
+    # outputs from `LANE_GROUPED_FROM` outputs and 1 below, unless
+    # `TENSOMITE_LANE_OUTPUTS` says otherwise. The lanes kernel reads a byte at a
+    # time: wider reads and grouped outputs in block order were slower on the
+    # M5 Pro (Decision CX).
+    private def encode_block_matmul(node : Node, output : MetalBuffer) : Nil
+      return if node.size == 0
+      x, w, bias = node.srcs[0], node.srcs[1], node.srcs[2]?
+      n, k = w.shape
+      blocks = x.size // DType.block_size
+      # The scratch buffer holds each block's scale, then its d·Σq, then the
+      # quantised activations.
+      scratch = scratch(blocks * 8 + x.size)
+      dispatch_at("quantize_rows_q8_f32", x.size, [metal(x.node.buffer!), scratch, scratch, scratch],
+        [0, 0, blocks * 4, blocks * 8], [view_args(x.view), u32(blocks)])
+      @profile.try { |profile| flush(quantize_label(x, profile)) if profile.per_kernel? }
+      dims = Slice[n.to_u32, k.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
+      buffers = [metal(w.node.buffer!), scratch, scratch, scratch, output, bias ? metal(bias.node.buffer!) : output]
+      offsets, constants = [0, 0, blocks * 4, blocks * 8, 0, 0], [blocks_args(w), dims, u32(node.size)]
+      if block_mode.unordered? && w.dtype.bytes_for(w.view.offset).even?
+        per = BlockMatMulMode.lane_outputs(node.size >= LANE_GROUPED_FROM ? 4 : 1)
+        groups = (node.size + BLOCK_GROUPS * per - 1) // (BLOCK_GROUPS * per)
+        dispatch_groups_at("block_matmul_unordered_f32", groups, 32 * BLOCK_GROUPS, buffers, offsets, constants + [u32(per)])
+      elsif block_mode.tiles?(node.size // n, node.size) && tiles_fit? && w.dtype.bytes_for(w.view.offset).even?
+        side = BLOCK_TILE // TILE_PATCH
+        groups = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (node.size // n + BLOCK_TILE - 1) // BLOCK_TILE}
+        dispatch_groups_at("block_matmul_tiled_f32", groups, {side, side}, buffers, offsets, constants)
+      elsif block_mode.lanes?(node.size)
+        groups = (node.size + BLOCK_GROUPS - 1) // BLOCK_GROUPS
+        dispatch_groups_at(lanes_kernel(w, k), groups, 32 * BLOCK_GROUPS, buffers, offsets, constants)
+      else
+        dispatch_at("block_matmul_f32", node.size, buffers, offsets, constants)
+      end
+    end
+
+    # Returns true when the GPU can run a tile's threads in one threadgroup.
+    private def tiles_fit? : Bool
+      limit = ObjC.send(UInt64, @pipelines["block_matmul_tiled_f32"], "maxTotalThreadsPerThreadgroup")
+      limit >= (BLOCK_TILE // TILE_PATCH) ** 2
     end
 
     # Returns the lanes kernel `#block_mode` names for a product by *w*, whose
@@ -1061,10 +1082,17 @@ module Tensomite
     # each of *buffers* from its byte offset in *offsets*, as `#dispatch_at` does.
     private def dispatch_groups_at(name : String, groups : Int32, threads : Int32, buffers : Array(MetalBuffer),
                                    offsets : Array(Int32), constants : Array(Bytes)) : Nil
-      return if groups == 0
+      dispatch_groups_at(name, {groups, 1}, {threads, 1}, buffers, offsets, constants)
+    end
+
+    # Encodes one dispatch over a 2-D grid of *groups* threadgroups, each of
+    # *threads* threads, binding buffers from their offsets as `#dispatch_at` does.
+    private def dispatch_groups_at(name : String, groups : {Int32, Int32}, threads : {Int32, Int32}, buffers : Array(MetalBuffer),
+                                   offsets : Array(Int32), constants : Array(Bytes)) : Nil
+      return if groups.any?(&.zero?)
       bind(name, buffers.map(&.mtl), constants, offsets)
-      grid = StaticArray[groups.to_u64, 1_u64, 1_u64]
-      group = StaticArray[threads.to_u64, 1_u64, 1_u64]
+      grid = StaticArray[groups[0].to_u64, groups[1].to_u64, 1_u64]
+      group = StaticArray[threads[0].to_u64, threads[1].to_u64, 1_u64]
       ObjC.send(Nil, open_encoder, "dispatchThreadgroups:threadsPerThreadgroup:", grid.to_unsafe, group.to_unsafe)
       dispatched
     end

@@ -1,8 +1,7 @@
-// Runs the Metal block-format kernels (quantize_rows_q8_f32, block_matmul_f32
-// and gather_blocks_f32) on the CPU, and checks their results against the
-// host's, bit for bit: block_matmul_lanes_f32 as threadgroups of SIMD groups,
-// the others one thread at a time. Reads the file blocks_data.cr writes.
-#include <atomic>
+// Runs the Metal block-format kernels (quantize_rows_q8_f32,
+// block_matmul_*_f32 and gather_blocks_f32) on the CPU, and checks their results against the
+// host's, bit for bit: the quantising, tiled and lanes kernels as threadgroups
+// of OS threads, the others one thread at a time. Reads the file blocks_data.cr writes.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -10,20 +9,9 @@
 #include <vector>
 #include "shim.h"
 typedef unsigned char uchar;
-typedef unsigned short ushort;
-typedef _Float16 half;
-typedef std::atomic<int> atomic_int;
 using std::fabs;
 using std::max;
 using std::round;
-enum memory_order { memory_order_relaxed };
-inline int atomic_fetch_add_explicit(atomic_int* a, int v, memory_order) { return a->fetch_add(v); }
-inline void atomic_store_explicit(atomic_int* a, int v, memory_order) { a->store(v); }
-template <typename T, typename U> T as_type(U value) {
-    T result;
-    std::memcpy(&result, &value, sizeof(T));
-    return result;
-}
 // A SIMD group's shuffle: each thread of the threadgroup posts its value, all
 // meet, each reads the value of the lane it asks for in its group of 32, and
 // all meet again before the slots are reused. Every thread of the threadgroup
@@ -37,23 +25,35 @@ static float simd_shuffle(float value, ushort lane) {
     current_barrier->arrive_and_wait();
     return other;
 }
+// The largest and the sum of a SIMD group's values.
+static float simd_max(float value) {
+    float most = value;
+    for (ushort lane = 0; lane < 32; lane++) most = max(most, simd_shuffle(value, lane));
+    return most;
+}
+static int simd_sum(int value) {
+    int total = 0;
+    for (ushort lane = 0; lane < 32; lane++) total += int(simd_shuffle(float(value), lane));
+    return total;
+}
 #include "blocks.inc"
 
-// Runs block_matmul_lanes_f32 over `groups` threadgroups of `simds` SIMD groups, each
-// threadgroup's threads as OS threads meeting at a barrier.
-template <class... A>
-static void run_simd_groups(unsigned int groups, unsigned int simds, A... args) {
-    for (unsigned int group = 0; group < groups; group++) {
-        std::barrier<> barrier(simds * 32);
-        current_barrier = &barrier;
-        std::vector<std::thread> threads;
-        for (unsigned int t = 0; t < simds * 32; t++)
-            threads.emplace_back([=]() mutable {
-                current_thread = t;
-                block_matmul_lanes_f32(args..., group, t / 32, simds, t % 32);
-            });
-        for (auto& thread : threads) thread.join();
-    }
+// Calls body(group, thread) for each of `groups` threadgroups in turn, whose
+// `size` threads are OS threads meeting at a barrier.
+template <class F>
+static void run_groups(unsigned int groups, unsigned int size, F body) {
+    std::barrier<> barrier(size);
+    current_barrier = &barrier;
+    std::vector<std::thread> threads;
+    for (unsigned int t = 0; t < size; t++)
+        threads.emplace_back([=, &barrier] {
+            current_thread = t;
+            for (unsigned int group = 0; group < groups; group++) {
+                body(group, t);
+                barrier.arrive_and_wait();
+            }
+        });
+    for (auto& thread : threads) thread.join();
 }
 
 static FILE* in;
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
     int failures = 0;
     const char* names[] = {"Q8_0", "Q4_0", "Q4_1"};
     const uint bytes[] = {34, 18, 20};
-    for (int f = 0; f < 3; f++) {
+    for (int f = 0; f < 6; f++) {
         uint kind = read_u32(), rows = read_u32(), n = read_u32(), k = read_u32();
         auto x = read_floats();
         auto w = read_bytes();
@@ -97,7 +97,9 @@ int main(int argc, char** argv) {
         uint blocks = rows * k / 32;
         std::vector<float> scales(blocks), sums(blocks);
         std::vector<char> qs(rows * k);
-        for (uint i = 0; i < blocks; i++) quantize_rows_q8_f32(x.data(), scales.data(), sums.data(), qs.data(), vx, blocks, i);
+        run_groups(blocks, 32, [&](uint group, uint t) {
+            quantize_rows_q8_f32(x.data(), scales.data(), sums.data(), qs.data(), vx, blocks, group * 32 + t, t);
+        });
         Blocks b{kind, bytes[kind], 0};
         uint3 dims{n, k, 1};
         uint count = rows * n;
@@ -105,12 +107,26 @@ int main(int argc, char** argv) {
         char label[64];
         for (uint i = 0; i < count; i++)
             block_matmul_f32(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count, i);
-        snprintf(label, sizeof label, "block_matmul %s", names[f]);
+        snprintf(label, sizeof label, "block_matmul %s", names[kind]);
         failures += compare(label, got, want);
         std::fill(got.begin(), got.end(), 0.0f);
-        run_simd_groups((count + 3) / 4, 4, w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count);
-        snprintf(label, sizeof label, "block_matmul_lanes %s", names[f]);
+        uint wide = (n + 63) / 64;
+        run_groups(wide * ((rows + 63) / 64), 256, [&](uint group, uint t) {
+            block_matmul_tiled_f32(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
+                                   uint2{group % wide, group / wide}, uint2{t % 16, t / 16});
+        });
+        snprintf(label, sizeof label, "block_matmul_tiled %s, %u rows", names[kind], rows);
         failures += compare(label, got, want);
+        // Emulating the lanes' shuffles is too slow for many outputs.
+        if (count < 1000) {
+            std::fill(got.begin(), got.end(), 0.0f);
+            run_groups((count + 3) / 4, 128, [&](uint group, uint t) {
+                block_matmul_lanes_f32(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
+                                       group, t / 32, 4, t % 32);
+            });
+            snprintf(label, sizeof label, "block_matmul_lanes %s", names[kind]);
+            failures += compare(label, got, want);
+        }
         int ids[] = {3, 0, 36, 3};
         View vi{};
         vi.ndim = 1; vi.shape[0] = 4; vi.strides[0] = 1; vi.dense = 1;
@@ -120,7 +136,7 @@ int main(int argc, char** argv) {
         std::vector<float> rows_out(total);
         for (uint i = 0; i < total; i++)
             gather_blocks_f32(w.data(), ids, rows_out.data(), errors, b, vi, width, table_rows, total, i);
-        snprintf(label, sizeof label, "gather_blocks %s", names[f]);
+        snprintf(label, sizeof label, "gather_blocks %s", names[kind]);
         failures += compare(label, rows_out, gathered);
     }
     return failures;

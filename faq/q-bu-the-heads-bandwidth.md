@@ -39,7 +39,7 @@ flowchart LR
 
 ### Where it shows up in tensomite
 
-`BlockMatMulMode` gives products of fewer than 65,536 outputs lanes, 32 threads per output taking whole blocks, so that small products have more threads (Decision CO); the head is just under that threshold.
+On Metal, `BlockMatMulMode` gives products of fewer than 65,536 outputs lanes, 32 threads per output taking whole blocks, so that small products have more threads (Decision CO); the head is just under that threshold.
 
 </details>
 

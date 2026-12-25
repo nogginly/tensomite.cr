@@ -3,17 +3,17 @@ module Tensomite
   # block-format weight). `Auto`, `Thread`, `Lanes` and `Tiled` give the host's bits
   # and differ only in speed; the others are for measurement only.
   enum BlockMatMulMode
-    # `Tiled` on CUDA for a product of at least `.tiled_from` rows. Otherwise
-    # lanes when the product has fewer than `.lanes_below` outputs, which leave
-    # one thread per output too few to fill the GPU, and threads otherwise.
+    # Tiles for a product of at least `.tiled_rows` rows and `.tiled_outputs`
+    # outputs. Otherwise lanes on CUDA; on Metal, lanes when the product has
+    # fewer than `.lanes_below` outputs, and threads for more.
     Auto
     # One thread per output, adding its blocks in order.
     Thread
     # 32 lanes per output: each lane takes whole blocks, and the lanes' sums
     # are added in block order.
     Lanes
-    # On CUDA, blocks of outputs that share their activations and weights
-    # through shared memory, for products of many rows. Elsewhere, as `Lanes`.
+    # 64 x 64 outputs per thread block or threadgroup, which share their
+    # activations and weights through its memory.
     Tiled
     # For measurement only: as `Lanes`, but each lane keeps one running sum
     # over its blocks and the lanes' sums are added in a tree, so the bits can
@@ -31,16 +31,21 @@ module Tensomite
     # activations, scale and d·Σq as `Lanes` does. Elsewhere, as `Lanes`.
     StreamActivations
 
-    # Returns the number of outputs below which `Auto` uses lanes. On the GB10,
-    # lanes decode SmolLM2's 49,152-word head faster than threads too.
+    # Returns the number of outputs below which `Auto` uses lanes on Metal.
     def self.lanes_below : Int32
       65_536
     end
 
-    # Returns the number of rows from which `Auto` uses tiles, on devices that
-    # have them.
-    def self.tiled_from : Int32
-      16
+    # Returns the fewest rows for which `Auto` uses tiles.
+    def self.tiled_rows : Int32
+      4
+    end
+
+    # Returns the fewest outputs for which `Auto` uses tiles. A tile takes about
+    # as long for a few outputs as for all of its own, so a product of few is
+    # faster on lanes.
+    def self.tiled_outputs : Int32
+      24_576
     end
 
     # Returns the mode `TENSOMITE_BLOCK_MATMUL` names (`auto`, `thread`,
@@ -59,10 +64,10 @@ module Tensomite
       ENV["TENSOMITE_LANE_OUTPUTS"]?.try(&.to_i?).try(&.clamp(1, 8)) || chosen
     end
 
-    # Returns true when a product of *rows* rows runs on tiles, on devices that
-    # have them.
-    def tiles?(rows : Int32) : Bool
-      tiled? || (auto? && rows >= BlockMatMulMode.tiled_from)
+    # Returns true when a product of *rows* rows and *outputs* outputs in all
+    # runs on tiles.
+    def tiles?(rows : Int32, outputs : Int32) : Bool
+      tiled? || (auto? && rows >= BlockMatMulMode.tiled_rows && outputs >= BlockMatMulMode.tiled_outputs)
     end
 
     # Returns true when a product of *outputs* outputs runs on lanes, in block

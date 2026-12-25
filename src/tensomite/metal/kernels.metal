@@ -1021,6 +1021,135 @@ kernel void block_matmul_f32(device const uchar* w [[buffer(0)]],
     dst[i] = with_bias(sum, bias, col, dims.z);
 }
 
+// Outputs of a tile of a quantised matmul, rows by columns, the blocks of 32
+// values it takes at a time, and the side of each thread's patch of outputs.
+#define TILE_ROWS 64u
+#define TILE_COLS 64u
+#define TILE_BLOCKS 4u
+#define TILE_SIDE 4u
+
+// x · wᵀ for a block-format weight and many rows: one threadgroup per
+// TILE_ROWS x TILE_COLS outputs, and one thread per TILE_SIDE x TILE_SIDE patch
+// of them, strided by the thread grid. It walks k by TILE_BLOCKS blocks:
+//
+// 1. The threads copy those blocks of the tile's activations and weights into
+//    threadgroup memory, each word once, nibbles widened to bytes, with their
+//    scales.
+// 2. Each thread adds each block's contribution to each of its outputs.
+//
+// A block's dot product is summed in floats: every product and partial sum is
+// an integer below 2^24, so each is exact in any order. Contributions are
+// added in block order from zero with block_contribution's expressions, so the
+// bits are those of block_matmul_f32. The weights must
+// start at an even byte offset.
+kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
+                                   device const float* scales [[buffer(1)]],
+                                   device const float* sums [[buffer(2)]],
+                                   device const char* qs [[buffer(3)]],
+                                   device float* dst [[buffer(4)]],
+                                   device const float* bias [[buffer(5)]],
+                                   constant Blocks& b [[buffer(6)]],
+                                   constant uint3& dims [[buffer(7)]],
+                                   constant uint& count [[buffer(8)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint2 tid [[thread_position_in_threadgroup]]) {
+    constexpr uint TX = TILE_COLS / TILE_SIDE, TY = TILE_ROWS / TILE_SIDE, THREADS = TX * TY;
+    // Word by word, each word's row padded by one, so that the reads of the
+    // inner loop avoid bank conflicts.
+    threadgroup uint as[TILE_BLOCKS * 8 * (TILE_ROWS + 1)];
+    threadgroup uint bs[TILE_BLOCKS * 8 * (TILE_COLS + 1)];
+    threadgroup float a_scales[TILE_BLOCKS * (TILE_ROWS + 1)];
+    threadgroup float a_sums[TILE_BLOCKS * (TILE_ROWS + 1)];
+    threadgroup float b_scales[TILE_BLOCKS * (TILE_COLS + 1)];
+    threadgroup float b_minimums[TILE_BLOCKS * (TILE_COLS + 1)];
+    uint n = dims.x, k = dims.y, m = count / n, blocks = k / 32;
+    uint row0 = group.y * TILE_ROWS, col0 = group.x * TILE_COLS;
+    uint rows = min(TILE_ROWS, m - row0), cols = min(TILE_COLS, n - col0);
+    uint t = tid.y * TX + tid.x;
+    // A stored block's words of quantised values, and the bytes before them.
+    uint words = b.kind == 0 ? 8 : 4, head = b.kind == 2 ? 4 : 2;
+    float total[TILE_SIDE][TILE_SIDE];
+    for (uint i = 0; i < TILE_SIDE; i++)
+        for (uint j = 0; j < TILE_SIDE; j++) total[i][j] = 0.0f;
+    for (uint first = 0; first < blocks; first += TILE_BLOCKS) {
+        uint run = min(TILE_BLOCKS, blocks - first);
+        for (uint e = t; e < rows * TILE_BLOCKS * 8; e += THREADS) {
+            uint r = e / (TILE_BLOCKS * 8), s = e % (TILE_BLOCKS * 8);
+            if (s < run * 8) as[s * (TILE_ROWS + 1) + r] = ((device const uint*)(qs + (row0 + r) * k + first * 32))[s];
+        }
+        for (uint e = t; e < rows * TILE_BLOCKS; e += THREADS) {
+            uint r = e / TILE_BLOCKS, c = e % TILE_BLOCKS, at = (row0 + r) * blocks + first + c;
+            if (c < run) {
+                a_scales[c * (TILE_ROWS + 1) + r] = scales[at];
+                a_sums[c * (TILE_ROWS + 1) + r] = sums[at];
+            }
+        }
+        for (uint e = t; e < cols * TILE_BLOCKS * words; e += THREADS) {
+            uint col = e / (TILE_BLOCKS * words), c = e / words % TILE_BLOCKS, s = e % words;
+            if (c >= run) continue;
+            device const ushort* h =
+                (device const ushort*)(w + b.offset + ((col0 + col) * blocks + first + c) * b.bytes + head + 4 * s);
+            uint word = uint(h[0]) | uint(h[1]) << 16, to = (c * 8 + s) * (TILE_COLS + 1) + col;
+            if (b.kind == 0) {
+                bs[to] = word;
+            } else {
+                bs[to] = word & 0x0f0f0f0fu;
+                bs[to + 4 * (TILE_COLS + 1)] = (word >> 4) & 0x0f0f0f0fu;
+            }
+        }
+        for (uint e = t; e < cols * TILE_BLOCKS; e += THREADS) {
+            uint col = e / TILE_BLOCKS, c = e % TILE_BLOCKS;
+            if (c >= run) continue;
+            device const uchar* p = w + b.offset + ((col0 + col) * blocks + first + c) * b.bytes;
+            b_scales[c * (TILE_COLS + 1) + col] = block_half(p);
+            b_minimums[c * (TILE_COLS + 1) + col] = b.kind == 2 ? block_half(p + 2) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = 0; c < run; c++) {
+            float sum[TILE_SIDE][TILE_SIDE], x_sum[TILE_SIDE];
+            for (uint i = 0; i < TILE_SIDE; i++) {
+                x_sum[i] = 0.0f;
+                for (uint j = 0; j < TILE_SIDE; j++) sum[i][j] = 0.0f;
+            }
+            for (uint s = 0; s < 8; s++) {
+                float4 x[TILE_SIDE], y[TILE_SIDE];
+                for (uint i = 0; i < TILE_SIDE; i++) {
+                    x[i] = float4(as_type<char4>(as[(c * 8 + s) * (TILE_ROWS + 1) + tid.y + i * TY]));
+                    x_sum[i] += x[i].x + x[i].y + x[i].z + x[i].w;
+                }
+                for (uint j = 0; j < TILE_SIDE; j++)
+                    y[j] = float4(as_type<char4>(bs[(c * 8 + s) * (TILE_COLS + 1) + tid.x + j * TX]));
+                for (uint i = 0; i < TILE_SIDE; i++)
+                    for (uint j = 0; j < TILE_SIDE; j++) sum[i][j] += dot(x[i], y[j]);
+            }
+            float d[TILE_SIDE], low[TILE_SIDE];
+            for (uint j = 0; j < TILE_SIDE; j++) {
+                d[j] = b_scales[c * (TILE_COLS + 1) + tid.x + j * TX];
+                low[j] = b_minimums[c * (TILE_COLS + 1) + tid.x + j * TX];
+            }
+            for (uint i = 0; i < TILE_SIDE; i++) {
+                float sx = a_scales[c * (TILE_ROWS + 1) + tid.y + i * TY];
+                float mx = a_sums[c * (TILE_ROWS + 1) + tid.y + i * TY];
+                for (uint j = 0; j < TILE_SIDE; j++) {
+                    float part;
+                    if (b.kind == 0) part = sum[i][j] * (d[j] * sx);
+                    else if (b.kind == 1) part = (sum[i][j] - 8.0f * x_sum[i]) * d[j] * sx;
+                    else part = (d[j] * sx) * sum[i][j] + low[j] * mx;
+                    total[i][j] += part;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < TILE_SIDE; i++) {
+        uint r = tid.y + i * TY;
+        for (uint j = 0; j < TILE_SIDE; j++) {
+            uint col = tid.x + j * TX;
+            if (r < rows && col < cols) dst[(row0 + r) * n + col0 + col] = with_bias(total[i][j], bias, col0 + col, dims.z);
+        }
+    }
+}
+
 // The most outputs a SIMD group of block_matmul_unordered_f32 computes.
 #define LANE_OUTPUTS 8
 

@@ -169,20 +169,45 @@ describe "Tensor#linear with block-format weights" do
       end
     end
 
-    it "gives the CPU's sums on #{gpu.class} for many rows, over more than one tile" do
-      many, cols, long = 70, 131, 224
-      xs, ws, offsets = random_values(many * long, 6), random_values((cols + 1) * long, 7), random_values(cols, 8)
-      BLOCK_FORMATS.each do |dtype|
-        expected, got = {CPU.default, gpu}.map do |dev|
-          weight = Tensor.from(ws, [cols + 1, long], dev).quantize(dtype).slice(0, 1, cols + 1)
-          Tensor.from(xs, [many, long], dev).linear(weight, Tensor.from(offsets, [cols], dev)).to_a(Float32)
-        end
-        if bit_exact?(gpu)
-          got.should eq expected
-        else
-          got.zip(expected) { |a, e| a.should be_close(e, 1e-2 * Math.max(1f32, e.abs)) }
+    {BlockMatMulMode::Tiled => 70, BlockMatMulMode::Auto => 190}.each do |mode, many|
+      it "gives the CPU's sums on #{gpu.class} in #{mode} mode for #{many} rows, over more than one tile" do
+        cols, long = 131, 224
+        xs, ws, offsets = random_values(many * long, 6), random_values((cols + 1) * long, 7), random_values(cols, 8)
+        BLOCK_FORMATS.each do |dtype|
+          expected, got = {CPU.default, gpu}.map do |dev|
+            weight = Tensor.from(ws, [cols + 1, long], dev).quantize(dtype).slice(0, 1, cols + 1)
+            result = [] of Float32
+            with_block_mode(dev, mode) do
+              result = Tensor.from(xs, [many, long], dev).linear(weight, Tensor.from(offsets, [cols], dev)).to_a(Float32)
+            end
+            result
+          end
+          if bit_exact?(gpu)
+            got.should eq expected
+          else
+            got.zip(expected) { |a, e| a.should be_close(e, 1e-2 * Math.max(1f32, e.abs)) }
+          end
         end
       end
+    end
+
+    it "gives the same bits on #{gpu.class} on tiles, on lanes and with a thread per output" do
+      xs, ws = random_values(70 * 224, 6), random_values(131 * 224, 7)
+      BLOCK_FORMATS.each do |dtype|
+        weight = Tensor.from(ws, [131, 224], gpu).quantize(dtype)
+        results = {BlockMatMulMode::Tiled, BlockMatMulMode::Lanes, BlockMatMulMode::Thread}.map do |mode|
+          result = [] of Float32
+          with_block_mode(gpu, mode) { result = Tensor.from(xs, [70, 224], gpu).linear(weight).to_a(Float32) }
+          result
+        end
+        results[1].should eq results[0]
+        results[2].should eq results[0]
+      end
+    end
+
+    it "gives no outputs on #{gpu.class} for no rows of activations" do
+      weight = Tensor.from(w, [n, k], gpu).quantize(DType::Q8_0)
+      Tensor.from([] of Float32, [0, k], gpu).linear(weight).to_a(Float32).should be_empty
     end
 
     [1, 2, 4, 7, 8].each do |per|
@@ -208,6 +233,15 @@ describe "Tensor#linear with block-format weights" do
         end
       end
     end
+  end
+
+  it "chooses tiles for many outputs over several rows" do
+    auto = BlockMatMulMode::Auto
+    auto.tiles?(8, 8 * 3072).should be_true
+    auto.tiles?(16, 16 * 1024).should be_false
+    auto.tiles?(1, 131_072).should be_false
+    BlockMatMulMode::Tiled.tiles?(1, 1).should be_true
+    BlockMatMulMode::Lanes.tiles?(512, 512 * 3072).should be_false
   end
 
   it "reads rows of x through views, and a weight sliced by rows" do

@@ -19,9 +19,10 @@ private def values(count : Int32, seed : Int32) : Array(Float32)
   Array.new(count) { rng.rand(-2.0..2.0).to_f32 }
 end
 
-rows, n, k = 5, 37, 1280
+# A few outputs over more blocks than lanes, then more than one tile of them.
+shapes = [{5, 37, 1280}, {70, 131, 224}]
 File.open(ARGV[0], "w") do |io|
-  {DType::Q8_0, DType::Q4_0, DType::Q4_1}.each do |dtype|
+  shapes.cartesian_product([DType::Q8_0, DType::Q4_0, DType::Q4_1]).each do |(rows, n, k), dtype|
     x, weights, bias = values(rows * k, 1), values(n * k, 2), values(n, 3)
     w = Tensor.from(weights, [n, k]).quantize(dtype)
     io.write_bytes(dtype.value.to_u32 - DType::Q8_0.value.to_u32, IO::ByteFormat::LittleEndian)

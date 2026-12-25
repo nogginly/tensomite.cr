@@ -925,6 +925,7 @@ module Tensomite
       return false unless node.dtype.f32? && node.srcs.all? { |src| src.ndim <= MAX_DIMS }
       case node.op
       when Op::BlockMatMul
+        return true if node.size == 0
         x, w = node.srcs[0], node.srcs[1]
         n, k = w.shape
         blocks = x.size // DType.block_size
@@ -935,15 +936,15 @@ module Tensomite
         run(kernels["quantize_rows_q8_f32"], blocks, pointer(x), scales, sums, qs, view_args(x.view), blocks.to_u32)
         kind, bytes, offset = block_args(w)
         args = {pointer(w), scales, sums, qs, output.pointer, bias_pointer(node), kind, bytes, offset, n.to_u32, k.to_u32, node.size.to_u32}
-        if block_mode.tiles?(node.size // n) && offset.even?
+        if block_mode.tiles?(node.size // n, node.size) && offset.even?
           grid = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (node.size // n + BLOCK_TILE - 1) // BLOCK_TILE, 1}
           side = BLOCK_TILE // TILE_PATCH
-          context.launch(kernels["block_matmul_tiled_f32"], grid, {side, side}, *args) if node.size > 0
-        elsif block_mode.lanes?(node.size) && offset.even?
+          context.launch(kernels["block_matmul_tiled_f32"], grid, {side, side}, *args)
+        elsif !block_mode.thread? && offset.even?
           per = BlockMatMulMode.lane_outputs(1)
           groups = (node.size + BLOCK_WARPS * per - 1) // (BLOCK_WARPS * per)
           name = block_mode.unordered? ? "block_matmul_unordered_f32" : "block_matmul_lanes_f32"
-          context.launch(kernels[name], groups, 32 * BLOCK_WARPS, *args, per.to_u32) if node.size > 0
+          context.launch(kernels[name], groups, 32 * BLOCK_WARPS, *args, per.to_u32)
         else
           run(kernels["block_matmul_f32"], node.size, *args)
         end
