@@ -81,7 +81,7 @@ Type            |File                      |Role
 `Builder`       |`builder.cr`              |Builds built-in modules with shared settings, as the model DSL.                                                                                                                        
 `Dropout`       |`dropout.cr`              |Seeded dropout masks for one forward pass, the same on every device.                                                                                                                   
 `BPE`           |`bpe.cr`                  |GPT-2's byte-level byte-pair-encoding tokeniser.                                                                                                                                       
-`Sampler`       |`sampler.cr`              |Picks the next token: greedy, or seeded temperature and top-k sampling.                                                                                                                
+`Sampler`       |`sampler.cr`              |Picks the next token: greedy, or seeded sampling with a temperature, top-k, top-p and min-p.                                                                                           
 `GPT2`          |`models/gpt2.cr`          |The GPT-2 decoder with a KV cache.                                                                                                                                                     
 `Llama`         |`models/llama.cr`         |Llama-family decoders (RoPE, RMSNorm, SwiGLU, grouped-query attention), from safetensors or GGUF.                                                                                      
 
@@ -948,7 +948,7 @@ flowchart TD
 
 ### Sampling
 
-`Sampler.greedy` picks the highest logit, the first on ties. Otherwise logits are divided by the temperature, cut to the `top_k` highest when it is positive, and drawn from their softmax with a seeded `Random::PCG32`, so a seed repeats a run.
+`Sampler.greedy` picks the highest logit, the first on ties. Otherwise logits are divided by the temperature, cut by `top_k`, then `top_p`, then `min_p`, and drawn from their softmax with a seeded `Random::PCG32`, so a seed repeats a run. The order of the cuts is `transformers`', whose results `spec/fixtures/sampling` holds. `top_p` needs every token's weight for the total but sorts only the likeliest 64, then four times as many until they hold enough: on 131,072 logits shaped like a chat model's, a pick takes 3.3 ms in the Linux container, against 2.5 with no cut.
 
 ### Verified against the reference
 

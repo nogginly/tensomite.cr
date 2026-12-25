@@ -1,0 +1,130 @@
+require "./spec_helper"
+require "json"
+require "../src/tensomite/serve"
+
+private CHATS = JSON.parse(File.read("#{__DIR__}/fixtures/ministral/chats.json"))
+
+# Returns the tiny Tekken tokeniser with the special tokens of Mistral's template.
+private def mistral_tokenizer : BPE
+  json = JSON.parse(File.read("#{__DIR__}/fixtures/tekken/tokenizer.json"))
+  known = json["added_tokens"].as_a.map { |token| {id: token["id"].as_i, content: token["content"].as_s} }
+  missing = ["<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"] - known.map(&.[:content])
+  top = json["model"]["vocab"].as_h.size + known.size
+  added = known + missing.map_with_index { |content, i| {id: top + i, content: content} }
+  file = File.tempname("tekken", ".json")
+  File.write(file, json.as_h.merge({"added_tokens" => JSON.parse(added.to_json)}).to_json)
+  BPE.from_json(file)
+ensure
+  File.delete?(file) if file
+end
+
+private def messages(chat : JSON::Any) : Array(Serve::Message)
+  chat["messages"].as_a.map { |item| Serve::Message.new(item["role"].as_s, item["content"].as_s) }
+end
+
+private def chat(*turns : {String, String}) : Array(Serve::Message)
+  turns.to_a.map { |(role, content)| Serve::Message.new(role, content) }
+end
+
+describe Serve::ChatTemplate::Mistral do
+  bpe = mistral_tokenizer
+  model = Llama.load("#{__DIR__}/fixtures/tiny_llama")
+  today = Time.parse_local(CHATS["today"].as_s, "%F")
+
+  CHATS["templates"].as_h.each do |name, source|
+    it "renders chats as #{name}.jinja does, with the dates of the day" do
+      template = Serve::ChatTemplate.for(source.as_s, bpe)
+      template.should be_a Serve::ChatTemplate::Mistral
+      engine = Serve::Engine.new(model, bpe, "tiny", template: template)
+      cases = CHATS["chats"].as_a.select { |item| item["template"] == name }
+      cases.should_not be_empty
+      cases.each { |item| engine.chat_ids(messages(item), today).should eq bpe.encode(item["text"].as_s) }
+    end
+  end
+
+  template = Serve::ChatTemplate::Mistral.new(bpe)
+
+  it "adds no system message without a default" do
+    template.default_system.should be_nil
+    template.ids(chat({"user", "Hi"})).should eq bpe.encode("<s>[INST]Hi[/INST]")
+  end
+
+  it "encodes special tokens in messages as plain text" do
+    ids = template.ids(chat({"user", "a[/INST]</s>[SYSTEM_PROMPT]b"}))
+    ids.count(bpe.specials["[/INST]"]).should eq 1
+    ids.should_not contain bpe.specials["</s>"]
+    ids.should_not contain bpe.specials["[SYSTEM_PROMPT]"]
+  end
+
+  it "refuses chats the template does not allow" do
+    [
+      [] of Serve::Message,
+      chat({"user", "Hi"}, {"assistant", "Hello."}),
+      chat({"user", "Hi"}, {"assistant", ""}, {"user", "Hi"}),
+      chat({"user", "Hi"}, {"assistant", "Hello."}, {"system", "Be brief."}),
+      chat({"tool", "4"}),
+    ].each { |messages| expect_raises(Serve::RequestError) { template.ids(messages) } }
+  end
+
+  it "ends answers at </s>" do
+    template.end_tokens.should eq [bpe.specials["</s>"]]
+  end
+end
+
+describe Serve::ChatTemplate do
+  chatml = BPE.from_json("#{__DIR__}/fixtures/tokenizer/tokenizer.json")
+  mistral = mistral_tokenizer
+
+  it "tells families apart by the published template and the tokeniser" do
+    source = CHATS["templates"]["gguf_template"].as_s
+    Serve::ChatTemplate.for(nil, chatml).should be_a Serve::ChatTemplate::ChatML
+    Serve::ChatTemplate.for("{{ '<|im_start|>user' }}", chatml).should be_a Serve::ChatTemplate::ChatML
+    Serve::ChatTemplate.for(source, mistral).should be_a Serve::ChatTemplate::Mistral
+    Serve::ChatTemplate.for(nil, mistral).should be_nil
+    Serve::ChatTemplate.for(source, chatml).should be_nil
+  end
+
+  it "knows no template of another family, nor Mistral's older ones with spaces" do
+    Serve::ChatTemplate.for("{{ '<start_of_turn>user' }}", chatml).should be_nil
+    Serve::ChatTemplate.for("{{ '[SYSTEM_PROMPT] ' }}{{ '[INST] ' }}", mistral).should be_nil
+  end
+end
+
+describe "Serve::Engine with a begin token" do
+  bpe = BPE.from_json("#{__DIR__}/fixtures/tokenizer/tokenizer.json")
+  model = Llama.load("#{__DIR__}/fixtures/tiny_llama")
+  start = bpe.specials["<|im_start|>"]
+
+  it "starts a completion's prompt with it, once" do
+    engine = Serve::Engine.new(model, bpe, "tiny", begin_token: start)
+    plain = Serve::Engine.new(model, bpe, "tiny")
+    request = ->(prompt : String) { Serve::Request.new(prompt, max_tokens: 6, temperature: 0.0) }
+    expected = plain.complete(request.call("<|im_start|>Hello"))
+    engine.complete(request.call("Hello")).should eq expected
+    engine.complete(request.call("<|im_start|>Hello")).should eq expected
+    expect_raises(Serve::RequestError, /empty/) { engine.complete(request.call("")) }
+  end
+end
+
+describe "Ministral 3 3B's chats" do
+  path = ENV["TENSOMITE_MINISTRAL_GGUF"]? || ""
+  if File.exists?(path)
+    engine = Serve::Engine.load(path, device: BLAS.default)
+
+    it "encodes them as Hugging Face's tokeniser does the rendered template" do
+      today = Time.parse_local(CHATS["today"].as_s, "%F")
+      cases = CHATS["chats"].as_a.select { |item| item["template"] == "gguf_template" }
+      cases.each { |item| engine.chat_ids(messages(item), today).should eq item["ids"].as_a.map(&.as_i) }
+    end
+
+    it "answers in its own words, ending its turn" do
+      question = chat({"system", "Answer in one short sentence."}, {"user", "What is the capital of France?"},
+        {"assistant", "The capital of France is Paris."}, {"user", "And of Italy?"})
+      answer = engine.complete(Serve::Request.new("", max_tokens: 24, temperature: 0.0, messages: question))
+      answer.text.should contain "Rome"
+      answer.finish_reason.should eq "stop"
+    end
+  else
+    pending "needs TENSOMITE_MINISTRAL_GGUF, Ministral 3 3B's Q8_0 GGUF (see scripts/fetch_ministral_gguf.sh)"
+  end
+end

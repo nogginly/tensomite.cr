@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "json"
 
 # The sampler as first written, sorting every candidate: the oracle for its
 # choices on logits without ties.
@@ -58,7 +59,38 @@ describe Sampler do
     Array.new(200) { sampler.pick(f32(5, 1, 5, 5, 0)) }.uniq.sort!.should eq [0, 2]
   end
 
-  it "rejects a negative temperature" do
+  it "leaves the tokens transformers does after top_k, top_p and min_p" do
+    json = JSON.parse(File.read("#{__DIR__}/fixtures/sampling/expected.json"))
+    rows = json["logits"].as_a.map(&.as_a.map(&.as_f.to_f32))
+    json["cases"].as_a.each do |item|
+      sampler = Sampler.new(temperature: item["temperature"].as_f, top_k: item["top_k"].as_i,
+        top_p: item["top_p"].as_f, min_p: item["min_p"].as_f)
+      rows.zip(item["kept"].as_a) { |row, kept| sampler.candidates(row).should eq kept.as_a.map(&.as_i) }
+    end
+  end
+
+  it "picks only candidates, and each about as often as its share" do
+    row = f32(2.0, 1.0, 0.0, 1.5, -3.0)
+    [Sampler.new(top_p: 0.85, seed: 4), Sampler.new(min_p: 0.3, seed: 4), Sampler.new(top_k: 4, top_p: 0.9, min_p: 0.3, seed: 4)].each do |sampler|
+      sampler.candidates(row).should eq [0, 3, 1]
+      picks = Array.new(6000) { sampler.pick(row) }
+      total = [2.0, 1.5, 1.0].sum { |logit| Math.exp(logit) }
+      {0 => 2.0, 3 => 1.5, 1 => 1.0}.each { |token, logit| (picks.count(token) / 6000).should be_close(Math.exp(logit) / total, 0.03) }
+      picks.uniq.size.should eq 3
+    end
+  end
+
+  it "keeps the likeliest token whatever the cuts, and every token without one" do
+    row = f32(1, 5, 3, 5, -2)
+    Sampler.new(top_p: 0.0).candidates(row).should eq [1]
+    Sampler.new(min_p: 1.0).candidates(row).should eq [1, 3]
+    Sampler.new.candidates(row).should eq [1, 3, 2, 0, 4]
+    Sampler.greedy.candidates(row).should eq [1]
+  end
+
+  it "rejects a negative temperature, and shares outside 0 to 1" do
     expect_raises(ArgumentError) { Sampler.new(temperature: -1.0) }
+    expect_raises(ArgumentError) { Sampler.new(top_p: 1.1) }
+    expect_raises(ArgumentError) { Sampler.new(min_p: -0.1) }
   end
 end

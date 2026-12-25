@@ -104,6 +104,7 @@ src/tensomite/metal/        objc.cr (Objective-C runtime calls), kernels.metal a
 src/tensomite/mapped_file.cr, safetensors.cr, gguf.cr   weight loading
 src/tensomite/bpe.cr, sampler.cr               tokeniser and sampling
 src/tensomite/serve.cr      opt-in Serve::Engine: completions and chats, streamed as text
+src/tensomite/serve/        chat_template.cr (chats to token ids, a class per family of models)
 src/tensomite/models/       one file per model architecture, and generative.cr: the cache, forward and generate they share
 spec/                       specs, one file per type or kind of op
 spec/fixtures/              reference outputs and small reference files (see below)
@@ -120,14 +121,15 @@ models/, data/              downloaded weights and datasets (git-ignored)
 
 Model specs compare tensomite against Hugging Face `transformers` and PyTorch on the same files. The fixtures are generated once by `scripts/make_fixtures.py` and committed, so specs and CI need no Python.
 
-Fixture     |Contents                                                                                                          |Needs                        
-------------|------------------------------------------------------------------------------------------------------------------|-----------------------------
-`tiny_gpt2/`|a small trained byte-level BPE vocabulary, a random 2-layer GPT-2 (160 KB), and `expected.json`                   |PyPI packages only           
-`gpt2/`     |`expected.json` only; the weights are downloaded, not committed                                                   |GPT-2 small from Hugging Face
-`tiktoken/` |a small tiktoken BPE with the GPT-4-style split pattern, converted to `tokenizer.json`, and the ids tiktoken gives|`tiktoken` and `tokenizers`  
-`tekken/`   |a small BPE with Mistral's Tekken pre-tokeniser, and the ids Hugging Face's `tokenizers` gives                    |`tokenizers`, 0.23 or earlier
-`tiny_ministral/`|a random 2-layer Ministral 3 whose prompt passes its original context of 16 twice, its logits, and YaRN's frequencies and query scales for the 3B model|`torch` and `transformers`
-`ministral/`|`expected.json` only: the ids Ministral 3's own tokeniser gives                                                   |its `tokenizer.json`          
+Fixture          |Contents                                                                                                                                               |Needs                                                 
+-----------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------
+`tiny_gpt2/`     |a small trained byte-level BPE vocabulary, a random 2-layer GPT-2 (160 KB), and `expected.json`                                                        |PyPI packages only                                    
+`gpt2/`          |`expected.json` only; the weights are downloaded, not committed                                                                                        |GPT-2 small from Hugging Face                         
+`tiktoken/`      |a small tiktoken BPE with the GPT-4-style split pattern, converted to `tokenizer.json`, and the ids tiktoken gives                                     |`tiktoken` and `tokenizers`                           
+`tekken/`        |a small BPE with Mistral's Tekken pre-tokeniser, and the ids Hugging Face's `tokenizers` gives                                                         |`tokenizers`, 0.23 or earlier                         
+`tiny_ministral/`|a random 2-layer Ministral 3 whose prompt passes its original context of 16 twice, its logits, and YaRN's frequencies and query scales for the 3B model|`torch` and `transformers`                            
+`ministral/`     |the ids Ministral 3's own tokeniser gives, and `chats.json`: its two published chat templates (Apache 2.0) and chats as they render them               |its `tokenizer.json` and templates, and `transformers`
+`sampling/`      |the tokens `transformers` leaves to draw from after a temperature, top-k, top-p and min-p                                                              |`torch` and `transformers`                            
 
 `expected.json` holds a Unicode tokeniser corpus and its ids, a prompt and its ids, reference logits, and the greedy continuation. The tiny tokeniser's ids are checked against both Hugging Face's Rust tokeniser and transformers' Python port of GPT-2's original one before they are written.
 
@@ -149,7 +151,7 @@ The Ministral 3 specs run only when `TENSOMITE_MINISTRAL_GGUF` names its GGUF fi
 
 ```sh
 scripts/fetch_ministral_gguf.sh
-TENSOMITE_MINISTRAL_GGUF=models/ministral-3-3b-instruct-gguf/Ministral-3-3B-Instruct-2512-Q8_0.gguf crystal spec spec/gguf_spec.cr
+TENSOMITE_MINISTRAL_GGUF=models/ministral-3-3b-instruct-gguf/Ministral-3-3B-Instruct-2512-Q8_0.gguf crystal spec --release spec/gguf_spec.cr spec/chat_template_spec.cr
 ```
 
 Benchmarks of model speed depend only on shapes, so `bench/gpt2.cr` can run on any weights with GPT-2 small's shapes, such as a randomly initialised `GPT2LMHeadModel(GPT2Config())` saved with `save_pretrained`.

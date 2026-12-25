@@ -9,11 +9,11 @@ module Server
   #
   # - `GET /health`: `{"status": "ok", "model": name}`;
   # - `POST /v1/completions`: a JSON request with `prompt` and, optionally,
-  #   `max_tokens`, `temperature`, `top_k`, `stop` (a string or up to four),
-  #   `seed` and `stream`. Without `stream` it answers with the whole completion;
+  #   `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `stop` (a string
+  #   or up to four), `seed` and `stream`. Without `stream` it answers with the whole completion;
   #   with it, with server-sent events, one per piece of text, then `[DONE]`;
   # - `POST /v1/chat/completions`: the same, with `messages` (each a `role` and
-  #   `content`) in place of `prompt`, for a model that chats in ChatML.
+  #   `content`) in place of `prompt`, for a model whose chat template the engine knows.
   #
   # A malformed request gets status 400, and an unknown path 404, each with an
   # `{"error": {"message": …}}` body.
@@ -42,7 +42,7 @@ module Server
     private def completions(context : HTTP::Server::Context, chat : Bool) : Nil
       body = JSON.parse(context.request.body.try(&.gets_to_end) || "")
       request, stream = chat ? Server.parse_chat_request(body) : Server.parse_request(body)
-      raise RequestError.new("this model's tokeniser has no ChatML tokens, so it cannot chat") if chat && !@engine.chat?
+      raise RequestError.new(NO_TEMPLATE) if chat && !@engine.chat?
       @count += 1
       id, created = "#{chat ? "chatcmpl" : "cmpl"}-#{@count}", Time.utc.to_unix
       if stream
@@ -151,9 +151,18 @@ module Server
     raise RequestError.new("`temperature` must not be negative") if temperature < 0
     top_k = integer(fields, "top_k", 0)
     raise RequestError.new("`top_k` must not be negative") if top_k < 0
+    top_p, min_p = fraction(fields, "top_p", 1.0), fraction(fields, "min_p", 0.0)
     stop = strings(fields, "stop")
     raise RequestError.new("`stop` may hold at most 4 strings") if stop.size > 4
-    {Request.new(prompt, max_tokens, temperature, top_k, stop, integer(fields, "seed", 0), messages), boolean(fields, "stream", false)}
+    request = Request.new(prompt, max_tokens, temperature, top_k, stop, integer(fields, "seed", 0), messages, top_p, min_p)
+    {request, boolean(fields, "stream", false)}
+  end
+
+  # Returns field *name*, a number from 0 to 1, or *default* when it is absent
+  # or null.
+  private def self.fraction(fields : Hash(String, JSON::Any), name : String, default : Float64) : Float64
+    value = number(fields, name, default)
+    0 <= value <= 1 ? value : raise RequestError.new("`#{name}` must be from 0 to 1")
   end
 
   # Each returns field *name* of *fields*, or *default* when it is absent or

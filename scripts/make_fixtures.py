@@ -11,6 +11,7 @@
     python scripts/make_fixtures.py tiktoken            # spec/fixtures/tiktoken/
     python scripts/make_fixtures.py tekken              # spec/fixtures/tekken/
     python scripts/make_fixtures.py ministral DIR       # spec/fixtures/ministral/
+    python scripts/make_fixtures.py sampling            # spec/fixtures/sampling/
     python scripts/make_fixtures.py rounding            # spec/fixtures/rounding/
 
 `tokenizer` needs only `tokenizers`: it trains a small byte-level BPE with
@@ -30,7 +31,11 @@ split pattern autoresearch uses, adds four reserved special tokens, converts
 it with scripts/tiktoken_to_json.py, and records the ids tiktoken gives.
 `tekken` needs only `tokenizers` (0.23 or earlier): it trains a small BPE with Mistral's
 Tekken pre-tokeniser, and records the ids it gives. `ministral` records the
-ids that the tokenizer.json in DIR, Ministral 3's, gives the same texts.
+ids that the tokenizer.json in DIR, Ministral 3's, gives the same texts, and
+chats as its two templates render them (this part needs `transformers`):
+DIR/chat_template.jinja, from the model's repository, and
+DIR/gguf_template.jinja, `tokenizer.chat_template` in its GGUF file.
+`sampling` records which tokens the logits warpers of `transformers` keep.
 `rounding` needs `numpy` and `ml_dtypes`, whose float16 and bfloat16 round
 to nearest, ties to even, as PyTorch's do: it records the bits each gives
 for F32 values chosen at ties, subnormals and overflow, and for random bit
@@ -275,6 +280,72 @@ def ministral(directory: str):
     out = FIXTURES / "ministral"
     out.mkdir(parents=True, exist_ok=True)
     write_token_ids(out, tok, CORPUS + TEKKEN_TEXTS)
+    write_ministral_chats(out, tok, pathlib.Path(directory))
+
+
+MINISTRAL_CHATS = [
+    [("user", "What is 12 + 345?")],
+    [("system", "Be brief."), ("user", "What is 12 + 345?")],
+    [("system", "Be brief."), ("user", "Hi"), ("assistant", "Hello! How can I help?"), ("user", "  Café 🙂\n\nthanks  ")],
+    [("user", "Hi"), ("assistant", "Hello."), ("user", "Tell me more."), ("assistant", "More."), ("user", "Again")],
+]
+# Chats only the newer of Ministral 3's two templates allows.
+MINISTRAL_MERGED_CHATS = [
+    [("user", "One."), ("user", "Two."), ("assistant", "Three."), ("assistant", "Four."), ("user", "Five.")],
+    [("user", "One."), ("system", "Be brief."), ("user", ""), ("user", "Two.")],
+    [("system", "Be brief."), ("system", "Be kind."), ("user", "Hi")],
+    [("system", "Say hello.")],
+    [("assistant", "Hello."), ("user", "Hi")],
+]
+
+
+def write_ministral_chats(out: pathlib.Path, tok, source: pathlib.Path):
+    """Records chats as the templates render them on one day, with their ids. The dates
+    the GGUF's template leaves as placeholders are filled as the model card fills them."""
+    import datetime
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    today = datetime.date.today()
+    dates = {"{today}": str(today), "{yesterday}": str(today - datetime.timedelta(days=1))}
+    templates = {name: (source / f"{name}.jinja").read_text() for name in ("gguf_template", "chat_template")}
+    record = {"today": str(today), "templates": templates, "chats": []}
+    for name, chats in (("gguf_template", MINISTRAL_CHATS), ("chat_template", MINISTRAL_CHATS + MINISTRAL_MERGED_CHATS)):
+        for chat in chats:
+            messages = [{"role": role, "content": content} for role, content in chat]
+            rendered, _ = render_jinja_template([messages], chat_template=templates[name], bos_token="<s>", eos_token="</s>")
+            text = rendered[0]
+            for placeholder, date in dates.items():
+                text = text.replace(placeholder, date)
+            record["chats"].append({"template": name, "messages": messages, "text": text, "ids": tok.encode(text).ids})
+    (out / "chats.json").write_text(json.dumps(record, ensure_ascii=False))
+
+
+SAMPLING = [(1.0, 0, 0.9, 0.0), (0.7, 0, 0.5, 0.0), (1.0, 0, 1.0, 0.1), (0.5, 0, 1.0, 0.02), (1.0, 20, 0.8, 0.0),
+            (1.3, 50, 0.95, 0.05), (0.8, 0, 0.99, 0.01), (1.0, 0, 0.0, 0.0), (1.0, 5, 1.0, 1.0), (2.0, 0, 0.999, 0.0)]
+
+
+def sampling():
+    """Records the tokens `transformers` leaves to draw from, the likeliest first."""
+    import torch
+    from transformers import MinPLogitsWarper, TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper
+
+    out = FIXTURES / "sampling"
+    out.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(0)
+    logits = torch.randn(3, 400) * torch.tensor([[1.0], [3.0], [0.2]])
+    cases = []
+    for temperature, top_k, top_p, min_p in SAMPLING:
+        scores = TemperatureLogitsWarper(temperature)(None, logits.double())
+        if top_k > 0:
+            scores = TopKLogitsWarper(top_k)(None, scores)
+        if top_p < 1:
+            scores = TopPLogitsWarper(top_p)(None, scores)
+        if min_p > 0:
+            scores = MinPLogitsWarper(min_p)(None, scores)
+        order = scores.argsort(dim=-1, descending=True, stable=True)
+        kept = [[i for i in order[row].tolist() if scores[row, i] > -float("inf")] for row in range(len(logits))]
+        cases.append({"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p, "kept": kept})
+    (out / "expected.json").write_text(json.dumps({"logits": logits.tolist(), "cases": cases}))
 
 
 CHAT_PROMPT ="<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n"
@@ -542,6 +613,8 @@ if __name__ == "__main__":
         tiktoken_fixture()
     elif sys.argv[1:2] == ["tekken"]:
         tekken()
+    elif sys.argv[1:2] == ["sampling"]:
+        sampling()
     elif sys.argv[1:2] == ["ministral"] and len(sys.argv) == 3:
         ministral(sys.argv[2])
     elif sys.argv[1:2] == ["rounding"]:

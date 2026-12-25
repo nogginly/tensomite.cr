@@ -478,6 +478,8 @@ sampler = Sampler.new(temperature: 0.8, top_k: 40, seed: 1)
 puts bpe.decode(model.generate(bpe.encode("Once upon a time"), 10, sampler))
 ```
 
+`top_p: 0.9` keeps the fewest tokens that hold 90% of the probability, and `min_p: 0.05` those at least a twentieth as likely as the likeliest. The temperature applies first, then `top_k`, `top_p` and `min_p`, as in `transformers`.
+
 To stream text a token at a time, decode each token's bytes with `bpe.decode_bytes(ids)`, which may end partway through a character, and print only whole characters; `bpe.id?("<|endoftext|>")` gives GPT-2's end-of-text token, 50256, after which the model has finished. `apps/server` does both, serving a model over HTTP.
 
 **Tokenisers in one file.** Newer models publish their tokeniser as a single `tokenizer.json`, which `BPE.from_json` reads. It holds special tokens as well, such as ChatML's `<|im_start|>`, and `encode` gives each one its own id wherever it appears in the text. For text from users, call `encode(text, special: false)`, so that typing `<|im_end|>` cannot end a message early. It reads byte-level BPE tokenisers, GPT-2's kind, with or without SmolLM2's rule that every digit is a token of its own. Anything else, such as a SentencePiece tokeniser or a normaliser, raises rather than encoding wrongly.
@@ -567,7 +569,7 @@ A loaded `Llama` joins the projections that read the same input, queries, keys a
 
 An instruct model expects its chat template, ChatML for SmolLM2, as above, and `stop:` ends a turn at `<|im_end|>`. `GPT2` and `Llama` share their cache, `forward(ids, cache)` and `generate` (`Generative`). `Llama` is a `Module` named as Hugging Face's file is (`model.embed_tokens`, `model.layers.0.self_attn.q_proj`, `model.norm`, and `lm_head` when the head does not share the embeddings). PyTorch stores each `Linear`'s weight as `[outputs, inputs]`, so `Module#load(path, transposed: regex)` loads the matching weights as `[inputs, outputs]`, in the layout the device reads fastest when decoding one token at a time: on `Metal` and `CUDA` a transposed view of the stored layout, on `CPU` and `BLAS` a contiguous copy (`Device#prefers_transposed_weights?`). The bits are the same either way. `to(device)` copies each weight contiguous, so load a model onto the device it will run on rather than moving it there.
 
-**Serving a model.** `Serve::Engine` loads a model with its tokeniser and end tokens, and answers completions and ChatML chats one at a time, yielding whole characters as they are written. An app puts its own interface in front of it, as `apps/server` does with HTTP:
+**Serving a model.** `Serve::Engine` loads a model with its tokeniser and end tokens, and answers completions and chats one at a time, in the model's own chat template, yielding whole characters as they are written. An app puts its own interface in front of it, as `apps/server` does with HTTP:
 
 ```crystal
 require "tensomite/serve"
@@ -594,14 +596,23 @@ Metadata              |Accepted
 `general.architecture`|`llama`, `mistral3`
 `tokenizer.ggml.pre`  |`gpt2`, `default`, `smollm`, `tekken`
 
-**Ministral 3** is a `mistral3` model with the `tekken` pre-tokeniser. `scripts/fetch_ministral_gguf.sh` downloads the 3B Instruct model at Q8_0 (3.7 GB). Its prompts begin with `<s>` and put the user's words between `[INST]` and `[/INST]`:
+**Ministral 3** is a `mistral3` model with the `tekken` pre-tokeniser. `scripts/fetch_ministral_gguf.sh` downloads the 3B Instruct model at Q8_0 (3.7 GB). Its prompts begin with `<s>` and put the user's words between `[INST]` and `[/INST]`, which `Serve::Engine` does for a chat:
 
 ```crystal
 file = GGUF.open("models/ministral-3-3b-instruct-gguf/Ministral-3-3B-Instruct-2512-Q8_0.gguf")
 model, bpe = Llama.load(file, BLAS.default), BPE.from_gguf(file)
 prompt = bpe.encode("<s>[INST]What is the capital of France? Answer in one sentence.[/INST]")
 bpe.decode(model.generate(prompt, 20, stop: [bpe.specials["</s>"]]))   # => "The capital of France is **Paris**.</s>"
+
+require "tensomite/serve"
+engine = Serve::Engine.load("models/ministral-3-3b-instruct-gguf/Ministral-3-3B-Instruct-2512-Q8_0.gguf", device: BLAS.default)
+question = [Serve::Message.new("user", "What is the capital of France?")]
+engine.complete(Serve::Request.new("", max_tokens: 64, temperature: 0.1, messages: question)) { |text| print text }
 ```
+
+A chat without a system message gets the one the model publishes, about 550 tokens long, with today's and yesterday's dates filled in; `engine.system = nil` leaves it out. Mistral recommends a temperature of 0.1 or less for everyday use.
+
+**Chat templates.** `engine.template` is a `Serve::ChatTemplate`: `ChatML` for models such as SmolLM2, or `Mistral`. Each turns messages into token ids in Crystal, checked against the published Jinja template. A model whose template is of neither kind is refused for chats rather than sent a wrong prompt. To run the model yourself, `engine.chat_ids(messages)` gives the prompt, and `engine.template.not_nil!.end_tokens` where to stop.
 
 It reaches 262,144 positions from an original 16,384 through YaRN, which slows the rotary pairs that turn slowest, and by scaling queries past the original context (`RotaryEmbedding::Yarn`). Give `new_cache` the capacity a chat needs, since by default it holds the whole context.
 

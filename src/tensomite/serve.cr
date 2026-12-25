@@ -1,5 +1,6 @@
 require "json"
 require "../tensomite"
+require "./serve/chat_template"
 
 module Tensomite
   # Runs a model for people to write to: completions and chats, streamed as text.
@@ -19,6 +20,9 @@ module Tensomite
     class RequestError < Exception
     end
 
+    # What a model that cannot chat answers.
+    NO_TEMPLATE = "this model has no chat template of a kind known here (#{ChatTemplate::KNOWN}), so it cannot chat"
+
     # One message of a chat: who wrote it (`system`, `user` or `assistant`) and its text.
     record Message, role : String, content : String
 
@@ -31,7 +35,9 @@ module Tensomite
       top_k : Int32 = 0,
       stop : Array(String) = [] of String,
       seed : Int32 = 0,
-      messages : Array(Message)? = nil
+      messages : Array(Message)? = nil,
+      top_p : Float64 = 1.0,
+      min_p : Float64 = 0.0
 
     # A finished completion: its text, the tokens it read and wrote, and why it
     # ended, `"stop"` for the end-of-text token or a stop string and `"length"` for
@@ -69,7 +75,7 @@ module Tensomite
     end
 
     # Runs completions on one GPT-2 or Llama-family model, one request at a time,
-    # and chats in ChatML with a model whose tokeniser has its tokens.
+    # and chats with a model whose template is of a family `ChatTemplate` has.
     #
     # ```
     # engine = Serve::Engine.load("models/gpt2", heads: 12)
@@ -79,17 +85,26 @@ module Tensomite
       # The model's name, as completions report it.
       getter name : String
 
-      # The system message a chat starts with when it has none of its own.
+      # The system message a chat starts with when it has none of its own, by
+      # default the chat template's. `{today}` and `{yesterday}` in it become
+      # the local dates of each request, as `2026-12-26`.
       property system : String?
+
+      # How a chat becomes tokens, or nil for a model that cannot chat.
+      getter template : ChatTemplate?
 
       @end_tokens : Array(Int32)
 
       # Returns an engine running *model*. Generation ends at any of *end_tokens*,
-      # by default whichever of `<|endoftext|>` and `<|im_end|>` the tokeniser has.
-      def initialize(model : M, @tokenizer : BPE, @name : String,
-                     end_tokens : Array(Int32)? = nil, @system : String? = nil) forall M
+      # by default whichever of `<|endoftext|>` and `<|im_end|>` the tokeniser
+      # has, and at the template's own. A completion's prompt starts with
+      # *begin_token*, if any, for a model trained to expect one.
+      def initialize(model : M, @tokenizer : BPE, @name : String, end_tokens : Array(Int32)? = nil, system : String? = nil,
+                     @template : ChatTemplate? = ChatTemplate.for(nil, tokenizer), @begin_token : Int32? = nil) forall M
         @decoder = ModelDecoder(M).new(model).as(Decoder)
-        @end_tokens = end_tokens || ["<|endoftext|>", "<|im_end|>"].compact_map { |token| tokenizer.id?(token) }
+        @system = system || @template.try(&.default_system)
+        ends = end_tokens || ["<|endoftext|>", "<|im_end|>"].compact_map { |token| tokenizer.id?(token) }
+        @end_tokens = ends | (@template.try(&.end_tokens) || [] of Int32)
         @lock = Mutex.new
       end
 
@@ -97,8 +112,8 @@ module Tensomite
       #
       # A directory whose `config.json` has `model_type` `llama` holds a Llama-family
       # model, with `model.safetensors` and `tokenizer.json`; generation also ends
-      # at its `eos_token_id`, and a chat's default system message is the one
-      # `tokenizer_config.json`'s chat template adds, if any. Otherwise it holds a
+      # at its `eos_token_id`, and chats follow its chat template, in
+      # `chat_template.jinja` or `tokenizer_config.json`. Otherwise it holds a
       # GPT-2, with `model.gguf`, as `finetune --quantize` exports one, or else
       # `model.safetensors`; its tokeniser is `tokenizer.json`, with its special
       # tokens, when it has one, and otherwise `vocab.json` and `merges.txt`;
@@ -112,7 +127,7 @@ module Tensomite
           model = Llama.load(dir, device)
           ends = ["<|endoftext|>", "<|im_end|>"].compact_map { |token| tokenizer.id?(token) }
           ends |= Serve.configured_eos(dir)
-          return new(model, tokenizer, name, ends, Serve.default_system(dir))
+          return new(model, tokenizer, name, ends, template: ChatTemplate.for(Serve.chat_template(dir), tokenizer))
         end
         heads ||= Serve.configured_heads(dir) || 12
         weights = %w[model.gguf model.safetensors].map { |file| File.join(dir, file) }.find { |path| File.exists?(path) }
@@ -124,40 +139,40 @@ module Tensomite
       end
 
       # Returns an engine for the Llama-family model in the GGUF file at *path*,
-      # named after the file, with the tokeniser, end token and chat template
-      # its metadata holds.
+      # named after the file, with the tokeniser, begin and end tokens and chat
+      # template its metadata holds.
       def self.load_gguf(path : String, device : Device = CPU.default) : Engine
         file = GGUF.open(path)
         tokenizer = BPE.from_gguf(file)
         ends = ["<|endoftext|>", "<|im_end|>"].compact_map { |token| tokenizer.id?(token) }
         file.metadata["tokenizer.ggml.eos_token_id"]?.try { |eos| ends |= [eos.as_i] }
-        system = file.metadata["tokenizer.chat_template"]?.try { |template| Serve.template_system(template.as_s) }
-        new(Llama.load(file, device), tokenizer, File.basename(path, ".gguf"), ends, system)
+        template = ChatTemplate.for(file.metadata["tokenizer.chat_template"]?.try(&.as_s), tokenizer)
+        starts = file.metadata["tokenizer.ggml.add_bos_token"]?.try(&.raw) == true
+        start = file.metadata["tokenizer.ggml.bos_token_id"]?.try(&.as_i) if starts
+        new(Llama.load(file, device), tokenizer, File.basename(path, ".gguf"), ends, template: template, begin_token: start)
       end
 
-      # Returns true when the tokeniser has ChatML's tokens, so the engine can chat.
+      # Returns true when the model has a chat template the engine knows.
       def chat? : Bool
-        !@tokenizer.id?("<|im_start|>").nil? && !@tokenizer.id?("<|im_end|>").nil?
+        !@template.nil?
       end
 
-      # Returns the token ids of *messages* in ChatML, with the default system
-      # message first when they have none, then the start of the assistant's turn.
-      #
-      # Each message is `<|im_start|>role\ncontent<|im_end|>\n`, its role and
-      # content encoded as plain text, so text that looks like a special token
-      # cannot end a message early.
-      def chat_ids(messages : Array(Message)) : Array(Int32)
-        raise RequestError.new("this model's tokeniser has no ChatML tokens, so it cannot chat") unless chat?
-        raise RequestError.new("`messages` is empty") if messages.empty?
-        start, stop = @tokenizer.specials["<|im_start|>"], @tokenizer.specials["<|im_end|>"]
-        if (system = @system) && messages.first.role != "system"
-          messages = [Message.new("system", system)] + messages
+      # Returns the token ids of *messages* in the model's chat template, with
+      # `#system` first when they do not start with a system message, its dates
+      # those of *now*. Raises `RequestError` for a model that cannot chat, or a
+      # chat its template does not allow.
+      def chat_ids(messages : Array(Message), now : Time = Time.local) : Array(Int32)
+        template = @template || raise RequestError.new(Serve::NO_TEMPLATE)
+        system = @system.try do |text|
+          text.gsub("{today}", now.to_s("%F")).gsub("{yesterday}", now.shift(days: -1).to_s("%F"))
         end
-        newline = @tokenizer.encode("\n", special: false)
-        ids = messages.flat_map do |message|
-          [start] + @tokenizer.encode("#{message.role}\n#{message.content}", special: false) + [stop] + newline
-        end
-        ids + [start] + @tokenizer.encode("assistant\n", special: false)
+        template.ids(messages, system)
+      end
+
+      private def prompt_ids(text : String) : Array(Int32)
+        ids = @tokenizer.encode(text)
+        start = @begin_token
+        start.nil? || ids.empty? || ids.first == start ? ids : [start] + ids
       end
 
       # Runs *request* and returns its completion, yielding its text as it is
@@ -183,14 +198,15 @@ module Tensomite
       # 3. Yields the text not yet yielded, less the tail that could begin a stop
       #    string.
       private def run(request : Request, & : String ->) : Completion
-        prompt = request.messages.try { |messages| chat_ids(messages) } || @tokenizer.encode(request.prompt)
+        prompt = request.messages.try { |messages| chat_ids(messages) } || prompt_ids(request.prompt)
         raise RequestError.new("the prompt is empty") if prompt.empty?
         context = @decoder.context
         if prompt.size >= context
           raise RequestError.new("the prompt's #{prompt.size} tokens leave no room in the context of #{context}")
         end
         limit = Math.min(request.max_tokens, context - prompt.size)
-        sampler = Sampler.new(temperature: request.temperature, top_k: request.top_k, seed: request.seed)
+        sampler = Sampler.new(temperature: request.temperature, top_k: request.top_k, seed: request.seed,
+          top_p: request.top_p, min_p: request.min_p)
         held = request.stop.max_of?(&.size).try { |size| size - 1 } || 0
         forward = @decoder.session(prompt.size + limit)
         logits = forward.call(prompt)
@@ -239,18 +255,13 @@ module Tensomite
       end
     end
 
-    # Returns the system message the chat template in *dir*'s
-    # `tokenizer_config.json` adds to a chat without one, or `nil`.
-    def self.default_system(dir : String) : String?
-      path = File.join(dir, "tokenizer_config.json")
-      return unless File.exists?(path)
-      template = JSON.parse(File.read(path))["chat_template"]?.try(&.as_s?) || return
-      template_system(template)
-    end
-
-    # Returns the system message a chat template adds to a chat without one, or `nil`.
-    def self.template_system(template : String) : String?
-      template.match(/'<\|im_start\|>system\n(.*?)<\|im_end\|>/m).try(&.[1])
+    # Returns the chat template *dir* publishes, the text of its
+    # `chat_template.jinja` or else `chat_template` in its
+    # `tokenizer_config.json`, or nil when it has neither.
+    def self.chat_template(dir : String) : String?
+      file, config = File.join(dir, "chat_template.jinja"), File.join(dir, "tokenizer_config.json")
+      return File.read(file) if File.exists?(file)
+      JSON.parse(File.read(config))["chat_template"]?.try(&.as_s?) if File.exists?(config)
     end
 
     private def self.config(dir : String) : JSON::Any?
