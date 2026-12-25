@@ -585,6 +585,15 @@ bpe = BPE.from_gguf(file)
 file.metadata["llama.attention.head_count_kv"].as_i   # => 3
 ```
 
+The file's metadata names its architecture and how its tokeniser splits text, and both must be ones tensomite implements; anything else raises, rather than load and answer wrongly:
+
+Metadata              |Accepted
+----------------------|----------------------------------------
+`general.architecture`|`llama`, `mistral3`
+`tokenizer.ggml.pre`  |`gpt2`, `default`, `smollm`, `tekken`
+
+Ministral 3 is a `mistral3` model with the `tekken` pre-tokeniser. Its tokeniser loads, but its rotary embeddings are scaled for long contexts (YaRN), which `Llama.load` refuses.
+
 **Quantised tensors.** `DType::Q8_0`, `Q4_0` and `Q4_1` are ggml's block formats. Each run of 32 values along a row is stored as small integers sharing one `F16` scale; `Q4_1` also has an `F16` minimum. That costs 8.5, 4.5 and 5 bits a value, against 32 for `F32`.
 
 ```crystal

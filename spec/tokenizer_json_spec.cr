@@ -72,6 +72,18 @@ describe "BPE.from_json with a tiktoken tokeniser" do
   end
 end
 
+describe "BPE.from_json with Tekken's pre-tokeniser" do
+  dir = "#{__DIR__}/fixtures/tekken"
+  bpe = BPE.from_json("#{dir}/tokenizer.json")
+
+  it "encodes and decodes like Hugging Face's tokenizers" do
+    token_cases("#{dir}/expected.json").each do |example|
+      bpe.encode(example.text).should eq example.ids
+      bpe.decode(example.ids).should eq example.decoded
+    end
+  end
+end
+
 describe "M9: SmolLM2's tokeniser" do
   dir = ENV["TENSOMITE_SMOLLM2_DIR"]? || ""
   if File.exists?("#{dir}/tokenizer.json")

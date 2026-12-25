@@ -8,6 +8,8 @@
     python scripts/make_fixtures.py tiny_gguf           # spec/fixtures/tiny_llama/*.gguf
     python scripts/make_fixtures.py quant               # spec/fixtures/quant/
     python scripts/make_fixtures.py tiktoken            # spec/fixtures/tiktoken/
+    python scripts/make_fixtures.py tekken              # spec/fixtures/tekken/
+    python scripts/make_fixtures.py ministral DIR       # spec/fixtures/ministral/
     python scripts/make_fixtures.py rounding            # spec/fixtures/rounding/
 
 `tokenizer` needs only `tokenizers`: it trains a small byte-level BPE with
@@ -25,6 +27,9 @@ as llama.cpp's converter does, with each head's query and key rows reordered.
 it trains a small BPE with tiktoken's reference trainer and the GPT-4-style
 split pattern autoresearch uses, adds four reserved special tokens, converts
 it with scripts/tiktoken_to_json.py, and records the ids tiktoken gives.
+`tekken` needs only `tokenizers` (0.23 or earlier): it trains a small BPE with Mistral's
+Tekken pre-tokeniser, and records the ids it gives. `ministral` records the
+ids that the tokenizer.json in DIR, Ministral 3's, gives the same texts.
 `rounding` needs `numpy` and `ml_dtypes`, whose float16 and bfloat16 round
 to nearest, ties to even, as PyTorch's do: it records the bits each gives
 for F32 values chosen at ties, subnormals and overflow, and for random bit
@@ -54,7 +59,7 @@ import json
 import pathlib
 import sys
 
-from tokenizers import Tokenizer, models, pre_tokenizers, decoders, trainers
+from tokenizers import Regex, Tokenizer, models, pre_tokenizers, decoders, trainers
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "spec" / "fixtures"
@@ -166,14 +171,13 @@ def gpt2(directory: str):
     write_expected(out, tok, corpus_ids, model, lambda count: [0, count - 1], 64)
 
 
-def write_token_ids(out: pathlib.Path, tok):
-    """Records the ids *tok* gives the corpus and the chat texts, with and
-    without special tokens, and the text each decodes back to."""
-    texts = CORPUS + CHAT
+def write_token_ids(out: pathlib.Path, tok, texts=CORPUS + CHAT):
+    """Records the ids *tok* gives *texts*, special tokens included, and the
+    text each decodes back to."""
     expected = {
         "texts": texts,
         "ids": [tok.encode(text, add_special_tokens=False).ids for text in texts],
-        "decoded": [tok.decode(tok.encode(text).ids, skip_special_tokens=False) for text in texts],
+        "decoded": [tok.decode(tok.encode(text, add_special_tokens=False).ids, skip_special_tokens=False) for text in texts],
     }
     (out / "expected.json").write_text(json.dumps(expected, ensure_ascii=False))
 
@@ -229,6 +233,43 @@ def tiktoken_fixture():
         "decoded": [enc.decode(enc.encode(text, allowed_special="all")) for text in texts],
     }
     (out / "expected.json").write_text(json.dumps(expected, ensure_ascii=False))
+
+
+TEKKEN_PATTERN = r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
+TEKKEN_SPECIALS = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]"]
+# Text that Tekken splits unlike GPT-2: capitals inside words, line breaks after
+# symbols, slashes, and words led by a symbol.
+TEKKEN_TEXTS = [
+    "getElementById parseHTTPResponse HTMLElement iPhone McDonald ÉCOLEécole",
+    "path/to/file.cr\r\n// comment\n\n\n  - item;\n}\n\n",
+    "(word) _name $var #tag @user 'quoted' don't WE'LL",
+    "<s>[INST]What is 12 + 345?[/INST]Four.</s>",
+    "[INST",
+]
+
+
+def tekken():
+    out = FIXTURES / "tekken"
+    out.mkdir(parents=True, exist_ok=True)
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(Regex(TEKKEN_PATTERN), "isolated"),
+        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+    ])
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=440, special_tokens=TEKKEN_SPECIALS, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tok.train_from_iterator(CORPUS + TEKKEN_TEXTS * 2, trainer)
+    tok.save(str(out / "tokenizer.json"))
+    write_token_ids(out, tok, CORPUS + TEKKEN_TEXTS)
+
+
+def ministral(directory: str):
+    tok = Tokenizer.from_file(str(pathlib.Path(directory) / "tokenizer.json"))
+    out = FIXTURES / "ministral"
+    out.mkdir(parents=True, exist_ok=True)
+    write_token_ids(out, tok, CORPUS + TEKKEN_TEXTS)
 
 
 CHAT_PROMPT ="<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n"
@@ -447,6 +488,10 @@ if __name__ == "__main__":
         quant()
     elif sys.argv[1:2] == ["tiktoken"]:
         tiktoken_fixture()
+    elif sys.argv[1:2] == ["tekken"]:
+        tekken()
+    elif sys.argv[1:2] == ["ministral"] and len(sys.argv) == 3:
+        ministral(sys.argv[2])
     elif sys.argv[1:2] == ["rounding"]:
         rounding()
     else:

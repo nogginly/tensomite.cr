@@ -6,6 +6,24 @@ private def logits_fixture : {Array(Int32), Array(Array(Float32))}
   {json["prompt_ids"].as_a.map(&.as_i), json["logits"].as_a.map(&.as_a.map(&.as_f.to_f32))}
 end
 
+# Writes a copy of the GGUF file at *path* with *metadata* in place of its own,
+# and yields it opened.
+private def with_metadata(path : String, metadata : Hash(String, JSON::Any), &)
+  source = GGUF.open(path)
+  copy = File.tempname("tensomite", ".gguf")
+  GGUF.write(copy, source.names.to_h { |name| {name, source[name]} }, metadata)
+  yield GGUF.open(copy)
+ensure
+  File.delete?(copy) if copy
+end
+
+# Returns *metadata*, a Llama's, as a Ministral 3's: the same values under
+# `mistral3`'s keys.
+private def as_mistral3(metadata : Hash(String, JSON::Any)) : Hash(String, JSON::Any)
+  metadata.transform_keys(&.sub(/^llama\./, "mistral3."))
+    .merge({"general.architecture" => JSON::Any.new("mistral3")})
+end
+
 describe GGUF do
   dir = "#{__DIR__}/fixtures/tiny_llama"
   file = GGUF.open("#{dir}/model.gguf")
@@ -46,6 +64,36 @@ describe "BPE.from_gguf" do
       from_gguf.encode(text.as_s).should eq from_json.encode(text.as_s)
     end
   end
+
+  it "encodes with Tekken's pattern when the file names it" do
+    dir = "#{__DIR__}/fixtures/tekken"
+    json = JSON.parse(File.read("#{dir}/tokenizer.json"))
+    specials = json["added_tokens"].as_a.map(&.["id"].as_i)
+    vocab = json["model"]["vocab"].as_h.transform_values(&.as_i).to_a.sort_by!(&.last)
+    any = ->(values : Array(String)) { JSON::Any.new(values.map { |value| JSON::Any.new(value) }) }
+    metadata = {
+      "tokenizer.ggml.model"      => JSON::Any.new("gpt2"),
+      "tokenizer.ggml.pre"        => JSON::Any.new("tekken"),
+      "tokenizer.ggml.tokens"     => any.call(vocab.map(&.first)),
+      "tokenizer.ggml.token_type" => JSON::Any.new(vocab.map { |_, id| JSON::Any.new(id.in?(specials) ? 3_i64 : 1_i64) }),
+      "tokenizer.ggml.merges"     => any.call(json["model"]["merges"].as_a.map(&.as_a.join(' ', &.as_s))),
+    }
+    expected = JSON.parse(File.read("#{dir}/expected.json"))
+    with_metadata("#{__DIR__}/fixtures/quant/blocks.gguf", metadata) do |file|
+      bpe = BPE.from_gguf(file)
+      expected["texts"].as_a.zip(expected["ids"].as_a) do |text, ids|
+        bpe.encode(text.as_s).should eq ids.as_a.map(&.as_i)
+      end
+    end
+  end
+
+  it "rejects a pre-tokeniser it does not know" do
+    path = "#{__DIR__}/fixtures/tiny_llama/model.gguf"
+    metadata = GGUF.open(path).metadata.merge({"tokenizer.ggml.pre" => JSON::Any.new("qwen2")})
+    with_metadata(path, metadata) do |file|
+      expect_raises(Error, /pre-tokeniser qwen2 is not supported/) { BPE.from_gguf(file) }
+    end
+  end
 end
 
 describe "Llama from GGUF" do
@@ -69,6 +117,27 @@ describe "Llama from GGUF" do
     width = model.config.vocab
     error = reference.each_with_index.max_of { |row, i| row.each_with_index.max_of { |value, j| (logits[i * width + j] - value).abs } }
     error.should be < 2e-2
+  end
+
+  it "reads a mistral3 file by that architecture's keys" do
+    path = "#{dir}/model.gguf"
+    with_metadata(path, as_mistral3(GGUF.open(path).metadata)) do |file|
+      from_mistral3, from_llama = Llama.load(file), Llama.load(path)
+      from_mistral3.config.should eq from_llama.config
+      expected = from_llama.forward(prompt, from_llama.new_cache).to_a(Float32)
+      from_mistral3.forward(prompt, from_mistral3.new_cache).to_a(Float32).should eq expected
+    end
+  end
+
+  it "rejects scaled rotary embeddings and other architectures" do
+    path = "#{dir}/model.gguf"
+    metadata = as_mistral3(GGUF.open(path).metadata)
+    with_metadata(path, metadata.merge({"mistral3.rope.scaling.type" => JSON::Any.new("yarn")})) do |file|
+      expect_raises(Error, /rope scaling yarn is not supported/) { Llama.load(file) }
+    end
+    with_metadata(path, metadata.merge({"general.architecture" => JSON::Any.new("qwen3")})) do |file|
+      expect_raises(Error, /holds a qwen3 model/) { Llama.load(file) }
+    end
   end
 end
 
@@ -97,5 +166,27 @@ describe "M10: SmolLM2-135M-Instruct from GGUF" do
     end
   else
     pending "needs TENSOMITE_SMOLLM2_GGUF, an F16 GGUF of SmolLM2-135M-Instruct (see scripts/fetch_smollm2_gguf.sh)"
+  end
+end
+
+describe "M15: Ministral 3 from GGUF" do
+  path = ENV["TENSOMITE_MINISTRAL_GGUF"]? || ""
+  if File.exists?(path)
+    file = GGUF.open(path)
+
+    it "tokenises as Hugging Face's tokenizers and Mistral's own do" do
+      expected = JSON.parse(File.read("#{__DIR__}/fixtures/ministral/expected.json"))
+      bpe = BPE.from_gguf(file)
+      expected["texts"].as_a.zip(expected["ids"].as_a) do |text, ids|
+        bpe.encode(text.as_s).should eq ids.as_a.map(&.as_i)
+      end
+    end
+
+    it "holds every tensor the model needs and no others" do
+      blocks = (0...26).flat_map { |i| Llama::GGUF_BLOCK.values.map { |name| "blk.#{i}.#{name}" } }
+      file.names.to_set.should eq (blocks + ["token_embd.weight", "output_norm.weight"]).to_set
+    end
+  else
+    pending "needs TENSOMITE_MINISTRAL_GGUF, Ministral 3 3B's Q8_0 GGUF (see scripts/fetch_ministral_gguf.sh)"
   end
 end
