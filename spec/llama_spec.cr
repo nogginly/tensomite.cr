@@ -32,6 +32,67 @@ private def decode_one_by_one(model : Llama, ids : Array(Int32)) : Array(Float32
   ids.flat_map { |id| model.forward([id], cache).to_a(Float32) }
 end
 
+# Returns the tiny Ministral with its configuration as the block changes it.
+private def tiny_ministral(&) : Llama
+  dir = "#{__DIR__}/fixtures/tiny_ministral"
+  config = yield Llama::Config.from_json(File.read("#{dir}/config.json"))
+  Llama.new(config, Builder.new).load("#{dir}/model.safetensors", transposed: Llama::TRANSPOSED)
+end
+
+describe "Llama on the tiny Ministral 3 reference model" do
+  dir = "#{__DIR__}/fixtures/tiny_ministral"
+  expected = LlamaExpected.read("#{dir}/logits.json")
+
+  it "reads YaRN and query scaling from config.json" do
+    Llama.load(dir).config.rope_scaling.should eq RotaryEmbedding::Yarn.new(8.0, 16, query_beta: 0.1)
+  end
+
+  it "departs from the reference without YaRN, or without query scaling" do
+    plain = tiny_ministral(&.copy_with(rope_scaling: nil))
+    expected.error(plain.forward(expected.prompt_ids, plain.new_cache)).should be > 1e-2
+    unscaled = tiny_ministral(&.copy_with(rope_scaling: RotaryEmbedding::Yarn.new(8.0, 16)))
+    expected.error(unscaled.forward(expected.prompt_ids, unscaled.new_cache)).should be > 1e-2
+  end
+
+  (DEVICES + GPUS).each do |device|
+    describe "on #{device.class}" do
+      model = Llama.load(dir, device)
+
+      it "matches the reference logits within 1e-4, past the original context" do
+        expected.error(model.forward(expected.prompt_ids, model.new_cache)).should be < 1e-4
+      end
+
+      it "decodes greedily like the reference" do
+        model.generate(expected.prompt_ids, expected.greedy.size).should eq expected.greedy
+      end
+
+      it "scales queries in BF16 as in F32, within its precision" do
+        half = Llama.load(dir, device, dtype: DType::BF16)
+        expected.error(half.forward(expected.prompt_ids, half.new_cache)).should be < 0.5
+      end
+
+      it "gives packed rows on both sides of the original context their own logits" do
+        ids = expected.prompt_ids
+        rows = [ids.first(10), ids, ids.first(17)]
+        alone = rows.flat_map { |row| model.forward(row, model.new_cache).to_a(Float32) }
+        packed = model.forward(rows, model.new_batch_cache(3)).to_a(Float32)
+        if device.shape_invariant?
+          packed.should eq alone
+        else
+          packed.zip(alone) { |got, want| got.should be_close(want, 1e-4 * Math.max(1f32, want.abs)) }
+        end
+      end
+
+      if device.shape_invariant?
+        it "gives bit-identical logits in prefill and in one-by-one decode" do
+          prefill = model.forward(expected.prompt_ids, model.new_cache).to_a(Float32)
+          decode_one_by_one(model, expected.prompt_ids).should eq prefill
+        end
+      end
+    end
+  end
+end
+
 describe "Llama on the tiny reference model" do
   dir = "#{__DIR__}/fixtures/tiny_llama"
   expected = LlamaExpected.read("#{dir}/logits.json")

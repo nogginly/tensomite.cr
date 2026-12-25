@@ -129,11 +129,34 @@ describe "Llama from GGUF" do
     end
   end
 
-  it "rejects scaled rotary embeddings and other architectures" do
+  it "reads YaRN and query scaling" do
+    path = "#{dir}/model.gguf"
+    yarn = {
+      "mistral3.rope.scaling.type"                    => JSON::Any.new("yarn"),
+      "mistral3.rope.scaling.factor"                  => JSON::Any.new(16.0),
+      "mistral3.rope.scaling.original_context_length" => JSON::Any.new(16384_i64),
+      "mistral3.rope.scaling.yarn_log_multiplier"     => JSON::Any.new(1.0),
+      "mistral3.attention.temperature_scale"          => JSON::Any.new(0.1),
+    }
+    metadata = as_mistral3(GGUF.open(path).metadata).merge(yarn)
+    with_metadata(path, metadata) do |file|
+      Llama.config(file).rope_scaling.should eq RotaryEmbedding::Yarn.new(16.0, 16384, query_beta: 0.1)
+    end
+    metadata.delete("mistral3.rope.scaling.yarn_log_multiplier")
+    with_metadata(path, metadata) do |file|
+      scaling = Llama.config(file).rope_scaling || raise "no scaling"
+      scaling.amplitude.should be_close(1.2772588722239781, 1e-12)
+    end
+  end
+
+  it "rejects other rotary scalings, query scaling alone, and other architectures" do
     path = "#{dir}/model.gguf"
     metadata = as_mistral3(GGUF.open(path).metadata)
-    with_metadata(path, metadata.merge({"mistral3.rope.scaling.type" => JSON::Any.new("yarn")})) do |file|
-      expect_raises(Error, /rope scaling yarn is not supported/) { Llama.load(file) }
+    with_metadata(path, metadata.merge({"mistral3.rope.scaling.type" => JSON::Any.new("linear")})) do |file|
+      expect_raises(Error, /rope scaling linear is not supported/) { Llama.load(file) }
+    end
+    with_metadata(path, metadata.merge({"mistral3.attention.temperature_scale" => JSON::Any.new(0.1)})) do |file|
+      expect_raises(Error, /query scaling without YaRN/) { Llama.load(file) }
     end
     with_metadata(path, metadata.merge({"general.architecture" => JSON::Any.new("qwen3")})) do |file|
       expect_raises(Error, /holds a qwen3 model/) { Llama.load(file) }
@@ -185,6 +208,13 @@ describe "M15: Ministral 3 from GGUF" do
     it "holds every tensor the model needs and no others" do
       blocks = (0...26).flat_map { |i| Llama::GGUF_BLOCK.values.map { |name| "blk.#{i}.#{name}" } }
       file.names.to_set.should eq (blocks + ["token_embd.weight", "output_norm.weight"]).to_set
+    end
+
+    it "answers greedily as llama.cpp does" do
+      model, bpe = Llama.load(file, BLAS.default), BPE.from_gguf(file)
+      prompt = bpe.encode("<s>[INST]What is the capital of France? Answer in one sentence.[/INST]")
+      answer = model.generate(prompt, 20, stop: [bpe.specials["</s>"]])
+      bpe.decode(answer).should eq "The capital of France is **Paris**.</s>"
     end
   else
     pending "needs TENSOMITE_MINISTRAL_GGUF, Ministral 3 3B's Q8_0 GGUF (see scripts/fetch_ministral_gguf.sh)"

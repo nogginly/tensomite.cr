@@ -298,7 +298,7 @@ Built-in module                                    |Parameters                  
 `SwiGLU.new(width, hidden)`                        |`gate_proj`, `up_proj`, `down_proj` (`Linear`s without biases)   |Llama's MLP, `down_proj(gate_proj(x).swiglu(up_proj(x)))`                                                                                                                                                                                                                                                                                                                                                                                                                 
 `GroupedQueryAttention.new(width, heads, kv_heads)`|`q_proj`, `k_proj`, `v_proj`, `o_proj` (`Linear`s without biases)|`call(x, mask, rope)`, or `call(x, mask, rope, cache)`, with a mask or a band: Llama's attention, in which each key and value head serves `heads / kv_heads` query heads, with queries and keys rotated by a `RotaryEmbedding`; its cache holds `kv_heads` heads                                                                                                                                                                                                          
 
-A `RotaryEmbedding.new(head_width, context, theta)` has no parameters: it holds the cosines and sines of every position, and `rope.call(x, start)` rotates `[..., length, head_width]` rows as positions `start` onwards.
+A `RotaryEmbedding.new(head_width, context, theta)` has no parameters: it holds the cosines and sines of the positions used so far, up to `context`, and `rope.call(x, start)` rotates `[..., length, head_width]` rows as positions `start` onwards. A `RotaryEmbedding::Yarn` given as `scaling:` stretches a model past the context it was trained on.
 
 `Linear` draws its weight uniformly from ±1/√inputs, and `Embedding` from a normal distribution with standard deviation 0.02. Either takes `init:` to change that: `Init.uniform(bound)`, `Init.normal(std)` or `Init.constant(value)`.
 
@@ -592,7 +592,21 @@ Metadata              |Accepted
 `general.architecture`|`llama`, `mistral3`
 `tokenizer.ggml.pre`  |`gpt2`, `default`, `smollm`, `tekken`
 
-Ministral 3 is a `mistral3` model with the `tekken` pre-tokeniser. Its tokeniser loads, but its rotary embeddings are scaled for long contexts (YaRN), which `Llama.load` refuses.
+**Ministral 3** is a `mistral3` model with the `tekken` pre-tokeniser. `scripts/fetch_ministral_gguf.sh` downloads the 3B Instruct model at Q8_0 (3.7 GB). Its prompts begin with `<s>` and put the user's words between `[INST]` and `[/INST]`:
+
+```crystal
+file = GGUF.open("models/ministral-3-3b-instruct-gguf/Ministral-3-3B-Instruct-2512-Q8_0.gguf")
+model, bpe = Llama.load(file, BLAS.default), BPE.from_gguf(file)
+prompt = bpe.encode("<s>[INST]What is the capital of France? Answer in one sentence.[/INST]")
+bpe.decode(model.generate(prompt, 20, stop: [bpe.specials["</s>"]]))   # => "The capital of France is **Paris**.</s>"
+```
+
+It reaches 262,144 positions from an original 16,384 through YaRN, which slows the rotary pairs that turn slowest, and by scaling queries past the original context (`RotaryEmbedding::Yarn`). Give `new_cache` the capacity a chat needs, since by default it holds the whole context. A long prompt run in one `forward_last` takes memory that grows with the square of its length, so run it a few hundred tokens at a time:
+
+```crystal
+cache = model.new_cache(prompt.size + 500)
+prompt.each_slice(512) { |part| model.forward_last(part, cache) }
+```
 
 **Quantised tensors.** `DType::Q8_0`, `Q4_0` and `Q4_1` are ggml's block formats. Each run of 32 values along a row is stored as small integers sharing one `F16` scale; `Q4_1` also has an `F16` minimum. That costs 8.5, 4.5 and 5 bits a value, against 32 for `F32`.
 

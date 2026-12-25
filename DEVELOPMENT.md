@@ -126,6 +126,7 @@ Fixture     |Contents                                                           
 `gpt2/`     |`expected.json` only; the weights are downloaded, not committed                                                   |GPT-2 small from Hugging Face
 `tiktoken/` |a small tiktoken BPE with the GPT-4-style split pattern, converted to `tokenizer.json`, and the ids tiktoken gives|`tiktoken` and `tokenizers`  
 `tekken/`   |a small BPE with Mistral's Tekken pre-tokeniser, and the ids Hugging Face's `tokenizers` gives                    |`tokenizers`, 0.23 or earlier
+`tiny_ministral/`|a random 2-layer Ministral 3 whose prompt passes its original context of 16 twice, its logits, and YaRN's frequencies and query scales for the 3B model|`torch` and `transformers`
 `ministral/`|`expected.json` only: the ids Ministral 3's own tokeniser gives                                                   |its `tokenizer.json`          
 
 `expected.json` holds a Unicode tokeniser corpus and its ids, a prompt and its ids, reference logits, and the greedy continuation. The tiny tokeniser's ids are checked against both Hugging Face's Rust tokeniser and transformers' Python port of GPT-2's original one before they are written.

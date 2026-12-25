@@ -5,6 +5,7 @@
     python scripts/make_fixtures.py tokenizer           # spec/fixtures/tokenizer/
     python scripts/make_fixtures.py smollm2 SMOLLM2_DIR # spec/fixtures/smollm2/
     python scripts/make_fixtures.py tiny_llama          # spec/fixtures/tiny_llama/
+    python scripts/make_fixtures.py tiny_ministral      # spec/fixtures/tiny_ministral/
     python scripts/make_fixtures.py tiny_gguf           # spec/fixtures/tiny_llama/*.gguf
     python scripts/make_fixtures.py quant               # spec/fixtures/quant/
     python scripts/make_fixtures.py tiktoken            # spec/fixtures/tiktoken/
@@ -36,6 +37,10 @@ for F32 values chosen at ties, subnormals and overflow, and for random bit
 patterns.
 `tiny_llama` builds a randomly initialised 2-layer Llama, with grouped queries
 and an untied head, over `tokenizer`'s vocabulary, and records its logits.
+`tiny_ministral` does the same for Ministral 3, tied, with YaRN and query
+scaling from an original context of 16 positions, which its prompt passes
+twice; `yarn.json` holds the frequencies and query scales of Ministral 3 3B's
+own parameters.
 
 `tiny` needs only PyPI packages (torch, transformers, tokenizers, safetensors):
 it trains a small byte-level BPE vocabulary and builds a randomly initialised
@@ -335,6 +340,51 @@ def tiny_llama():
     write_llama_logits(out, tok, model, CHAT_PROMPT, lambda count: list(range(count)), 20, 2)
 
 
+MINISTRAL_ROPE = {
+    "rope_type": "yarn", "rope_theta": 1000000.0, "factor": 16.0, "original_max_position_embeddings": 16384,
+    "beta_fast": 32.0, "beta_slow": 1.0, "mscale": 1.0, "mscale_all_dim": 1.0, "llama_4_scaling_beta": 0.1,
+}
+
+
+def tiny_ministral():
+    import torch
+    from transformers import Ministral3Config, Ministral3ForCausalLM
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+    from transformers.models.ministral3.modeling_ministral3 import get_llama_4_attn_scale
+
+    def frequencies(rope, head_dim):
+        config = Ministral3Config(head_dim=head_dim, max_position_embeddings=262144, rope_parameters=rope)
+        inv_freq, amplitude = ROPE_INIT_FUNCTIONS["yarn"](config)
+        return {"rope_parameters": rope, "head_dim": head_dim, "frequencies": inv_freq.tolist(), "amplitude": amplitude}
+
+    out = FIXTURES / "tiny_ministral"
+    out.mkdir(parents=True, exist_ok=True)
+    tok = Tokenizer.from_file(str(FIXTURES / "tokenizer" / "tokenizer.json"))
+    torch.manual_seed(0)
+    config = Ministral3Config(
+        vocab_size=tok.get_vocab_size(), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32, max_position_embeddings=128,
+        rope_parameters={**MINISTRAL_ROPE, "rope_theta": 100.0, "factor": 8.0, "original_max_position_embeddings": 16},
+        rms_norm_eps=1e-5, tie_word_embeddings=True, initializer_range=0.3,
+        bos_token_id=1, eos_token_id=2, pad_token_id=2,
+    )
+    model = Ministral3ForCausalLM(config).eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("norm.weight"):
+                param.uniform_(0.5, 1.5)
+    model.save_pretrained(str(out), safe_serialization=True)
+    (out / "generation_config.json").unlink(missing_ok=True)
+    write_llama_logits(out, tok, model, CHAT_PROMPT, lambda count: list(range(count)), 40, 2)
+    positions = [0, 16383, 16384, 32767, 32768, 100000, 262143]
+    plain = {key: value for key, value in MINISTRAL_ROPE.items() if not key.startswith("mscale")}
+    (out / "yarn.json").write_text(json.dumps({
+        "cases": [frequencies(MINISTRAL_ROPE, 128), frequencies({**plain, "factor": 4.0, "rope_theta": 10000.0}, 64)],
+        "positions": positions,
+        "query_scales": get_llama_4_attn_scale(torch.tensor([positions]), 0.1, 16384).flatten().tolist(),
+    }))
+
+
 def gguf_permute(weights, heads: int):
     """Reorders each head's rows so that rotary pairs are adjacent, as
     llama.cpp's convert_hf_to_gguf.py does to q_proj and k_proj."""
@@ -482,6 +532,8 @@ if __name__ == "__main__":
         smollm2(sys.argv[2])
     elif sys.argv[1:2] == ["tiny_llama"]:
         tiny_llama()
+    elif sys.argv[1:2] == ["tiny_ministral"]:
+        tiny_ministral()
     elif sys.argv[1:2] == ["tiny_gguf"]:
         tiny_gguf()
     elif sys.argv[1:2] == ["quant"]:
