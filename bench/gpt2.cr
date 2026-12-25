@@ -6,6 +6,7 @@
 #
 # Speed depends only on the model's shapes, so any weights of GPT-2 small's shapes
 # give the same numbers as the real ones.
+require "../src/tensomite"
 require "../src/tensomite/blas"
 {% if flag?(:darwin) && flag?(:aarch64) %}
   require "../src/tensomite/metal"

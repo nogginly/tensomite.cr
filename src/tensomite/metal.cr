@@ -1,4 +1,4 @@
-require "../tensomite"
+require "./core"
 
 {% unless flag?(:darwin) && flag?(:aarch64) %}
   {% raise "tensomite/metal needs macOS on Apple Silicon" %}

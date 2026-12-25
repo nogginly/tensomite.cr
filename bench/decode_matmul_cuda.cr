@@ -7,6 +7,7 @@
 # Each product cycles through at least SPAN bytes of weights, so that they come
 # from memory rather than the GPU's cache. Each cell is µs per product and GB/s
 # of weights read.
+require "../src/tensomite"
 require "../src/tensomite/cuda"
 
 include Tensomite

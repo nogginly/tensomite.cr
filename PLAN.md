@@ -169,7 +169,7 @@ Met (25 Oct 2026, the Linux container and the M5 Pro):
     - Part 3, Gemma 4 12B: layers that alternate windowed and full attention, each with its own head width, key and value heads and rotary settings, and caches that drop what a window no longer sees; norms after the attention and the MLP; GELU gating; soft-capped logits; Gemma's tokeniser; `Q6_K`, which its published `Q4_0` file uses for one tensor, the embeddings.
     - Part 4, Muse Glimmer 1.5 30B: attention gated by a sigmoid, scaled query and key norms, layers without rotary embeddings, and `Q4_K`, the format of its published GGUF.
     - Exit: each model's greedy continuation matches the reference implementation's on fixed prompts, on the CPU and on one GPU; each chats through the OpenAI-style API with its own template; and decode speed is recorded beside llama.cpp's.
-    - The serving engine moves into the shard as `tensomite/serve`, beside a `tensomite/core` without the AI layers (Q-GY).
+    - Done: the serving engine is in the shard as `tensomite/serve`, beside a `tensomite/core` without the AI layers (Q-GY).
     - Chat templates are written in Crystal, one per model family, and checked against the published ones' text (Q-GZ).
     - Open until part 4 is done: whether mixture-of-experts models follow, starting with Inkling 2 Mini (Q-HA).
 

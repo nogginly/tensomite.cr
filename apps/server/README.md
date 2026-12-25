@@ -31,7 +31,7 @@ flowchart LR
     style dec stroke:#1971c2,stroke-width:3px
 ```
 
-`Server::Engine` holds the model and tokeniser and runs one request at a time; `Server::Handler` turns HTTP requests into engine calls; `server.cr` parses the command line. `generate` calls the engine directly, without HTTP.
+`Tensomite::Serve::Engine`, from the library (`require "tensomite/serve"`), holds the model and tokeniser and runs one request at a time; `Server::Handler` turns HTTP requests into engine calls; `server.cr` parses the command line. `generate` calls the engine directly, without HTTP.
 
 ## HTTP API
 

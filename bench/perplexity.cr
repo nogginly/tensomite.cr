@@ -25,6 +25,7 @@
 #     crystal run --release bench/perplexity.cr -- --model models/gpt2 --quantize Q4_0 --reference models/gpt2
 require "json"
 require "option_parser"
+require "../src/tensomite"
 require "../src/tensomite/blas"
 {% if flag?(:darwin) && flag?(:aarch64) %}
   require "../src/tensomite/metal"

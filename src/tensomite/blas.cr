@@ -1,4 +1,4 @@
-require "../tensomite"
+require "./core"
 
 # Opt-in BLAS support: `require "tensomite/blas"` links Accelerate on macOS and
 # OpenBLAS elsewhere, and adds the `Tensomite::BLAS` device.

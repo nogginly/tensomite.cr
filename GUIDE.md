@@ -23,6 +23,16 @@ include Tensomite
 
 `include Tensomite` lets you write `Tensor` rather than `Tensomite::Tensor`. The faster devices are opt-in (see "Devices" below).
 
+**What to require.** One shard, with a door for each use:
+
+Require          |What it brings                                                                                         
+-----------------|-------------------------------------------------------------------------------------------------------
+`tensomite/core` |tensors, gradients, custom kernels and the built-in devices, for numerical work without neural networks
+`tensomite`      |the core, plus modules, optimisers, model files, tokenisers, GPT-2 and Llama                           
+`tensomite/serve`|all of `tensomite`, plus `Serve::Engine`, which answers completions and chats with a model             
+
+`tensomite/blas`, `tensomite/metal` and `tensomite/cuda` each add a device to the core, and nothing else: a program that uses models requires `tensomite` too.
+
 **Which build.** `--release` optimises the whole program as one module, so every change rebuilds all of it: about 9 s on an M5 Pro and 18 s on a GB10 for a GPT-2 training program. `-O3` without `--release` optimises each type on its own and rebuilds only what changed, in about 2 s, but cannot inline across types, so host code runs slower: about three times on `BLAS`, 1.7 times on `CPU`. On `Metal` and `CUDA` the host only builds and launches the graph, and a GPT-2 training step is within 1 ms either way. So for a loop that edits and reruns a program on a GPU, build with `-O3`; for anything that computes on the host, and for runs you measure, with `--release`.
 
 ```sh
@@ -554,6 +564,17 @@ puts bpe.decode(model.generate(prompt, 64, stop: [bpe.specials["<|im_end|>"]]))
 A loaded `Llama` joins the projections that read the same input, queries, keys and values, and the MLP's gate and up, into one product each (`Linear.merge`), which halves the dispatches of a decoded token's products without changing its logits.
 
 An instruct model expects its chat template, ChatML for SmolLM2, as above, and `stop:` ends a turn at `<|im_end|>`. `GPT2` and `Llama` share their cache, `forward(ids, cache)` and `generate` (`Generative`). `Llama` is a `Module` named as Hugging Face's file is (`model.embed_tokens`, `model.layers.0.self_attn.q_proj`, `model.norm`, and `lm_head` when the head does not share the embeddings). PyTorch stores each `Linear`'s weight as `[outputs, inputs]`, so `Module#load(path, transposed: regex)` loads the matching weights as `[inputs, outputs]`, in the layout the device reads fastest when decoding one token at a time: on `Metal` and `CUDA` a transposed view of the stored layout, on `CPU` and `BLAS` a contiguous copy (`Device#prefers_transposed_weights?`). The bits are the same either way. `to(device)` copies each weight contiguous, so load a model onto the device it will run on rather than moving it there.
+
+**Serving a model.** `Serve::Engine` loads a model with its tokeniser and end tokens, and answers completions and ChatML chats one at a time, yielding whole characters as they are written. An app puts its own interface in front of it, as `apps/server` does with HTTP:
+
+```crystal
+require "tensomite/serve"
+
+engine = Serve::Engine.load("models/smollm2-135m-instruct")
+question = [Serve::Message.new("user", "What is a tensor?")]
+completion = engine.complete(Serve::Request.new("", max_tokens: 64, messages: question)) { |text| print text }
+completion.finish_reason # => "stop" or "length"
+```
 
 **GGUF files.** llama.cpp's format holds a model's weights, configuration, tokeniser and chat template in one file. `Llama.load` reads one when the path ends in `.gguf`, and `BPE.from_gguf` reads its tokeniser. `scripts/fetch_smollm2_gguf.sh` downloads SmolLM2-135M-Instruct at F16, Q8_0 and Q4_0. F32, F16 and BF16 tensors load in the dtype asked for, `F32` by default, and quantised tensors in their block formats (below), which `Llama` runs as they are.
 

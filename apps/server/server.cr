@@ -73,7 +73,7 @@ end
 
 device = devices[device_name]?.try(&.call) || abort "unknown device #{device_name}; this build has #{devices.keys.join(", ")}"
 engine = begin
-  Server::Engine.load(model_dir, heads, device)
+  Tensomite::Serve::Engine.load(model_dir, heads, device)
 rescue ex : Tensomite::Error | File::Error
   abort "cannot load #{model_dir}: #{ex.message}"
 end
@@ -81,32 +81,32 @@ engine.system = system if system
 
 if chat
   abort "#{engine.name}'s tokeniser has no ChatML tokens, so it cannot chat" unless engine.chat?
-  messages = [] of Server::Message
+  messages = [] of Tensomite::Serve::Message
   loop do
     print "> "
     break unless line = gets
     next if line.blank?
-    messages << Server::Message.new("user", line)
-    request = Server::Request.new("", max_tokens, temperature, top_k, stops, seed, messages)
+    messages << Tensomite::Serve::Message.new("user", line)
+    request = Tensomite::Serve::Request.new("", max_tokens, temperature, top_k, stops, seed, messages)
     completion = begin
       engine.complete(request) { |piece| print piece; STDOUT.flush }
-    rescue ex : Server::RequestError
+    rescue ex : Tensomite::Serve::RequestError
       STDERR.puts ex.message
       messages.pop
       next
     end
     puts
-    messages << Server::Message.new("assistant", completion.text)
+    messages << Tensomite::Serve::Message.new("assistant", completion.text)
   end
 elsif generate
   text = prompt
   abort "generate needs a PROMPT" unless text
   print text
   start = Time.instant
-  request = Server::Request.new(text, max_tokens, temperature, top_k, stops, seed)
+  request = Tensomite::Serve::Request.new(text, max_tokens, temperature, top_k, stops, seed)
   completion = begin
     engine.complete(request) { |piece| print piece; STDOUT.flush }
-  rescue ex : Server::RequestError
+  rescue ex : Tensomite::Serve::RequestError
     abort "\n#{ex.message}"
   end
   seconds = (Time.instant - start).total_seconds

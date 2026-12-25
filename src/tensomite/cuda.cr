@@ -1,4 +1,4 @@
-require "../tensomite"
+require "./core"
 
 {% unless flag?(:cuda) %}
   {% raise "tensomite/cuda needs -Dcuda, and the CUDA driver and NVRTC to link against" %}

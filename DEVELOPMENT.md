@@ -17,17 +17,18 @@ A guide for maintaining tensomite, fixing bugs and adding features. `DESIGN.md` 
 
 ## Everyday commands
 
-Task                  |Command                                                          |With `ops`                                              
-----------------------|-----------------------------------------------------------------|--------------------------------------------------------
-Run specs             |`crystal spec`                                                   |`ops test_specs`                                        
-Run the apps' specs   |`crystal spec apps/server/spec apps/finetune/spec`               |`ops test_apps`                                         
-Lint                  |`bin/ameba src/ spec/ bench/ examples/ apps/ skills/`            |`ops lint` (all but `bench/`)                           
-Check formatting      |`crystal tool format --check src spec bench examples apps skills`|                                                        
-Fix formatting        |`crystal tool format src spec bench examples apps skills`        |                                                        
-Build the apps        |`shards build --release`, into `bin/`                            |`ops br` into `bin/release/`, `ops bd` into `bin/debug/`
-Build for this CPU    |`shards build --release --mcpu=native`, into `bin/`              |`ops bn` into `bin/native/`                             
-Run the server app    |`bin/release/server …`                                           |`ops run-server …` builds, then runs it                 
-Everything before a PR|all of the above but building                                    |`ops test` (specs, apps' specs and lint)                
+Task                                         |Command                                                          |With `ops`                                              
+---------------------------------------------|-----------------------------------------------------------------|--------------------------------------------------------
+Run specs                                    |`crystal spec`                                                   |`ops test_specs`                                        
+Run the core's specs with nothing else loaded|`scripts/spec_core.sh`                                           |`ops test_core`                                         
+Run the apps' specs                          |`crystal spec apps/server/spec apps/finetune/spec`               |`ops test_apps`                                         
+Lint                                         |`bin/ameba src/ spec/ bench/ examples/ apps/ skills/`            |`ops lint` (all but `bench/`)                           
+Check formatting                             |`crystal tool format --check src spec bench examples apps skills`|                                                        
+Fix formatting                               |`crystal tool format src spec bench examples apps skills`        |                                                        
+Build the apps                               |`shards build --release`, into `bin/`                            |`ops br` into `bin/release/`, `ops bd` into `bin/debug/`
+Build for this CPU                           |`shards build --release --mcpu=native`, into `bin/`              |`ops bn` into `bin/native/`                             
+Run the server app                           |`bin/release/server …`                                           |`ops run-server …` builds, then runs it                 
+Everything before a PR                       |all of the above but building                                    |`ops test` (specs, the core's alone, apps' and lint)    
 
 All three must be clean before a PR.
 
@@ -53,14 +54,15 @@ crystal build --release examples/shakespeare.cr -o shakespeare
 
 `.github/workflows/ci.yml` runs on every push to `main` and on every pull request, whatever its base, so stacked PRs are checked too. It runs on Linux, with OpenBLAS installed, and on macOS, with Accelerate:
 
-Step                                         |Linux|macOS
----------------------------------------------|-----|-----
-`crystal spec --release`, and the apps' specs|yes  |yes  
-Type-check `bench/`, `examples/`             |yes  |yes  
-Cross-compile the Metal path                 |yes  |     
-CUDA specs on the host stub                  |yes  |     
-Formatting check                             |yes  |     
-`bin/ameba src/ spec/ bench/ examples/`      |yes  |     
+Step                                           |Linux|macOS
+-----------------------------------------------|-----|-----
+`crystal spec --release`, and the apps' specs  |yes  |yes  
+The core's specs alone (`scripts/spec_core.sh`)|yes  |yes  
+Type-check `bench/`, `examples/`               |yes  |yes  
+Cross-compile the Metal path                   |yes  |     
+CUDA specs on the host stub                    |yes  |     
+Formatting check                               |yes  |     
+`bin/ameba src/ spec/ bench/ examples/`        |yes  |     
 
 - **Crystal is pinned** in the job matrix (currently 1.22.0). Bump it there, together with `crystal:` in `shard.yml` when the minimum changes.
 - **The cache** holds `lib/`, `shard.lock` and `bin/ameba`. Its key combines the OS, the Crystal version and a hash of `shard.yml`. `shard.lock` is not committed (this is a library), so `shard.yml` stands in for it. The Crystal version is in the key because `bin/ameba` is compiled with it.
@@ -68,12 +70,13 @@ Formatting check                             |yes  |
 ## Layout
 
 ```
-src/tensomite.cr            requires everything, defines VERSION
+src/tensomite.cr            the core, then modules, optimisers, model files and models
+src/tensomite/core.cr       tensors, gradients and host devices alone; defines VERSION
 src/tensomite/errors.cr     error classes
 src/tensomite/dtype.cr      DType
 src/tensomite/view.cr       View: shape, strides, offset
 src/tensomite/device.cr     Buffer and Device interfaces
-src/tensomite/node.cr       Op and Node
+src/tensomite/node.cr       Op, Node and AttentionForm
 src/tensomite/tensor.cr     Tensor: construction, views, transfers, reading data
 src/tensomite/tensor/       Tensor ops by kind: elementwise, reduce, structural, composite, quantised
 src/tensomite/scheduler.cr  realisation
@@ -100,13 +103,14 @@ src/tensomite/metal.cr      opt-in Metal device (Apple Silicon); not required by
 src/tensomite/metal/        objc.cr (Objective-C runtime calls), kernels.metal and prelude.metal (MSL source)
 src/tensomite/mapped_file.cr, safetensors.cr, gguf.cr   weight loading
 src/tensomite/bpe.cr, sampler.cr               tokeniser and sampling
+src/tensomite/serve.cr      opt-in Serve::Engine: completions and chats, streamed as text
 src/tensomite/models/       one file per model architecture, and generative.cr: the cache, forward and generate they share
 spec/                       specs, one file per type or kind of op
 spec/fixtures/              reference outputs and small reference files (see below)
 scripts/                    fixture generation, model download, document checks, emulate_metal/ (Metal kernels on the CPU) and cuda_stub/ (CUDA builds without a driver)
 bench/                      benchmarks, run with --release
 examples/                   programs using the library, such as training on Shakespeare and TUTORIAL.md's multiply.cr
-apps/server/                an inference server and CLI on the library, with its own specs (apps/server/README.md)
+apps/server/                an HTTP server and CLI on Serve::Engine, with its own specs (apps/server/README.md)
 apps/finetune/              fine-tunes a pretrained GPT-2 on a text file, with checkpoints to resume (apps/finetune/README.md)
 faq/                        a page per understanding check (Q-A, Q-B, ...), grouped by theme in faq/README.md
 models/, data/              downloaded weights and datasets (git-ignored)
@@ -150,6 +154,7 @@ To check that a change leaves a model's arithmetic alone, run `bench/gpt2_digest
 - **Check eagerly.** Any shape, dtype or device check that can run when an op is built must run there, not in a kernel. See "Error timing" in `DESIGN.md`.
 - **Raise tensomite errors** (`ShapeError`, `DTypeError`, `DeviceError`, `ExecutionError`, or `Error`) with a message naming the values involved, such as `"cannot expand [3] to [4]"`.
 - **Prefer composites to new primitives.** If an op can be built from existing `Op`s at acceptable cost, write it as a `Tensor` method in `tensor/composite.cr`. Every primitive costs a kernel on every device.
+- **The core stands alone.** Nothing `src/tensomite/core.cr` requires may use a module, optimiser, model file or model. Crystal type-checks only the methods a program calls, so building the core proves little; `scripts/spec_core.sh` runs the specs that need no more than the core with `-Dcore`, which makes `spec_helper.cr` load it alone. A new spec of tensors or devices joins its list.
 - **Native code stays behind an opt-in `require`.** A file that binds a C library (`lib ... end` with `@[Link]`) is not required by `src/tensomite.cr`, so users who don't need it never link it. `tensomite/blas` is the first.
 - **Avoid `not_nil!`** (ameba flags it). Use an accessor that raises a meaningful error instead, such as `Node#buffer!`.
 
@@ -229,7 +234,7 @@ flowchart LR
 
 ### Adding a device
 
-1. **Subclass `Device` and `Buffer`** under `src/tensomite/devices/`, and require the file from `src/tensomite.cr`. A device whose kernels run on the host subclasses `HostDevice` instead and gets every kernel for free.
+1. **Subclass `Device` and `Buffer`** under `src/tensomite/devices/`, and require the file from `src/tensomite/core.cr`. A device whose kernels run on the host subclasses `HostDevice` instead and gets every kernel for free.
 2. **Implement every abstract method.** `map` returns `nil` if the device's memory isn't host-visible. Buffers record their device, and every method rejects a buffer from another device with `DeviceError`.
 3. **Run the full op suite** on the new device. Host devices join the `DEVICES` list in `spec/spec_helper.cr`. Other devices compare against the CPU, with tolerances where their order of arithmetic differs.
 
