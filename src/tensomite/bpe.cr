@@ -29,6 +29,16 @@ module Tensomite
       %q('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+),
       Regex::Options::UCP)
 
+    # Tekken's pre-tokeniser, Mistral's: words that also split where lower case
+    # turns to upper, each led by at most one symbol or space, single digits,
+    # other symbols, line breaks, then whitespace.
+    TEKKEN = Regex.new(
+      %q([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+),
+      Regex::Options::UCP)
+
+    # The split patterns of GGUF's pre-tokenisers, by llama.cpp's names.
+    GGUF_PATTERNS = {"gpt2" => PATTERN, "default" => PATTERN, "smollm" => PATTERN, "tekken" => TEKKEN}
+
     # Maps each byte to a printable character, the identity for printable Latin-1
     # and code points from 256 up for the rest, so tokens never hold raw control
     # or whitespace bytes.
@@ -102,14 +112,15 @@ module Tensomite
 
     # Returns the tokeniser in a GGUF file's metadata: a `gpt2` (byte-level BPE)
     # model, its tokens and merges, its control and user-defined tokens as
-    # special tokens, and a pre-tokeniser llama.cpp names `gpt2`, `default` or
-    # `smollm` (which splits every digit off). Raises `Error` for others.
+    # special tokens, and a pre-tokeniser llama.cpp names `gpt2`, `default`,
+    # `smollm` (which splits every digit off) or `tekken`. Raises `Error` for
+    # others.
     def self.from_gguf(file : GGUF) : BPE
       meta = file.metadata
       model = meta["tokenizer.ggml.model"]?.try(&.as_s) || raise Error.new("#{file.path} holds no tokeniser")
       raise Error.new("#{file.path}: tokeniser model #{model} is not supported") unless model == "gpt2"
       pre = meta["tokenizer.ggml.pre"]?.try(&.as_s) || "default"
-      raise Error.new("#{file.path}: pre-tokeniser #{pre} is not supported") unless pre.in?("gpt2", "default", "smollm")
+      pattern = GGUF_PATTERNS[pre]? || raise Error.new("#{file.path}: pre-tokeniser #{pre} is not supported")
       tokens = meta["tokenizer.ggml.tokens"].as_a.map(&.as_s)
       types = meta["tokenizer.ggml.token_type"]?.try(&.as_a.map(&.as_i)) || [] of Int32
       merges = meta["tokenizer.ggml.merges"].as_a.map do |merge|
@@ -120,7 +131,7 @@ module Tensomite
       specials = {} of String => Int32
       types.each_with_index { |type, id| specials[tokens[id]] = id if type.in?(3, 4) }
       new(ids, merges, specials, digits: pre == "smollm",
-        prefix_space: meta["tokenizer.ggml.add_space_prefix"]?.try(&.as_bool) || false)
+        prefix_space: meta["tokenizer.ggml.add_space_prefix"]?.try(&.as_bool) || false, pattern: pattern)
     end
 
     # Returns whether the pre-tokeniser *json* splits digits and adds a leading

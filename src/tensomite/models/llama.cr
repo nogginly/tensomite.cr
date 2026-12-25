@@ -53,26 +53,34 @@ module Tensomite
       end
     end
 
-    # Returns the configuration in a GGUF file's `llama.*` metadata. The head
-    # is tied unless the file holds `output.weight`.
+    # The GGUF architectures this model runs: Llama, and Ministral 3's text model.
+    GGUF_ARCHITECTURES = {"llama", "mistral3"}
+
+    # Returns the configuration in a GGUF file's metadata, whose keys start with
+    # its architecture's name, as `llama.block_count`. The head is tied unless
+    # the file holds `output.weight`.
+    #
+    # Raises `Error` for an architecture this model does not run, and for scaled
+    # rotary embeddings.
     def self.config(file : GGUF) : Config
       meta = file.metadata
-      unless (arch = meta["general.architecture"]?.try(&.as_s)) == "llama"
-        raise Error.new("#{file.path} holds a #{arch} model, not a Llama")
+      arch = meta["general.architecture"]?.try(&.as_s)
+      unless arch.in?(GGUF_ARCHITECTURES)
+        raise Error.new("#{file.path} holds a #{arch} model, not one of #{GGUF_ARCHITECTURES.join(", ")}")
       end
-      key = ->(name : String) { meta["llama.#{name}"]? || raise Error.new("#{file.path} lacks llama.#{name}") }
-      if meta.has_key?("llama.rope.scaling.type") && meta["llama.rope.scaling.type"].as_s != "none"
-        raise Error.new("#{file.path}: rope scaling #{meta["llama.rope.scaling.type"]} is not supported")
-      end
+      find = ->(name : String) { meta["#{arch}.#{name}"]? }
+      key = ->(name : String) { find.call(name) || raise Error.new("#{file.path} lacks #{arch}.#{name}") }
+      scaling = find.call("rope.scaling.type").try(&.as_s) || "none"
+      raise Error.new("#{file.path}: rope scaling #{scaling} is not supported") unless scaling == "none"
       width, heads = key.call("embedding_length").as_i, key.call("attention.head_count").as_i
       Config.new(
         layers: key.call("block_count").as_i, heads: heads,
-        kv_heads: meta["llama.attention.head_count_kv"]?.try(&.as_i) || heads,
+        kv_heads: find.call("attention.head_count_kv").try(&.as_i) || heads,
         width: width, hidden: key.call("feed_forward_length").as_i,
-        head_width: meta["llama.rope.dimension_count"]?.try(&.as_i) || width // heads,
+        head_width: find.call("rope.dimension_count").try(&.as_i) || width // heads,
         context: key.call("context_length").as_i,
-        vocab: meta["llama.vocab_size"]?.try(&.as_i) || file.entries["token_embd.weight"].shape[0],
-        rope_theta: meta["llama.rope.freq_base"]?.try(&.as_f) || 10_000.0,
+        vocab: find.call("vocab_size").try(&.as_i) || file.entries["token_embd.weight"].shape[0],
+        rope_theta: find.call("rope.freq_base").try(&.as_f) || 10_000.0,
         eps: key.call("attention.layer_norm_rms_epsilon").as_f,
         tied: !file.has_key?("output.weight"))
     end
