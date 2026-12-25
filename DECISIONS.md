@@ -755,8 +755,8 @@ Mistral 5 Nano 95B|Safetensors in 4-bit and 8-bit floats, 63 GB|Linear recurrent
 
 Inkling 2 Mini would come first: it is the smallest file, in a format we read, and its layers all use attention. Its loop costs little to support: layers 6 to 17 run three times with the same weights, so 24 layers of weights make 48 applications. Each pass restarts from the state before the loop, and takes gated messages from the pass before. Each pass also keeps its own keys and values, so the cache has 48 layers.
 
-Open questions:
+Settled and open questions:
 
-- **Q-GY: where does the serving engine live?** In `apps/server` today, so another project must copy it. Moving it into the library is proposed, with HTTP left in the app.
-- **Q-GZ: how do chat templates run?** Models publish them in Jinja; Gemma's and Muse Glimmer's are about 17,000 characters. Proposed: one small Crystal template per model family, checked against the text the published template renders. Interpreting Jinja would serve any model, but is a language to maintain.
-- **Q-HA: do mixture-of-experts models follow part 4?** To be decided when part 4 is done.
+- **Q-GY: where does the serving engine live?** In this shard, which stays whole (decided). It gets three entry points: `tensomite/core` for tensors, gradients and devices, `tensomite` for all it loads today, and `tensomite/serve`, which adds the engine; HTTP stays in `apps/server`. The fused AI ops are part of the op set that every device implements, so a second shard would need pluggable ops. Without the modules, models and tokeniser the core already builds and runs on the CPU, once `AttentionForm` moves out of `builder.cr`; `metal.cr`, `cuda.cr` and `blas.cr` must then require the core rather than everything. A CI step building the core alone would keep the boundary.
+- **Q-GZ: how do chat templates run?** Proposed: one small Crystal template per model family, checked against fixtures that Python's Jinja2 renders from the published template. Crinja, a Crystal implementation of Jinja2, was tried at commit `652849e7`: it rendered SmolLM2's ChatML template as Jinja2 does, and none of Ministral 3's, Qwen3's, Gemma 4's, Muse Glimmer's or Inkling 2 Mini's. It lacks inline `if`, `not in`, slices, `namespace` and methods such as `startswith` and `get`, and it links libxml2, a third native seam.
+- **Q-HA: do mixture-of-experts models follow part 4?** Decided when part 4 is done, not before.
