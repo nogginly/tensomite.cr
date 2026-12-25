@@ -1,8 +1,10 @@
 require "http/server"
 require "json"
-require "./engine"
+require "../../../src/tensomite/serve"
 
 module Server
+  include Tensomite::Serve
+
   # Serves an `Engine` over HTTP, in the shape of OpenAI's completions API:
   #
   # - `GET /health`: `{"status": "ok", "model": name}`;

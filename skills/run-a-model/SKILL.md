@@ -76,6 +76,8 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
    bin/server chat --model models/smollm2-135m-instruct --temperature 0
    ```
 
+   To serve a model in an app of your own, `require "tensomite/serve"` and call `Serve::Engine.load(path, device: device)`, then `engine.complete(Serve::Request.new(prompt, max_tokens: 64)) { |text| print text }`; `messages:` with `Serve::Message`s makes it a chat.
+
 10. **Build with `--release`.** Debug builds of tensor code are far slower.
 
 ## A complete program

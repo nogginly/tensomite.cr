@@ -10,6 +10,7 @@
 # workload runs twice: once for the wall time per token, then with each op
 # timed, by op. `crystal run --release --mcpu=native` (`ops run-native`)
 # builds for this machine's CPU only, which is faster (see DEVELOPMENT.md).
+require "../src/tensomite"
 require "../src/tensomite/blas"
 require "./profile_load"
 

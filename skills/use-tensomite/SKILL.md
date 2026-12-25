@@ -9,7 +9,7 @@ Tensomite is a Crystal tensor library. Its tensors are lazy: arithmetic records 
 
 ## Steps
 
-1. **Add the shard** to `shard.yml` and run `shards install`; it needs Crystal 1.22 or later. Then `require "tensomite"` and `include Tensomite`.
+1. **Add the shard** to `shard.yml` and run `shards install`; it needs Crystal 1.22 or later. Then `require "tensomite"` and `include Tensomite`. `require "tensomite/core"` brings tensors, gradients and devices without the neural-network layers, optimisers and models.
 
    ```yaml
    dependencies:

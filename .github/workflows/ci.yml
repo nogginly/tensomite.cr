@@ -68,6 +68,13 @@ jobs:
           TENSOMITE_GPT2_DIR: models/gpt2
         run: crystal spec --release --order random
 
+      # The specs of `tensomite/core` with nothing above it loaded, on Metal too on
+      # macOS; CUDA is type-checked.
+      - name: Run the core's specs alone
+        run: |
+          scripts/spec_core.sh
+          crystal build --no-codegen -Dcuda -Dcore spec/device_spec.cr spec/elementwise_spec.cr spec/attention_spec.cr
+
       - name: Run the apps' specs
         run: crystal spec --order random apps/server/spec apps/finetune/spec
 

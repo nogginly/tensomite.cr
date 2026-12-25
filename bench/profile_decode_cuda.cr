@@ -21,6 +21,7 @@
 #
 # The GPU time of the second run, against the wall time of the first, shows how
 # much of a token the GPU spends working, and how much waiting for the host.
+require "../src/tensomite"
 require "../src/tensomite/cuda"
 require "./profile_load"
 

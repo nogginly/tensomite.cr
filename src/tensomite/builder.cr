@@ -1,23 +1,4 @@
 module Tensomite
-  # How a model attends in its forward pass without a cache, as in training.
-  enum AttentionForm
-    # Scores, a masked softmax and a product (`Tensor.attention` with a mask):
-    # each layer keeps `[batch, heads, length, length]` weights for the
-    # backward pass.
-    Composite
-    # Band ops (`Tensor.attention` with `causal: true`), where the device fuses
-    # them: the composite's bits, keeping a few numbers per row instead of the
-    # weights, so memory grows with the length, not its square; slower than
-    # the composite on Metal and CUDA. Dropout on the weights needs them, so
-    # under dropout a model attends as `Composite`.
-    Band
-    # FlashAttention-2 (`Tensor.attention` with `form: :flash`), where the
-    # device fuses it, else `Band`: memory as `Band`'s, fewer sweeps of the
-    # keys, and results that match the composite within rounding, not bit for
-    # bit.
-    Flash
-  end
-
   # Makes built-in modules that share a generator, a device and defaults, so a
   # model states them once rather than at every part.
   #

@@ -1,5 +1,10 @@
 require "spec"
-require "../src/tensomite"
+# `-Dcore` runs a spec against `tensomite/core` alone.
+{% if flag?(:core) %}
+  require "../src/tensomite/core"
+{% else %}
+  require "../src/tensomite"
+{% end %}
 require "../src/tensomite/blas"
 {% if flag?(:darwin) && flag?(:aarch64) %}
   require "../src/tensomite/metal"

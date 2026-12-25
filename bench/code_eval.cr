@@ -23,6 +23,7 @@
 # once or more, replaces them.
 require "json"
 require "option_parser"
+require "../src/tensomite"
 require "../src/tensomite/blas"
 {% if flag?(:darwin) && flag?(:aarch64) %}
   require "../src/tensomite/metal"

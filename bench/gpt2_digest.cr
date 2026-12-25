@@ -8,6 +8,7 @@
 #
 # Built with `-Dcuda`, it adds CUDA.
 require "digest/sha256"
+require "../src/tensomite"
 require "../src/tensomite/blas"
 {% if flag?(:darwin) && flag?(:aarch64) %}
   require "../src/tensomite/metal"
