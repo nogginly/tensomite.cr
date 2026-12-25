@@ -728,3 +728,35 @@ After 20 steps of GPT-2 small the validation loss is 3.604 in `BF16` and `F16` a
 `bench/train_gpt2.cr`'s peak at batch 8, context 256 is 4.17 GB in `BF16` and `F16` on the GB10, against 4.65 in `F32`. On the M5 Pro it was 4.17 GB in `BF16` against 4.75, before the fused cross-entropy. The peak counts dead tensors not yet collected, and on the GB10 the figure for one dtype has moved by up to 0.4 GB from one version to the next, so the saving is known only roughly.
 
 Training is no faster in 16 bits, because the kernels multiply in `F32`. Tensor cores and the M5's matrix units might be, but would not keep the host's bits; whether to use them is open.
+
+<a id="decision-en"></a>
+## EN: the next models, dense ones first
+
+M15 adds four dense models, from the closest to `Llama` to the furthest: Ministral 3 3B, Qwen3-4B, Gemma 4 12B and Muse Glimmer 1.5 30B (decided). Mixture-of-experts models are a separate decision (open, Q-HA). The facts below come from the models' published configs, GGUF headers and `transformers` code in December 2026; none has been run here.
+
+Model                  |Closest file we could read                        |What `Llama` lacks for it                                                                     
+-----------------------|--------------------------------------------------|----------------------------------------------------------------------------------------------
+Ministral 3 3B Instruct|`Q8_0` GGUF, 3.7 GB, all in formats we read       |YaRN, a query scale past 16,384 positions                                                     
+Qwen3-4B               |`Q8_0` GGUF, 4.3 GB, all in formats we read       |Query and key norms                                                                           
+Gemma 4 12B            |`Q4_0` GGUF, 7.0 GB, with its embeddings in `Q6_K`|Two kinds of attention layer, more norms, GELU gating, soft-capped logits                     
+Muse Glimmer 1.5 30B   |`Q4_K` GGUF, 15.7 GB                              |Gated attention, scaled query and key norms, windowed layers, layers without rotary embeddings
+
+- **Why this order.** Each model adds a few parts and reuses the ones before it, so a wrong answer has few suspects. Ministral needs no new kind of layer; Gemma's windows serve Muse Glimmer.
+- **Tokenisers.** `BPE.from_gguf` accepts the pre-tokenisers `gpt2`, `default` and `smollm`. These files name `tekken`, `qwen2` and `inkling2`, and Gemma's is a tokeniser model of its own. `BPE.from_json` reads the patterns of Ministral's and Muse Glimmer's `tokenizer.json` as they are.
+- **Not Gemma 4 E2B.** Its per-layer embedding table holds 2,348,810,240 elements, past the limit of 2³¹ − 1 (Decision EF). It is the first published model known to need #157, which stays deferred while no target does.
+
+**Mixture-of-experts models (open).** All three known candidates need a top-k choice per token, products with only the chosen experts' weights, and a loader for experts stored as one tensor.
+
+Model             |Weights                                     |Beyond experts                                                                                       |Licence                                                
+------------------|--------------------------------------------|-----------------------------------------------------------------------------------------------------|-------------------------------------------------------
+Inkling 2 Mini    |`Q8_0` GGUF, 27.8 GB, all in formats we read|Looped layers, learned relative positions, short convolutions, attention over earlier blocks' outputs|Apache 2.0                                             
+Qwen4 35B-A3B     |Safetensors, 114 GB                         |Linear attention in 30 of 40 layers, n-gram embeddings                                               |Apache 2.0                                             
+Mistral 5 Nano 95B|Safetensors in 4-bit and 8-bit floats, 63 GB|Linear recurrent layers in 32 of 72, sparse attention                                                |Modified MIT; selling access needs a commercial licence
+
+Inkling 2 Mini would come first: it is the smallest file, in a format we read, and its layers all use attention. Its loop costs little to support: layers 6 to 17 run three times with the same weights, so 24 layers of weights make 48 applications. Each pass restarts from the state before the loop, and takes gated messages from the pass before. Each pass also keeps its own keys and values, so the cache has 48 layers.
+
+The questions it raised:
+
+- **Q-GY: where does the serving engine live?** In this shard, which stays whole (decided). It gets three entry points: `tensomite/core` for tensors, gradients and devices, `tensomite` for all it loads today, and `tensomite/serve`, which adds the engine; HTTP stays in `apps/server`. The fused AI ops are part of the op set that every device implements, so a second shard would need pluggable ops. Without the modules, models and tokeniser the core already builds and runs on the CPU, once `AttentionForm` moves out of `builder.cr`; `metal.cr`, `cuda.cr` and `blas.cr` must then require the core rather than everything. A CI step building the core alone would keep the boundary.
+- **Q-GZ: how do chat templates run?** As one small Crystal template per model family, checked against fixtures that Python's Jinja2 renders from the published template (decided). A model whose published template is not one of those is refused for chat, rather than sent a wrong prompt. Crinja, a Crystal implementation of Jinja2, was tried at commit `652849e7`: it rendered SmolLM2's ChatML template as Jinja2 does, and none of Ministral 3's, Qwen3's, Gemma 4's, Muse Glimmer's or Inkling 2 Mini's. It lacks inline `if`, `not in`, slices, `namespace` and methods such as `startswith` and `get`, and it links libxml2, a third native seam.
+- **Q-HA: do mixture-of-experts models follow part 4?** Decided when part 4 is done, not before.
