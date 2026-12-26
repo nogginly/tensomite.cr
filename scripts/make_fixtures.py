@@ -12,6 +12,8 @@
     python scripts/make_fixtures.py quant               # spec/fixtures/quant/
     python scripts/make_fixtures.py tiktoken            # spec/fixtures/tiktoken/
     python scripts/make_fixtures.py tekken              # spec/fixtures/tekken/
+    python scripts/make_fixtures.py characters          # spec/fixtures/characters/
+    python scripts/make_fixtures.py gemma4 DIR          # spec/fixtures/gemma4/
     python scripts/make_fixtures.py ministral DIR       # spec/fixtures/ministral/
     python scripts/make_fixtures.py sampling            # spec/fixtures/sampling/
     python scripts/make_fixtures.py rounding            # spec/fixtures/rounding/
@@ -37,6 +39,10 @@ ids that the tokenizer.json in DIR, Ministral 3's, gives the same texts, and
 chats as its two templates render them (this part needs `transformers`):
 DIR/chat_template.jinja, from the model's repository, and
 DIR/gguf_template.jinja, `tokenizer.chat_template` in its GGUF file.
+`characters` needs only `tokenizers`: it trains a small BPE over characters
+with byte fallback, as Gemma's is, ranks its merges at random and the runs of
+spaces and line breaks longest first, as Gemma's are, and records the ids it
+gives. `gemma4` records those DIR's tokenizer.json, Gemma 4's, gives.
 `sampling` records which tokens the logits warpers of `transformers` keep.
 `rounding` needs `numpy` and `ml_dtypes`, whose float16 and bfloat16 round
 to nearest, ties to even, as PyTorch's do: it records the bits each gives
@@ -279,6 +285,55 @@ def tekken():
     tok.train_from_iterator(CORPUS + TEKKEN_TEXTS * 2, trainer)
     tok.save(str(out / "tokenizer.json"))
     write_token_ids(out, tok, CORPUS + TEKKEN_TEXTS)
+
+
+GEMMA_SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<|channel>", "<channel|>", "<|turn>", "<turn|>"]
+# Text for a tokeniser that merges a message whole: code, long runs of spaces and
+# line breaks, `▁` itself, a byte token written out, and control characters.
+GEMMA_TEXTS = [
+    "def add(a, b):\n    return a + b\n\n\n\n\n        # done" + " " * 37 + "end" + "\n" * 33,
+    "a▁b ▁ c <0x41> <0x0A>\x00\x1f\r\n\t\t\t",
+    "<|turn>user\nWhat is 12 + 345?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>Four.<turn|>\n",
+    " <|turn> user<turn|",
+    "aaaaaaaaaaaaa abababababab " + "the quick brown fox " * 12,
+    "𓀀𓁐 🜚 ꙮ ﷽ \U0010ffff",
+]
+
+
+def characters():
+    import random
+
+    out = FIXTURES / "characters"
+    out.mkdir(parents=True, exist_ok=True)
+    space = normalizers.Replace(" ", "▁")
+    trained = Tokenizer(models.BPE())
+    trained.normalizer = space
+    trainer = trainers.BpeTrainer(vocab_size=260, limit_alphabet=70, show_progress=False)
+    trained.train_from_iterator(CORPUS + GEMMA_TEXTS + [PROMPT] * 3, trainer)
+    model = json.loads(trained.to_str())["model"]
+    tokens = GEMMA_SPECIALS + [f"<0x{byte:02X}>" for byte in range(256)] + list(model["vocab"])
+    merges = [tuple(merge) for merge in model["merges"]]
+    runs = []
+    for char in "\n▁":
+        tokens += [char * size for size in range(1, 17)]
+        runs += [(char * left, char * (size - left)) for size in range(16, 1, -1) for left in range(size - 1, 0, -1)]
+    merges = [merge for merge in merges if merge not in runs]
+    random.Random(4).shuffle(merges)
+    vocab = {token: id for id, token in enumerate(dict.fromkeys(tokens))}
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=runs + merges, unk_token="<unk>", fuse_unk=True, byte_fallback=True))
+    tok.normalizer = space
+    tok.pre_tokenizer = pre_tokenizers.Split(" ", "merged_with_previous")
+    tok.decoder = decoders.Sequence([decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()])
+    tok.add_special_tokens(GEMMA_SPECIALS)
+    tok.save(str(out / "tokenizer.json"))
+    write_token_ids(out, tok, CORPUS + GEMMA_TEXTS)
+
+
+def gemma4(directory: str):
+    tok = Tokenizer.from_file(str(pathlib.Path(directory) / "tokenizer.json"))
+    out = FIXTURES / "gemma4"
+    out.mkdir(parents=True, exist_ok=True)
+    write_token_ids(out, tok, CORPUS + GEMMA_TEXTS)
 
 
 def ministral(directory: str):
@@ -726,6 +781,10 @@ if __name__ == "__main__":
         tiktoken_fixture()
     elif sys.argv[1:2] == ["tekken"]:
         tekken()
+    elif sys.argv[1:2] == ["characters"]:
+        characters()
+    elif sys.argv[1:2] == ["gemma4"] and len(sys.argv) == 3:
+        gemma4(sys.argv[2])
     elif sys.argv[1:2] == ["sampling"]:
         sampling()
     elif sys.argv[1:2] == ["ministral"] and len(sys.argv) == 3:
