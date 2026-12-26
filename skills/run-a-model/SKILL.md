@@ -1,6 +1,6 @@
 ---
 name: run-a-model
-description: Use when asked to load and run a pretrained GPT-2 or Llama-family model (such as SmolLM2) with the tensomite shard in Crystal, from safetensors or GGUF files, to generate or stream text, chat with an instruct model, decode many sequences at once, quantise weights to Q8_0, Q4_0 or Q4_1, or serve a model over HTTP with apps/server. Not for training (use train-a-model) or fine-tuning GPT-2 (use finetune-a-model).
+description: Use when asked to load and run a pretrained GPT-2 or Llama-family model (such as SmolLM2, Ministral 3 or Qwen3) with the tensomite shard in Crystal, from safetensors or GGUF files, to generate or stream text, chat with an instruct model, decode many sequences at once, quantise weights to Q8_0, Q4_0 or Q4_1, or serve a model over HTTP with apps/server. Not for training (use train-a-model) or fine-tuning GPT-2 (use finetune-a-model).
 ---
 
 # Run a pretrained model with tensomite
@@ -19,6 +19,8 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
    `scripts/fetch_gpt2.sh medium`               |into `models/gpt2-medium`; also `large`, `xl`
    `scripts/fetch_smollm2.sh`                   |SmolLM2-135M-Instruct into `models/smollm2-135m-instruct`
    `scripts/fetch_smollm2_gguf.sh`              |the same as GGUF at F16, Q8_0 and Q4_0
+   `scripts/fetch_ministral_gguf.sh`            |Ministral 3 3B Instruct as GGUF at Q8_0 (3.7 GB)
+   `scripts/fetch_qwen3_gguf.sh`                |Qwen3 4B as GGUF at Q8_0 (4.3 GB)
 
 3. **Load the model and its tokeniser.**
 
@@ -76,7 +78,7 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
    bin/server chat --model models/smollm2-135m-instruct --temperature 0
    ```
 
-   To serve a model in an app of your own, `require "tensomite/serve"` and call `Serve::Engine.load(path, device: device)`, then `engine.complete(Serve::Request.new(prompt, max_tokens: 64)) { |text| print text }`; `messages:` with `Serve::Message`s makes it a chat, in ChatML or Mistral's template as the model publishes it; `temperature:`, `top_k:`, `top_p:` and `min_p:` set the sampling.
+   To serve a model in an app of your own, `require "tensomite/serve"` and call `Serve::Engine.load(path, device: device)`, then `engine.complete(Serve::Request.new(prompt, max_tokens: 64)) { |text| print text }`; `messages:` with `Serve::Message`s makes it a chat, in ChatML, Qwen3's or Mistral's template as the model publishes it; `thinking: false` has Qwen3 answer without thinking first; `temperature:`, `top_k:`, `top_p:` and `min_p:` set the sampling.
 
 10. **Build with `--release`.** Debug builds of tensor code are far slower.
 

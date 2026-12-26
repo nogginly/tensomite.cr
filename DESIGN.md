@@ -74,7 +74,7 @@ Type            |File                      |Role
 `CUDA`          |`cuda.cr`, `cuda/`        |Opt-in (`-Dcuda`), NVIDIA: CUDA C++ kernels compiled by NVRTC, copies between host and device memory.                                                                                  
 `Quant`         |`quant.cr`                |Quantises and dequantises ggml's block formats, and multiplies by them on the host, threaded, with the [oracle](#glossary)'s bits.                                                     
 `MappedFile`    |`mapped_file.cr`          |A read-only memory mapping of a file, unmapped when collected.                                                                                                                         
-`SafeTensors`   |`safetensors.cr`          |Reads tensors from a safetensors file, zero-copy on host devices.                                                                                                                      
+`SafeTensors`   |`safetensors.cr`          |Reads tensors from a safetensors file or a set of shards, zero-copy on host devices.                                                                                                   
 `GGUF`          |`gguf.cr`                 |Reads tensors and metadata from a GGUF file, block formats included, and writes them (`GGUF.write`, `Module#save`).                                                                    
 `F16`, `BF16`   |`f16.cr`, `bf16.cr`       |Half-precision values as `UInt16`-backed structs, with conversions to and from `F32`.                                                                                                  
 `Module`        |`module.cr`, `modules.cr` |Models as classes of named `Parameter`s and child modules; `Linear`, `Embedding`, `LayerNorm` and others are built in.                                                                 
@@ -83,7 +83,7 @@ Type            |File                      |Role
 `BPE`           |`bpe.cr`                  |GPT-2's byte-level byte-pair-encoding tokeniser.                                                                                                                                       
 `Sampler`       |`sampler.cr`              |Picks the next token: greedy, or seeded sampling with a temperature, top-k, top-p and min-p.                                                                                           
 `GPT2`          |`models/gpt2.cr`          |The GPT-2 decoder with a KV cache.                                                                                                                                                     
-`Llama`         |`models/llama.cr`         |Llama-family decoders (RoPE, RMSNorm, SwiGLU, grouped-query attention), from safetensors or GGUF.                                                                                      
+`Llama`         |`models/llama.cr`         |Llama-family decoders, Ministral 3 and Qwen3 among them (RoPE, RMSNorm, SwiGLU, grouped-query attention), from safetensors or GGUF.                                                    
 
 ```mermaid
 classDiagram
@@ -896,7 +896,8 @@ flowchart LR
 - **Nothing is read until used.** The operating system pages weights in as kernels touch them.
 - **Unaligned tensors are copied.** A tensor is read in place only when its data starts on a 4-byte boundary. Older safetensors writers do not pad the header: in GPT-2 small's published file the data section starts at byte 14,291, so every tensor is 3 bytes off and is copied into a new, aligned buffer at load. Reading `Float32`s from unaligned addresses happens to work on x86 and ARM64, but LLVM treats it as undefined behaviour, and GPU uploads need alignment anyway.
 - **The mapping lives as long as any tensor over it,** because each `HostBuffer` holds its `MappedFile`.
-- **Limits:** one tensor holds at most 2³¹ − 1 elements, of any byte size; the file is mapped and read as `Memory`. Only `F32` and `I32` tensors load; other dtypes raise `DTypeError`.
+- **Limits:** one tensor holds at most 2³¹ − 1 elements, of any byte size; the file is mapped and read as `Memory`. `F32`, `BF16`, `F16` and `I32` tensors load; other dtypes raise `DTypeError`.
+- **A model in shards** opens by its index, `model.safetensors.index.json`: each file it names is mapped, and the tensors of them all are listed together. An index that names a file outside its directory, or a tensor its file lacks, raises.
 - **Every header entry is checked** against the file: its byte range fits and holds exactly the bytes its shape needs.
 
 **Writing.** `SafeTensors.write(path, tensors, metadata)` writes each tensor's values in row-major order, so a view is saved as the tensor it shows, and pads the header with spaces to a multiple of 8 bytes, as Hugging Face's writer does, so every `F32` and `I32` tensor is aligned and maps without a copy when read back. It writes a temporary file beside *path* and renames it over *path*. Writing in place would be a hazard: tensors loaded from a file are mapped from it, so a model that saves over the file it loaded would see its own weights change under it, or crash if the file shrank. A rename leaves the old file's data in place for as long as it is mapped (`spec/safetensors_spec.cr` checks both). Files written this way are read by Hugging Face's `safetensors` package, and files it writes are read here.

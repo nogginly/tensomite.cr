@@ -10,41 +10,67 @@ module Tensomite
   # unaligned. `F32`, `BF16`, `F16` and `I32` tensors are read in their own
   # dtype; `Module#load` converts them to its parameters'.
   #
+  # A model split over several files opens by its index,
+  # `model.safetensors.index.json`, as if it were one file.
+  #
   # ```
   # weights = SafeTensors.open("model.safetensors")
   # weights.names               # => ["wte.weight", ...]
   # weights["wte.weight"].shape # => [50257, 768]
   # ```
   class SafeTensors
-    # The dtype, shape and byte range, within the data section, of one tensor.
-    record Entry, dtype : DType, shape : Array(Int32), start : Int64, stop : Int64
+    # The dtype, shape and byte range of one tensor, within the data section of
+    # its file, the one numbered *shard*.
+    record Entry, dtype : DType, shape : Array(Int32), start : Int64, stop : Int64, shard : Int32 = 0
+
+    # A mapped file, and where its data section starts.
+    private record Shard, mapping : MappedFile, data_start : Int64
 
     # The dtypes safetensors files hold that tensomite reads, by their names there.
     DTYPES = {"F32" => DType::F32, "BF16" => DType::BF16, "F16" => DType::F16, "I32" => DType::I32}
 
     getter path : String
-    @mapping : MappedFile
-    @data_start : Int64
+    @shards = [] of Shard
 
     # Returns the metadata of every tensor, by name.
-    getter entries : Hash(String, Entry)
+    getter entries = {} of String => Entry
 
-    # Opens the file at *path* and reads its header.
+    # Opens the file at *path* and reads its header; or, when *path* ends in
+    # `.json`, an index whose `weight_map` names the file beside it that holds
+    # each tensor, and all those files' headers.
     #
-    # Raises `Error` for a malformed header and `DTypeError` for a dtype tensomite
+    # Raises `Error` for a malformed header or index, and `DTypeError` for a dtype tensomite
     # does not support yet.
     def self.open(path : String) : SafeTensors
       new(path)
     end
 
     private def initialize(@path : String)
-      @mapping = MappedFile.new(path)
-      header_size = IO::ByteFormat::LittleEndian.decode(UInt64, @mapping.bytes(0, 8)).to_i64
-      unless 8 + header_size <= @mapping.size
-        raise Error.new("#{path}: header of #{header_size} bytes overruns a #{@mapping.size}-byte file")
+      return add(path) unless path.ends_with?(".json")
+      map = JSON.parse(File.read(path))["weight_map"]?.try(&.as_h?) || raise Error.new("#{path} has no weight_map")
+      files = map.transform_values(&.as_s)
+      files.values.uniq!.each_with_index do |file, shard|
+        raise Error.new("#{path} names #{file}, which is not a file beside it") unless file == File.basename(file)
+        add(File.join(File.dirname(path), file))
+        files.each do |name, holder|
+          raise Error.new("#{file} lacks #{name}, which #{path} places there") if holder == file && entries[name]?.try(&.shard) != shard
+        end
       end
-      @data_start = 8_i64 + header_size
-      @entries = parse_header(String.new(@mapping.bytes(8, header_size.to_i32)))
+    end
+
+    # Maps the file at *path* as the next shard, and adds its tensors.
+    private def add(path : String) : Nil
+      mapping = MappedFile.new(path)
+      header_size = IO::ByteFormat::LittleEndian.decode(UInt64, mapping.bytes(0, 8)).to_i64
+      unless 8 + header_size <= mapping.size
+        raise Error.new("#{path}: header of #{header_size} bytes overruns a #{mapping.size}-byte file")
+      end
+      start = 8_i64 + header_size
+      @shards << Shard.new(mapping, start)
+      parse_header(String.new(mapping.bytes(8, header_size.to_i32)), mapping.size - start) do |name, entry|
+        raise Error.new("#{path} holds #{name}, as another shard does") if entries.has_key?(name)
+        entries[name] = entry
+      end
     end
 
     # Writes *tensors* to a safetensors file at *path*, in the order given, with
@@ -114,24 +140,24 @@ module Tensomite
       length = entry.stop - entry.start
       count = entry.shape.product(1_i64)
       raise Error.new("#{name}: #{count} elements is over the limit of #{Int32::MAX} for one tensor") if count > Int32::MAX
-      bytes = @mapping.memory(@data_start + entry.start, length)
+      shard = @shards[entry.shard]
+      bytes = shard.mapping.memory(shard.data_start + entry.start, length)
       buffer =
         if device.is_a?(HostDevice) && bytes.pointer.address % entry.dtype.bytes_for(1) == 0
-          device.adopt(bytes, @mapping)
+          device.adopt(bytes, shard.mapping)
         else
           device.alloc(bytes.size).tap { |buf| device.upload(buf, bytes) }
         end
       Tensor.new(Node.new(buffer, entry.shape, entry.dtype, device), View.contiguous(entry.shape))
     end
 
-    # Parses the JSON header and checks every entry against the file.
+    # Parses the JSON header of the last shard, whose data section holds
+    # *data_size* bytes, and yields every entry, checked against the file.
     #
     # 1. Maps each safetensors dtype name onto its `DType`.
     # 2. Checks that each byte range fits the data section and holds exactly the
     #    bytes its shape needs.
-    private def parse_header(json : String) : Hash(String, Entry)
-      data_size = @mapping.size - @data_start
-      result = {} of String => Entry
+    private def parse_header(json : String, data_size : Int64, & : String, Entry ->) : Nil
       JSON.parse(json).as_h.each do |name, info|
         next if name == "__metadata__"
         code = info["dtype"].as_s
@@ -143,9 +169,8 @@ module Tensomite
         unless 0 <= start <= stop <= data_size && stop - start == size.to_i64
           raise Error.new("#{name}: byte range #{start}...#{stop} does not hold #{code} #{shape}")
         end
-        result[name] = Entry.new(dtype, shape, start, stop)
+        yield name, Entry.new(dtype, shape, start, stop, @shards.size - 1)
       end
-      result
     end
   end
 end

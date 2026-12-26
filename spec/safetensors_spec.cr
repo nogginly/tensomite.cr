@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "file_utils"
 require "json"
 
 # Writes a safetensors file holding *tensors* (name to dtype, shape and raw bytes)
@@ -83,6 +84,38 @@ describe SafeTensors do
     file = SafeTensors.open(write_safetensors({"h" => {"F16", [2], Slice.new(bits.to_unsafe, 2).to_unsafe_bytes.dup}}))
     file["h"].dtype.should eq DType::F16
     file["h"].to(DType::F32).to_a(Float32).should eq [1.5_f32, -0.25_f32]
+  end
+
+  it "opens shards by their index as one file, and refuses an index that is wrong" do
+    dir = "#{__DIR__}/fixtures/tiny_qwen3"
+    index = JSON.parse(File.read("#{dir}/model.safetensors.index.json")).as_h
+    whole = SafeTensors.open("#{dir}/model.safetensors.index.json")
+    map = index["weight_map"].as_h
+    whole.names.to_set.should eq map.keys.to_set
+    map.each do |name, file|
+      part = SafeTensors.open("#{dir}/#{file}")
+      DEVICES.each { |device| whole[name, device].to_a(Float32).should eq part[name].to_a(Float32) }
+    end
+    copy = File.tempname("shards")
+    Dir.mkdir(copy)
+    begin
+      a, b = map.values.uniq!.first(2).map(&.as_s)
+      [a, b].each { |file| File.copy("#{dir}/#{file}", "#{copy}/#{file}") }
+      {
+        %({"weight_map": {"x": "#{a}"}}) => /lacks x/,
+        %({"weight_map": {"x": "../#{a}"}}) => /not a file beside it/,
+        %({"metadata": {}}) => /no weight_map/,
+        {weight_map: map.select { |_, file| file == a }.merge({"x" => b})}.to_json => /lacks x/,
+      }.each do |json, message|
+        File.write("#{copy}/model.safetensors.index.json", json)
+        expect_raises(Error, message) { SafeTensors.open("#{copy}/model.safetensors.index.json") }
+      end
+      File.copy("#{dir}/#{a}", "#{copy}/#{b}")
+      File.write("#{copy}/model.safetensors.index.json", {weight_map: map.select { |_, file| file == a }.merge({"x" => b})}.to_json)
+      expect_raises(Error, /as another shard does/) { SafeTensors.open("#{copy}/model.safetensors.index.json") }
+    ensure
+      FileUtils.rm_rf(copy)
+    end
   end
 
   it "rejects unsupported dtypes" do

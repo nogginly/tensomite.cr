@@ -6,6 +6,8 @@
     python scripts/make_fixtures.py smollm2 SMOLLM2_DIR # spec/fixtures/smollm2/
     python scripts/make_fixtures.py tiny_llama          # spec/fixtures/tiny_llama/
     python scripts/make_fixtures.py tiny_ministral      # spec/fixtures/tiny_ministral/
+    python scripts/make_fixtures.py tiny_qwen3          # spec/fixtures/tiny_qwen3/
+    python scripts/make_fixtures.py qwen3 DIR           # spec/fixtures/qwen3/
     python scripts/make_fixtures.py tiny_gguf           # spec/fixtures/tiny_llama/*.gguf
     python scripts/make_fixtures.py quant               # spec/fixtures/quant/
     python scripts/make_fixtures.py tiktoken            # spec/fixtures/tiktoken/
@@ -45,7 +47,11 @@ and an untied head, over `tokenizer`'s vocabulary, and records its logits.
 `tiny_ministral` does the same for Ministral 3, tied, with YaRN and query
 scaling from an original context of 16 positions, which its prompt passes
 twice; `yarn.json` holds the frequencies and query scales of Ministral 3 3B's
-own parameters.
+own parameters. `tiny_qwen3` does the same for Qwen3, in shards and as a GGUF
+file, with a small BPE of Qwen's pre-tokeniser and NFC normaliser.
+`qwen3` records what DIR, Qwen3 4B's files, gives: ids, chats as its template
+renders them, and the greedy continuation of a chat, computed
+in BF16, the format of its weights (8 GB).
 
 `tiny` needs only PyPI packages (torch, transformers, tokenizers, safetensors):
 it trains a small byte-level BPE vocabulary and builds a randomly initialised
@@ -69,7 +75,7 @@ import json
 import pathlib
 import sys
 
-from tokenizers import Regex, Tokenizer, models, pre_tokenizers, decoders, trainers
+from tokenizers import Regex, Tokenizer, models, normalizers, pre_tokenizers, decoders, trainers
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "spec" / "fixtures"
@@ -456,6 +462,97 @@ def tiny_ministral():
     }))
 
 
+QWEN_PATTERN = r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
+QWEN_SPECIALS = SPECIALS + ["<think>", "</think>"]
+# Text that Qwen's tokeniser splits or composes unlike GPT-2's: contractions in
+# capitals, marks to compose, Hangul letters, and marks beside special tokens.
+QWEN_TEXTS = TEKKEN_TEXTS[:3] + [
+    "DON'T WE'LL I'M he'S",
+    "cafe\u0301 A\u030angstro\u0308m \u1112\u1161\u11ab \ufb01 \u2126 q\u0307\u0323",
+    "<think>\nTwo and two.\n</think>\n\nFour.<|im_end|>\u0338\n",
+]
+QWEN_CHATS = [
+    [("user", "What is 12 + 345?")],
+    [("system", "Be brief."), ("user", "  Cafe\u0301 🙂\n\nthanks  ")],
+    [("user", "Hi"), ("assistant", "<think>\nA greeting.\n</think>\n\nHello!"), ("user", "More")],
+    [("user", "Hi"), ("assistant", "Hello."), ("user", "More"), ("assistant", "<think>\n\n</think>\n\nMore."), ("user", "Again")],
+    [("user", "Hi"), ("assistant", "<think>\nA greeting.\n</think>\n\nHello!")],
+    [("user", "Hi"), ("assistant", "Hello."), ("assistant", "\nAnd more.")],
+    [("user", "Hi"), ("assistant", "a</think>\nb<think>c</think>\n\nd"), ("assistant", "e")],
+    [("user", "Hi"), ("assistant", "<think>\nCut sho"), ("system", "Be kind."), ("user", "Go on")],
+    [("user", "Hi"), ("assistant", "<think>\nx\n</think>\n\ny"), ("user", "<tool_response>4</tool_response>")],
+    [("assistant", "<think>\nx\n</think>\n\ny")],
+]
+
+
+def qwen_chats(template: str, tok):
+    """Returns the chats as *template* renders them, thinking or not, with their ids."""
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    chats = []
+    for chat in QWEN_CHATS:
+        for thinking in (True, False):
+            messages = [{"role": role, "content": content} for role, content in chat]
+            rendered, _ = render_jinja_template(
+                [messages], chat_template=template, add_generation_prompt=True, enable_thinking=thinking)
+            chats.append({"messages": messages, "thinking": thinking, "text": rendered[0], "ids": tok.encode(rendered[0]).ids})
+    return chats
+
+
+def tiny_qwen3():
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    out = FIXTURES / "tiny_qwen3"
+    out.mkdir(parents=True, exist_ok=True)
+    tok = Tokenizer(models.BPE())
+    tok.normalizer = normalizers.NFC()
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(Regex(QWEN_PATTERN), "isolated"),
+        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+    ])
+    tok.decoder = decoders.ByteLevel()
+    tok.train_from_iterator(CORPUS + QWEN_TEXTS * 2, trainers.BpeTrainer(
+        vocab_size=440, special_tokens=QWEN_SPECIALS, initial_alphabet=pre_tokenizers.ByteLevel.alphabet()))
+    tok.save(str(out / "tokenizer.json"))
+    write_token_ids(out, tok, CORPUS + CHAT + QWEN_TEXTS)
+    torch.manual_seed(0)
+    config = Qwen3Config(
+        vocab_size=tok.get_vocab_size(), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16, max_position_embeddings=128,
+        rms_norm_eps=1e-6, tie_word_embeddings=True, initializer_range=0.3,
+        bos_token_id=0, eos_token_id=2, pad_token_id=0,
+    )
+    model = Qwen3ForCausalLM(config).eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("norm.weight"):
+                param.uniform_(0.5, 1.5)
+    model.save_pretrained(str(out), safe_serialization=True, max_shard_size="60KB")
+    (out / "generation_config.json").unlink(missing_ok=True)
+    write_llama_logits(out, tok, model, CHAT_PROMPT, lambda count: list(range(count)), 40, 2)
+    write_gguf(out, out / "tokenizer.json", "qwen3", "qwen2", {"": "F32"})
+
+
+def qwen3(directory: str):
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    source = pathlib.Path(directory)
+    out = FIXTURES / "qwen3"
+    out.mkdir(parents=True, exist_ok=True)
+    tok = Tokenizer.from_file(str(source / "tokenizer.json"))
+    write_token_ids(out, tok, CORPUS + CHAT + QWEN_TEXTS)
+    template = json.loads((source / "tokenizer_config.json").read_text())["chat_template"]
+    chats = qwen_chats(template, tok)
+    (out / "chats.json").write_text(json.dumps({"template": template, "chats": chats}, ensure_ascii=False))
+    model = AutoModelForCausalLM.from_pretrained(str(source), dtype=torch.bfloat16).eval()
+    write_llama_logits(out, tok, model, QWEN_PROMPT, lambda count: [], 24, 151645)
+
+
+QWEN_PROMPT = "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n"
+
+
 def gguf_permute(weights, heads: int):
     """Reorders each head's rows so that rotary pairs are adjacent, as
     llama.cpp's convert_hf_to_gguf.py does to q_proj and k_proj."""
@@ -463,25 +560,33 @@ def gguf_permute(weights, heads: int):
 
 
 def tiny_gguf():
+    kinds = {"": "F32", "-f16": "F16", "-q8_0": "Q8_0", "-q4_0": "Q4_0"}
+    write_gguf(FIXTURES / "tiny_llama", FIXTURES / "tokenizer" / "tokenizer.json", "llama", "smollm", kinds)
+
+
+def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pre: str, kinds: dict):
+    """Writes the model in *source* as `model{suffix}.gguf` for each suffix and
+    matrix format of *kinds*, as llama.cpp's converter does for *arch*."""
     import gguf
     import numpy as np
     from safetensors.numpy import load_file
 
-    source = FIXTURES / "tiny_llama"
     config = json.loads((source / "config.json").read_text())
-    weights = load_file(str(source / "model.safetensors"))
-    tok = json.loads((FIXTURES / "tokenizer" / "tokenizer.json").read_text())
+    weights = {}
+    for shard in sorted(source.glob("model*.safetensors")):
+        weights.update(load_file(str(shard)))
+    tok = json.loads(tokenizer_json.read_text())
     vocab = sorted(tok["model"]["vocab"].items(), key=lambda item: item[1])
     added = {token["id"] for token in tok["added_tokens"]}
     names = {
         "input_layernorm": "attn_norm", "post_attention_layernorm": "ffn_norm",
         "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k", "self_attn.v_proj": "attn_v",
         "self_attn.o_proj": "attn_output", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
-        "mlp.down_proj": "ffn_down",
+        "mlp.down_proj": "ffn_down", "self_attn.q_norm": "attn_q_norm", "self_attn.k_norm": "attn_k_norm",
     }
-    for suffix, kind in (("", np.float32), ("-f16", np.float16), ("-q8_0", "Q8_0"), ("-q4_0", "Q4_0")):
-        writer = gguf.GGUFWriter(str(source / f"model{suffix}.gguf"), "llama")
-        writer.add_name("tiny llama")
+    for suffix, kind in kinds.items():
+        writer = gguf.GGUFWriter(str(source / f"model{suffix}.gguf"), arch)
+        writer.add_name(f"tiny {arch}")
         writer.add_block_count(config["num_hidden_layers"])
         writer.add_context_length(config["max_position_embeddings"])
         writer.add_embedding_length(config["hidden_size"])
@@ -491,33 +596,37 @@ def tiny_gguf():
         writer.add_rope_freq_base(config["rope_parameters"]["rope_theta"])
         writer.add_layer_norm_rms_eps(config["rms_norm_eps"])
         writer.add_vocab_size(config["vocab_size"])
-        writer.add_rope_dimension_count(config["head_dim"])
+        if arch == "llama":
+            writer.add_rope_dimension_count(config["head_dim"])
+        else:
+            writer.add_key_length(config["head_dim"])
+            writer.add_value_length(config["head_dim"])
         writer.add_tokenizer_model("gpt2")
-        writer.add_tokenizer_pre("smollm")
+        writer.add_tokenizer_pre(pre)
         writer.add_token_list([token for token, _ in vocab])
         writer.add_token_types([3 if id in added else 1 for _, id in vocab])
         writer.add_token_merges([merge if isinstance(merge, str) else " ".join(merge) for merge in tok["model"]["merges"]])
-        writer.add_bos_token_id(1)
-        writer.add_eos_token_id(2)
+        writer.add_bos_token_id(config["bos_token_id"])
+        writer.add_eos_token_id(config["eos_token_id"])
         for name, tensor in weights.items():
             if name.startswith("model.layers."):
                 _, _, layer, rest = name.split(".", 3)
                 part, last = rest.rsplit(".", 1)
                 key = f"blk.{layer}.{names[part]}.{last}"
-                if part == "self_attn.q_proj":
+                if arch == "llama" and part == "self_attn.q_proj":
                     tensor = gguf_permute(tensor, config["num_attention_heads"])
-                elif part == "self_attn.k_proj":
+                elif arch == "llama" and part == "self_attn.k_proj":
                     tensor = gguf_permute(tensor, config["num_key_value_heads"])
             else:
                 key = {"model.embed_tokens.weight": "token_embd.weight", "model.norm.weight": "output_norm.weight",
                        "lm_head.weight": "output.weight"}[name]
             if tensor.ndim == 1:
                 writer.add_tensor(key, tensor.astype(np.float32))
-            elif isinstance(kind, str):
+            elif kind in ("Q8_0", "Q4_0"):
                 qtype = getattr(gguf.GGMLQuantizationType, kind)
                 writer.add_tensor(key, gguf.quants.quantize(tensor.astype(np.float32), qtype), raw_dtype=qtype)
             else:
-                writer.add_tensor(key, tensor.astype(kind))
+                writer.add_tensor(key, tensor.astype({"F32": np.float32, "F16": np.float16}[kind]))
         writer.write_header_to_file()
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file()
@@ -605,6 +714,10 @@ if __name__ == "__main__":
         tiny_llama()
     elif sys.argv[1:2] == ["tiny_ministral"]:
         tiny_ministral()
+    elif sys.argv[1:2] == ["tiny_qwen3"]:
+        tiny_qwen3()
+    elif sys.argv[1:2] == ["qwen3"] and len(sys.argv) == 3:
+        qwen3(sys.argv[2])
     elif sys.argv[1:2] == ["tiny_gguf"]:
         tiny_gguf()
     elif sys.argv[1:2] == ["quant"]:

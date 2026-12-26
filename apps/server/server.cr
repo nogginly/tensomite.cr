@@ -39,12 +39,14 @@ system = nil.as(String?)
 prompt = nil.as(String?)
 max_tokens, temperature, top_k, seed = 64, 1.0, 0, 0
 top_p, min_p = 1.0, 0.0
+thinking = true
 stops = [] of String
 
 OptionParser.parse do |parser|
   parser.banner = "Usage: server [options]\n       server generate [options] PROMPT"
   parser.on("--model PATH", "Directory of a GPT-2 or Llama-family model, or a Llama GGUF file (#{model_dir})") { |dir| model_dir = dir }
   parser.on("--system TEXT", "System message for chats without one (the chat template's, if any)") { |value| system = value }
+  parser.on("--no-think", "In `chat`, have a model that thinks first answer at once") { thinking = false }
   parser.on("--heads N", "Attention heads (n_head in the model's config.json, or 12)") { |value| heads = value.to_i }
   parser.on("--device NAME", "#{devices.keys.join(", ")} (#{device_name})") { |name| device_name = name }
   parser.on("--host HOST", "Address to listen on (#{host})") { |value| host = value }
@@ -92,7 +94,7 @@ if chat
     break unless line = gets
     next if line.blank?
     messages << Tensomite::Serve::Message.new("user", line)
-    request = Tensomite::Serve::Request.new("", max_tokens, temperature, top_k, stops, seed, messages, top_p, min_p)
+    request = Tensomite::Serve::Request.new("", max_tokens, temperature, top_k, stops, seed, messages, top_p, min_p, thinking)
     completion = begin
       engine.complete(request) { |piece| print piece; STDOUT.flush }
     rescue ex : Tensomite::Serve::RequestError

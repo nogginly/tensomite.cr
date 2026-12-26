@@ -519,8 +519,11 @@ module Tensomite
   # Llama: *heads* query heads share *kv_heads* key and value heads, each shared
   # by `heads / kv_heads` consecutive query heads.
   #
+  # With *qk_norm_eps*, each head's queries and keys pass an RMS norm of that
+  # epsilon before they are rotated, as in Qwen3; the heads share its weight.
+  #
   # Its parts are named as in Hugging Face's Llama (`q_proj`, `k_proj`,
-  # `v_proj`, `o_proj`). The keys and values held in a
+  # `v_proj`, `o_proj`) and Qwen3 (`q_norm`, `k_norm`). The keys and values held in a
   # `CausalSelfAttention::Cache` have *kv_heads* heads.
   class GroupedQueryAttention < Module
     getter heads : Int32
@@ -529,16 +532,22 @@ module Tensomite
     getter k_proj : Linear
     getter v_proj : Linear
     getter o_proj : Linear
+    getter q_norm : RMSNorm?
+    getter k_norm : RMSNorm?
     @qkv : Tensor? = nil
 
     def initialize(width : Int32, @heads : Int32, @kv_heads : Int32, head_width : Int32 = width // heads,
                    bias : Bool = false, init : Init = Init.normal(0.02),
-                   rng : Random = Tensomite.rng, device : Device = CPU.default)
+                   rng : Random = Tensomite.rng, device : Device = CPU.default, qk_norm_eps : Float64? = nil)
       raise ShapeError.new("#{heads} query heads do not group into #{kv_heads} key and value heads") unless kv_heads > 0 && heads % kv_heads == 0
       @q_proj = Linear.new(width, heads * head_width, bias: bias, init: init, rng: rng, device: device)
       @k_proj = Linear.new(width, kv_heads * head_width, bias: bias, init: init, rng: rng, device: device)
       @v_proj = Linear.new(width, kv_heads * head_width, bias: bias, init: init, rng: rng, device: device)
       @o_proj = Linear.new(heads * head_width, width, bias: bias, init: init, rng: rng, device: device)
+      if qk_norm_eps
+        @q_norm = RMSNorm.new(head_width, qk_norm_eps, device: device)
+        @k_norm = RMSNorm.new(head_width, qk_norm_eps, device: device)
+      end
     end
 
     # Returns the attention of *x*, `[batch * length, width]`, under *mask*,
@@ -547,7 +556,8 @@ module Tensomite
     # *cache*.
     #
     # 1. Projects *x* to queries `[batch, heads, length, head width]`, and keys
-    #    and values `[batch, kv_heads, length, head width]`.
+    #    and values `[batch, kv_heads, length, head width]`, and normalises
+    #    each head's queries and keys if it has norms for them.
     # 2. Rotates queries and keys by position, and scales the queries if *rope*
     #    does (see `RotaryEmbedding::Yarn`).
     # 3. Appends the keys and values to *cache*, if given.
@@ -626,16 +636,25 @@ module Tensomite
     end
 
     # Returns the queries, keys and values of *x*: from one product of the
-    # joined projections while `#merge`'s join holds, else from three.
+    # joined projections while `#merge`'s join holds, else from three; the
+    # queries and keys are normalised head by head when there are norms.
     private def project(x : Tensor) : {Tensor, Tensor, Tensor}
       parts = [q_proj, k_proj, v_proj]
       if (joined = @qkv) && Linear.merged?(parts, joined)
         all = Linear.apply(x, joined)
         sizes = parts.map { |part| part.weight.value.dtype.block? ? part.weight.value.shape[0] : part.weight.value.shape[1] }
-        {all.slice(1, 0, sizes[0]), all.slice(1, sizes[0], sizes[0] + sizes[1]), all.slice(1, sizes[0] + sizes[1], sizes.sum)}
+        q, k, v = all.slice(1, 0, sizes[0]), all.slice(1, sizes[0], sizes[0] + sizes[1]), all.slice(1, sizes[0] + sizes[1], sizes.sum)
       else
-        {q_proj.call(x), k_proj.call(x), v_proj.call(x)}
+        q, k, v = q_proj.call(x), k_proj.call(x), v_proj.call(x)
       end
+      {normalise(q, heads, q_norm), normalise(k, kv_heads, k_norm), v}
+    end
+
+    # Returns *x*, `[rows, count * head width]`, with each head's features
+    # normalised by *norm*, or *x* itself without one.
+    private def normalise(x : Tensor, count : Int32, norm : RMSNorm?) : Tensor
+      return x unless norm
+      norm.call(x.reshape([x.shape[0], count, x.shape[1] // count])).reshape(x.shape)
     end
 
     private def split(x : Tensor, batch : Int32, length : Int32, count : Int32, head_width : Int32) : Tensor

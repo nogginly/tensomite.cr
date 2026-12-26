@@ -169,7 +169,7 @@ Met (25 Oct 2026, the Linux container and the M5 Pro):
     - Part 3, Gemma 4 12B: layers that alternate windowed and full attention, each with its own head width, key and value heads and rotary settings, and caches that drop what a window no longer sees; norms after the attention and the MLP; GELU gating; soft-capped logits; Gemma's tokeniser; `Q6_K`, which its published `Q4_0` file uses for one tensor, the embeddings.
     - Part 4, Muse Glimmer 1.5 30B: attention gated by a sigmoid, scaled query and key norms, layers without rotary embeddings, and `Q4_K`, the format of its published GGUF.
     - Exit: each model's greedy continuation matches the reference implementation's on fixed prompts, on the CPU and on one GPU; each chats through the OpenAI-style API with its own template; and decode speed is recorded beside llama.cpp's.
-    - Done: the serving engine is in the shard as `tensomite/serve`, beside a `tensomite/core` without the AI layers (Q-GY); part 1, but for Ministral's decode speed beside llama.cpp's.
+    - Done: the serving engine is in the shard as `tensomite/serve`, beside a `tensomite/core` without the AI layers (Q-GY); parts 1 and 2, but for a greedy run of each on a GPU and their decode speed beside llama.cpp's.
     - Chat templates are written in Crystal, one per model family, and checked against the published ones' text (Q-GZ).
     - Open until part 4 is done: whether mixture-of-experts models follow, starting with Inkling 2 Mini (Q-HA).
 
@@ -326,6 +326,8 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EM](DECISIONS.md#decision-em): `BF16` and `F16` compute, models and training (decided).
 - [EN](DECISIONS.md#decision-en): the next models, dense ones first (decided; mixture-of-experts models open).
 - [EO](DECISIONS.md#decision-eo): tiles for quantised prefill (decided, built and timed on both GPUs).
+- [EP](DECISIONS.md#decision-ep): which of Ministral 3's two chat templates to follow (decided).
+- [EQ](DECISIONS.md#decision-eq): a model's thoughts stay in its text (decided).
 
 ## Risks
 

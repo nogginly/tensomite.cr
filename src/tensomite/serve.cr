@@ -37,7 +37,8 @@ module Tensomite
       seed : Int32 = 0,
       messages : Array(Message)? = nil,
       top_p : Float64 = 1.0,
-      min_p : Float64 = 0.0
+      min_p : Float64 = 0.0,
+      thinking : Bool = true
 
     # A finished completion: its text, the tokens it read and wrote, and why it
     # ended, `"stop"` for the end-of-text token or a stop string and `"length"` for
@@ -110,8 +111,9 @@ module Tensomite
 
       # Returns an engine for the model in *dir*, named after the directory.
       #
-      # A directory whose `config.json` has `model_type` `llama` holds a Llama-family
-      # model, with `model.safetensors` and `tokenizer.json`; generation also ends
+      # A directory whose `config.json` has `model_type` `llama` or `qwen3` holds a
+      # Llama-family model, with `model.safetensors`, whole or in shards, and
+      # `tokenizer.json`; generation also ends
       # at its `eos_token_id`, and chats follow its chat template, in
       # `chat_template.jinja` or `tokenizer_config.json`. Otherwise it holds a
       # GPT-2, with `model.gguf`, as `finetune --quantize` exports one, or else
@@ -122,7 +124,7 @@ module Tensomite
       def self.load(dir : String, heads : Int32? = nil, device : Device = CPU.default) : Engine
         return load_gguf(dir, device) if dir.ends_with?(".gguf")
         name = File.basename(File.expand_path(dir))
-        if Serve.model_type(dir) == "llama"
+        if Serve.model_type(dir).in?("llama", "qwen3")
           tokenizer = BPE.from_json(File.join(dir, "tokenizer.json"))
           model = Llama.load(dir, device)
           ends = ["<|endoftext|>", "<|im_end|>"].compact_map { |token| tokenizer.id?(token) }
@@ -159,14 +161,15 @@ module Tensomite
 
       # Returns the token ids of *messages* in the model's chat template, with
       # `#system` first when they do not start with a system message, its dates
-      # those of *now*. Raises `RequestError` for a model that cannot chat, or a
-      # chat its template does not allow.
-      def chat_ids(messages : Array(Message), now : Time = Time.local) : Array(Int32)
+      # those of *now*, and *thinking* first or not (see `ChatTemplate#ids`).
+      # Raises `RequestError` for a model that cannot chat, or a chat its
+      # template does not allow.
+      def chat_ids(messages : Array(Message), now : Time = Time.local, thinking : Bool = true) : Array(Int32)
         template = @template || raise RequestError.new(Serve::NO_TEMPLATE)
         system = @system.try do |text|
           text.gsub("{today}", now.to_s("%F")).gsub("{yesterday}", now.shift(days: -1).to_s("%F"))
         end
-        template.ids(messages, system)
+        template.ids(messages, system, thinking)
       end
 
       private def prompt_ids(text : String) : Array(Int32)
@@ -198,7 +201,7 @@ module Tensomite
       # 3. Yields the text not yet yielded, less the tail that could begin a stop
       #    string.
       private def run(request : Request, & : String ->) : Completion
-        prompt = request.messages.try { |messages| chat_ids(messages) } || prompt_ids(request.prompt)
+        prompt = request.messages.try { |messages| chat_ids(messages, thinking: request.thinking) } || prompt_ids(request.prompt)
         raise RequestError.new("the prompt is empty") if prompt.empty?
         context = @decoder.context
         if prompt.size >= context

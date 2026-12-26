@@ -39,8 +39,8 @@ describe "BPE.from_json" do
 
   it "rejects tokenisers it would get wrong" do
     json = JSON.parse(File.read("#{dir}/tokenizer.json")).as_h
-    json["normalizer"] = JSON.parse(%({"type": "NFC"}))
-    expect_raises(Error, /normalizers/) { BPE.from_json(write_json(json.to_json)) }
+    json["normalizer"] = JSON.parse(%({"type": "NFKC"}))
+    expect_raises(Error, /normalizer/) { BPE.from_json(write_json(json.to_json)) }
     json["normalizer"] = JSON::Any.new(nil)
     json["pre_tokenizer"] = JSON.parse(%({"type": "Whitespace"}))
     expect_raises(Error, /pre-tokenizer/) { BPE.from_json(write_json(json.to_json)) }
@@ -81,6 +81,33 @@ describe "BPE.from_json with Tekken's pre-tokeniser" do
       bpe.encode(example.text).should eq example.ids
       bpe.decode(example.ids).should eq example.decoded
     end
+  end
+end
+
+describe "BPE.from_json with Qwen's pre-tokeniser and NFC" do
+  dir = "#{__DIR__}/fixtures/tiny_qwen3"
+  bpe = BPE.from_json("#{dir}/tokenizer.json")
+
+  it "encodes and decodes like Hugging Face's tokenizers" do
+    token_cases("#{dir}/expected.json").each do |example|
+      bpe.encode(example.text).should eq example.ids
+      bpe.decode(example.ids).should eq example.decoded
+    end
+  end
+
+  it "takes an empty subword prefix or suffix, as Qwen3's file has, for none" do
+    json = JSON.parse(File.read("#{dir}/tokenizer.json")).as_h
+    model = json["model"].as_h
+    marked = ->(text : String) do
+      marks = {"continuing_subword_prefix" => JSON::Any.new(text), "end_of_word_suffix" => JSON::Any.new(text)}
+      BPE.from_json(write_json(json.merge({"model" => JSON::Any.new(model.merge(marks))}).to_json))
+    end
+    marked.call("").encode("Hello").should eq bpe.encode("Hello")
+    expect_raises(Error, /byte-level BPE/) { marked.call("##") }
+  end
+
+  it "encodes composed and decomposed text alike" do
+    bpe.encode("cafe\u0301").should eq bpe.encode("caf\u00e9")
   end
 end
 

@@ -1,8 +1,9 @@
 require "json"
 
 module Tensomite
-  # A Llama-family decoder, such as SmolLM2 or Ministral 3, loaded from a Hugging Face model
-  # directory (its `config.json` and `model.safetensors`) or from a GGUF file.
+  # A Llama-family decoder, such as SmolLM2, Ministral 3 or Qwen3, loaded from a
+  # Hugging Face model directory (its `config.json` and `model.safetensors`,
+  # whole or in shards) or from a GGUF file.
   #
   # ```
   # model = Llama.load("models/smollm2-135m-instruct")
@@ -20,22 +21,25 @@ module Tensomite
   # contiguous copy on the host (see `Device#prefers_transposed_weights?`).
   class Llama < Module
     # Sizes of the model, and the constants of its rotary embeddings and norms.
+    # With *qk_norm*, attention normalises each head's queries and keys, as
+    # Qwen3's does.
     record Config,
       layers : Int32, heads : Int32, kv_heads : Int32, width : Int32, hidden : Int32,
       head_width : Int32, context : Int32, vocab : Int32,
       rope_theta : Float64 = 10_000.0, eps : Float64 = 1e-5, tied : Bool = true,
-      rope_scaling : RotaryEmbedding::Yarn? = nil do
+      rope_scaling : RotaryEmbedding::Yarn? = nil, qk_norm : Bool = false do
       # Returns the configuration in a Hugging Face `config.json`.
       #
       # Raises `Error` for a configuration this model would run wrongly, such as
-      # rotary embeddings scaled other than by YaRN, or biases in the MLP.
+      # rotary embeddings scaled other than by YaRN, biases in the MLP, or
+      # attention over a sliding window.
       def self.from_json(json : String) : Config
         config = JSON.parse(json)
         unless config["rope_scaling"]?.try(&.raw).nil?
           raise Error.new("rope_scaling #{config["rope_scaling"].to_json} is not supported")
         end
         rope = config["rope_parameters"]? || config
-        %w[attention_bias mlp_bias].each do |flag|
+        %w[attention_bias mlp_bias use_sliding_window].each do |flag|
           raise Error.new("#{flag} is not supported") if config[flag]?.try(&.as_bool)
         end
         width, heads = config["hidden_size"].as_i, config["num_attention_heads"].as_i
@@ -47,7 +51,8 @@ module Tensomite
           context: config["max_position_embeddings"].as_i, vocab: config["vocab_size"].as_i,
           rope_theta: rope["rope_theta"]?.try { |theta| theta.as_f? || theta.as_i.to_f } || 10_000.0,
           eps: config["rms_norm_eps"]?.try { |eps| eps.as_f? || eps.as_i.to_f } || 1e-5,
-          tied: config["tie_word_embeddings"]?.try(&.as_bool) || false, rope_scaling: rope_scaling(rope))
+          tied: config["tie_word_embeddings"]?.try(&.as_bool) || false, rope_scaling: rope_scaling(rope),
+          qk_norm: config["model_type"]?.try(&.as_s?) == "qwen3")
       end
 
       # Returns the scaling in `rope_parameters`, or `nil` for none, with the
@@ -69,8 +74,9 @@ module Tensomite
       end
     end
 
-    # The GGUF architectures this model runs: Llama, and Ministral 3's text model.
-    GGUF_ARCHITECTURES = {"llama", "mistral3"}
+    # The GGUF architectures this model runs: Llama, Ministral 3's text model,
+    # and Qwen3.
+    GGUF_ARCHITECTURES = {"llama", "mistral3", "qwen3"}
 
     # Returns the configuration in a GGUF file's metadata, whose keys start with
     # its architecture's name, as `llama.block_count`. The head is tied unless
@@ -91,12 +97,13 @@ module Tensomite
         layers: key.call("block_count").as_i, heads: heads,
         kv_heads: find.call("attention.head_count_kv").try(&.as_i) || heads,
         width: width, hidden: key.call("feed_forward_length").as_i,
-        head_width: find.call("rope.dimension_count").try(&.as_i) || width // heads,
+        head_width: (find.call("rope.dimension_count") || find.call("attention.key_length")).try(&.as_i) || width // heads,
         context: key.call("context_length").as_i,
         vocab: find.call("vocab_size").try(&.as_i) || file.entries["token_embd.weight"].shape[0],
         rope_theta: find.call("rope.freq_base").try(&.as_f) || 10_000.0,
         eps: key.call("attention.layer_norm_rms_epsilon").as_f,
-        tied: !file.has_key?("output.weight"), rope_scaling: rope_scaling(file, arch))
+        tied: !file.has_key?("output.weight"), rope_scaling: rope_scaling(file, arch),
+        qk_norm: arch == "qwen3")
     end
 
     # Returns the scaling of rotary embeddings and queries in the metadata of
@@ -130,6 +137,8 @@ module Tensomite
       "self_attn.k_proj.weight"         => "attn_k.weight",
       "self_attn.v_proj.weight"         => "attn_v.weight",
       "self_attn.o_proj.weight"         => "attn_output.weight",
+      "self_attn.q_norm.weight"         => "attn_q_norm.weight",
+      "self_attn.k_norm.weight"         => "attn_k_norm.weight",
       "mlp.gate_proj.weight"            => "ffn_gate.weight",
       "mlp.up_proj.weight"              => "ffn_up.weight",
       "mlp.down_proj.weight"            => "ffn_down.weight",
@@ -150,7 +159,8 @@ module Tensomite
     class Block < Module
       def initialize(config : Config, build : Builder)
         @input_layernorm = build.rmsnorm(config.width, config.eps)
-        @self_attn = build.grouped_attention(config.width, config.heads, config.kv_heads, config.head_width, bias: false)
+        @self_attn = build.grouped_attention(config.width, config.heads, config.kv_heads, config.head_width, bias: false,
+          qk_norm_eps: config.qk_norm ? config.eps : nil)
         @post_attention_layernorm = build.rmsnorm(config.width, config.eps)
         @mlp = build.swiglu(config.width, config.hidden)
       end
@@ -216,9 +226,11 @@ module Tensomite
 
     # Returns the model at *path*, with its weights on *device*: a GGUF file
     # when *path* ends in `.gguf`, else a Hugging Face directory, from its
-    # `config.json` and `model.safetensors`. Float weights load in *dtype*,
+    # `config.json` and `model.safetensors`, or the shards that
+    # `model.safetensors.index.json` lists. Float weights load in *dtype*,
     # `F32`, `BF16` or `F16`, whatever the file holds, and the model computes
-    # in it (see `Module#to(dtype)`).
+    # in it (see `Module#to(dtype)`). When the configuration ties the head to
+    # the embeddings, a head in the file, as Qwen3-0.6B's has, is not read.
     #
     # ```
     # model = Llama.load("models/smollm2-135m-instruct", dtype: DType::BF16) # as stored, half of F32's memory
@@ -226,8 +238,10 @@ module Tensomite
     def self.load(path : String, device : Device = CPU.default, dtype : DType = DType::F32) : Llama
       return load(GGUF.open(path), device, dtype) if path.ends_with?(".gguf")
       config = Config.from_json(File.read(File.join(path, "config.json")))
+      weights = %w[model.safetensors model.safetensors.index.json].map { |file| File.join(path, file) }
       new(config, Builder.new(device: device, init: Init.placeholder))
-        .load(File.join(path, "model.safetensors"), transposed: TRANSPOSED, dtype: dtype)
+        .load(weights.find(weights.first) { |file| File.exists?(file) }, transposed: TRANSPOSED, dtype: dtype,
+          ignore: config.tied ? /^lm_head\.weight$/ : nil)
         .tap(&.merge_projections)
     end
 
@@ -238,12 +252,14 @@ module Tensomite
     #    one or for any tensor left over, and converts float tensors to *dtype*.
     # 3. Undoes llama.cpp's reordering of each head's query and key rows,
     #    which pairs features `(2i, 2i + 1)` for its own rotary embeddings,
-    #    back to Hugging Face's `(i, i + width/2)`.
+    #    back to Hugging Face's `(i, i + width/2)`. Qwen3's files keep Hugging
+    #    Face's order.
     # 4. Transposes each float `Linear` weight, stored `[outputs, inputs]`, into
     #    tensomite's `[inputs, outputs]`, as `Module.transposed` does. Quantised
     #    weights stay as they are stored, the layout `Linear` applies them in.
     def self.load(file : GGUF, device : Device = CPU.default, dtype : DType = DType::F32) : Llama
       config = config(file)
+      reordered = file.metadata["general.architecture"].as_s != "qwen3"
       model = new(config, Builder.new(device: device, init: Init.placeholder))
       used = Set(String).new
       model.named_params.each do |name, param|
@@ -253,7 +269,7 @@ module Tensomite
         value = Module.converted(file[key, device], dtype)
         if TRANSPOSED.matches?(name)
           heads = name.ends_with?("q_proj.weight") ? config.heads : name.ends_with?("k_proj.weight") ? config.kv_heads : nil
-          value = unpermute(value, heads) if heads
+          value = unpermute(value, heads) if heads && reordered
           value = Module.transposed(value) unless value.dtype.block?
         end
         expected = value.dtype.block? && TRANSPOSED.matches?(name) ? param.shape.reverse : param.shape

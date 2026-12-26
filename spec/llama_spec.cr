@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "json"
+require "file_utils"
 
 # Reference outputs from scripts/make_fixtures.py: PyTorch's Llama run on the
 # same weights and Hugging Face's tokenizers on the same tokeniser.
@@ -90,6 +91,80 @@ describe "Llama on the tiny Ministral 3 reference model" do
         end
       end
     end
+  end
+end
+
+describe "Llama on the tiny Qwen3 reference model" do
+  dir = "#{__DIR__}/fixtures/tiny_qwen3"
+  expected = LlamaExpected.read("#{dir}/logits.json")
+
+  it "reads query and key norms from config.json, and refuses a sliding window" do
+    json = File.read("#{dir}/config.json")
+    Llama::Config.from_json(json).qk_norm.should be_true
+    sliding = JSON.parse(json).as_h.merge({"use_sliding_window" => JSON::Any.new(true)})
+    expect_raises(Error, /use_sliding_window/) { Llama::Config.from_json(sliding.to_json) }
+  end
+
+  (DEVICES + GPUS).each do |device|
+    describe "on #{device.class}" do
+      model = Llama.load(dir, device)
+
+      it "matches the reference logits within 1e-4, from shards" do
+        expected.error(model.forward(expected.prompt_ids, model.new_cache)).should be < 1e-4
+      end
+
+      it "decodes greedily like the reference" do
+        model.generate(expected.prompt_ids, expected.greedy.size).should eq expected.greedy
+      end
+
+      it "gives a batch's rows their own logits" do
+        rows = [expected.prompt_ids.first(9), expected.prompt_ids.first(3)]
+        alone = rows.flat_map { |ids| model.forward_last(ids, model.new_cache).to_a(Float32) }
+        together = model.forward_last(rows, model.new_batch_cache(rows: 2, capacity: 16)).to_a(Float32)
+        together.zip(alone).max_of { |a, b| (a - b).abs }.should be < 1e-4
+      end
+
+      it "gives an uncached pass, in each attention form, the reference logits" do
+        ids = Tensor.from(expected.prompt_ids, [1, expected.prompt_ids.size], device)
+        AttentionForm.each do |form|
+          model.attention_form = form
+          expected.error(model.forward(ids)).should be < 1e-4
+        end
+      end
+
+      if device.shape_invariant?
+        it "gives bit-identical logits in prefill and in one-by-one decode" do
+          whole = model.forward(expected.prompt_ids, model.new_cache).to_a(Float32)
+          decode_one_by_one(model, expected.prompt_ids).should eq whole
+        end
+      end
+    end
+  end
+
+  it "leaves out a head the file holds but the configuration ties to the embeddings" do
+    copy = File.tempname("tied")
+    FileUtils.mkdir(copy)
+    FileUtils.cp("#{dir}/config.json", copy)
+    file = SafeTensors.open("#{dir}/model.safetensors.index.json")
+    tensors = file.names.to_h { |name| {name, file[name]} }
+    SafeTensors.write("#{copy}/model.safetensors", tensors.merge({"lm_head.weight" => tensors["model.embed_tokens.weight"]}))
+    model = Llama.load(copy)
+    expected.error(model.forward(expected.prompt_ids, model.new_cache)).should be < 1e-4
+  ensure
+    FileUtils.rm_rf(copy) if copy
+  end
+
+  it "stays within rounding when quantised to Q8_0" do
+    model = Llama.load(dir).quantize(DType::Q8_0)
+    expected.error(model.forward(expected.prompt_ids, model.new_cache)).should be < 0.5
+  end
+
+  it "trains: the loss's gradient reaches both norms" do
+    model = Llama.load(dir)
+    ids = Tensor.from(expected.prompt_ids, [1, expected.prompt_ids.size])
+    norms = model.named_params.select { |name, _| name.matches?(/[qk]_norm/) }.values
+    norms.size.should eq 4
+    Tensomite.grad(model.forward(ids).sum, norms.map(&.value)).each { |grad| grad.to_a(Float32).any?(&.!=(0)).should be_true }
   end
 end
 

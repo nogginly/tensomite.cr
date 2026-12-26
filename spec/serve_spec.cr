@@ -214,3 +214,22 @@ describe "Serve.configured_eos" do
     FileUtils.rm_rf(dir) if dir
   end
 end
+
+describe "Serve::Engine on a Qwen3 directory" do
+  dir = "#{__DIR__}/fixtures/tiny_qwen3"
+
+  it "loads shards, and chats in Qwen3's template, thinking or not" do
+    copy = File.tempname("qwen3")
+    FileUtils.cp_r(dir, copy)
+    template = JSON.parse(File.read("#{__DIR__}/fixtures/qwen3/chats.json"))["template"]
+    File.write("#{copy}/tokenizer_config.json", {chat_template: template}.to_json)
+    engine = Serve::Engine.load(copy)
+    engine.template.should be_a Serve::ChatTemplate::Qwen3
+    question = [Serve::Message.new("user", "Hi")]
+    thinking = engine.complete(Serve::Request.new("", max_tokens: 4, temperature: 0.0, messages: question))
+    direct = engine.complete(Serve::Request.new("", max_tokens: 4, temperature: 0.0, messages: question, thinking: false))
+    direct.prompt_tokens.should be > thinking.prompt_tokens
+  ensure
+    FileUtils.rm_rf(copy) if copy
+  end
+end

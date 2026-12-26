@@ -15,7 +15,7 @@ module Tensomite::Serve
   # ```
   abstract class ChatTemplate
     # The families `.for` can return, for messages to people.
-    KNOWN = "ChatML or Mistral's"
+    KNOWN = "ChatML, Qwen3's or Mistral's"
 
     # The system message the published template adds to a chat without one, if any.
     getter default_system : String?
@@ -25,7 +25,9 @@ module Tensomite::Serve
     # its special tokens. Without a *source*, a tokeniser with ChatML's tokens
     # gets ChatML.
     def self.for(source : String?, tokenizer : BPE) : ChatTemplate?
-      if source.nil? || source.includes?("<|im_start|>")
+      if source && Qwen3.template?(source)
+        Qwen3.new(tokenizer) if Qwen3.tokens?(tokenizer)
+      elsif source.nil? || (source.includes?("<|im_start|>") && !source.includes?("<think>"))
         ChatML.new(tokenizer, source) if ChatML.tokens?(tokenizer)
       elsif source.includes?("'[INST]'") && source.includes?("'[SYSTEM_PROMPT]'")
         Mistral.new(tokenizer, source) if Mistral.tokens?(tokenizer)
@@ -34,8 +36,10 @@ module Tensomite::Serve
 
     # Returns the token ids of *messages*, up to where the model's answer
     # begins. *system* comes first when they do not start with a system message
-    # of their own. Raises `RequestError` for a chat the family does not allow.
-    abstract def ids(messages : Array(Message), system : String? = default_system) : Array(Int32)
+    # of their own. Without *thinking*, a model that thinks before it answers is
+    # told not to; other families ignore it. Raises `RequestError` for a chat
+    # the family does not allow.
+    abstract def ids(messages : Array(Message), system : String? = default_system, thinking : Bool = true) : Array(Int32)
 
     # Returns the tokens that end an answer.
     abstract def end_tokens : Array(Int32)
@@ -65,16 +69,87 @@ module Tensomite::Serve
         @default_system = source.try(&.match(/'<\|im_start\|>system\n(.*?)<\|im_end\|>/m)).try(&.[1])
       end
 
-      def ids(messages : Array(Message), system : String? = default_system) : Array(Int32)
-        newline = @tokenizer.encode("\n", special: false)
-        ids = with_system(messages, system).flat_map do |message|
-          [@start] + @tokenizer.encode("#{message.role}\n#{message.content}", special: false) + [@stop] + newline
-        end
-        ids + [@start] + @tokenizer.encode("assistant\n", special: false)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool = true) : Array(Int32)
+        with_system(messages, system).flat_map { |message| message_ids(message) } + answer_ids
       end
 
       def end_tokens : Array(Int32)
         [@stop]
+      end
+
+      private def message_ids(message : Message) : Array(Int32)
+        turn(plain("#{message.role}\n#{message.content}"))
+      end
+
+      private def turn(body : Array(Int32)) : Array(Int32)
+        [@start] + body + [@stop] + plain("\n")
+      end
+
+      private def answer_ids : Array(Int32)
+        [@start] + plain("assistant\n")
+      end
+
+      private def plain(text : String) : Array(Int32)
+        @tokenizer.encode(text, special: false)
+      end
+    end
+
+    # Qwen3's template: ChatML, for a model that writes its thoughts between
+    # `<think>` and `</think>` before it answers.
+    #
+    # Thoughts in the assistant's messages before the user's last are left out,
+    # since the model was trained not to see them; those after it are kept.
+    # Without *thinking*, the answer starts after an empty pair of thoughts.
+    class Qwen3 < ChatML
+      @think : Int32
+      @thought : Int32
+
+      # Returns true when *source* is Qwen3's template, which leaves the model
+      # to open its own thoughts, unlike Qwen3.5's.
+      def self.template?(source : String) : Bool
+        source.includes?("<|im_start|>") && source.includes?("last_query_index") &&
+          source.includes?(%q('<think>\n\n</think>\n\n')) && !source.includes?(%q('<think>\n' ))
+      end
+
+      # Returns true when *tokenizer* has the template's special tokens.
+      def self.tokens?(tokenizer : BPE) : Bool
+        super && {"<think>", "</think>"}.all? { |token| tokenizer.id?(token) }
+      end
+
+      def initialize(tokenizer : BPE)
+        super(tokenizer)
+        @think = tokenizer.specials["<think>"]
+        @thought = tokenizer.specials["</think>"]
+      end
+
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool = true) : Array(Int32)
+        messages = with_system(messages, system)
+        asked = messages.rindex { |message| message.role == "user" && !tool_response?(message.content) } || messages.size - 1
+        ids = messages.each_with_index.flat_map do |message, index|
+          next message_ids(message) unless message.role == "assistant"
+          assistant_ids(message.content, recent: index > asked, last: index == messages.size - 1)
+        end.to_a + answer_ids
+        thinking ? ids : ids + [@think] + plain("\n\n") + [@thought] + plain("\n\n")
+      end
+
+      private def tool_response?(content : String) : Bool
+        content.starts_with?("<tool_response>") && content.ends_with?("</tool_response>")
+      end
+
+      # Returns the ids of an assistant's message. One after the user's last,
+      # *recent*, keeps its thoughts, and when *last* has a place for them even
+      # if there are none.
+      private def assistant_ids(content : String, recent : Bool, last : Bool) : Array(Int32)
+        thoughts = ""
+        if content.includes?("</think>")
+          parts = content.split("</think>")
+          thoughts, content = parts.first.split("<think>").last.strip('\n'), parts.last.lstrip('\n')
+        end
+        if recent && (last || !thoughts.empty?)
+          turn(plain("assistant\n") + [@think] + plain("\n#{thoughts}\n") + [@thought] + plain("\n\n#{content.lstrip('\n')}"))
+        else
+          turn(plain("assistant\n#{content}"))
+        end
       end
     end
 
@@ -112,7 +187,7 @@ module Tensomite::Serve
         literal.gsub(/\\(.)/m) { $1 == "n" ? "\n" : $1 == "t" ? "\t" : $1 }
       end
 
-      def ids(messages : Array(Message), system : String? = default_system) : Array(Int32)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool = true) : Array(Int32)
         raise RequestError.new("a chat must end with a user message") if messages.last?.try(&.role) == "assistant"
         previous = nil
         turns = merge(with_system(messages, system))

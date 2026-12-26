@@ -89,9 +89,9 @@ describe "BPE.from_gguf" do
 
   it "rejects a pre-tokeniser it does not know" do
     path = "#{__DIR__}/fixtures/tiny_llama/model.gguf"
-    metadata = GGUF.open(path).metadata.merge({"tokenizer.ggml.pre" => JSON::Any.new("qwen2")})
+    metadata = GGUF.open(path).metadata.merge({"tokenizer.ggml.pre" => JSON::Any.new("llama-bpe")})
     with_metadata(path, metadata) do |file|
-      expect_raises(Error, /pre-tokeniser qwen2 is not supported/) { BPE.from_gguf(file) }
+      expect_raises(Error, /pre-tokeniser llama-bpe is not supported/) { BPE.from_gguf(file) }
     end
   end
 end
@@ -129,6 +129,20 @@ describe "Llama from GGUF" do
     end
   end
 
+  it "reads a qwen3 file, whose rows are in Hugging Face's order, and its tokeniser" do
+    qwen = "#{__DIR__}/fixtures/tiny_qwen3"
+    file = GGUF.open("#{qwen}/model.gguf")
+    from_gguf, from_safetensors = Llama.load(file), Llama.load(qwen)
+    from_gguf.config.head_width.should eq 16
+    from_gguf.config.qk_norm.should be_true
+    ids = [1, 7, 30, 200, 2, 9]
+    expected = from_safetensors.forward(ids, from_safetensors.new_cache).to_a(Float32)
+    from_gguf.forward(ids, from_gguf.new_cache).to_a(Float32).should eq expected
+    json = JSON.parse(File.read("#{qwen}/expected.json"))
+    bpe = BPE.from_gguf(file)
+    json["texts"].as_a.zip(json["ids"].as_a) { |text, want| bpe.encode(text.as_s).should eq want.as_a.map(&.as_i) }
+  end
+
   it "reads YaRN and query scaling" do
     path = "#{dir}/model.gguf"
     yarn = {
@@ -158,8 +172,8 @@ describe "Llama from GGUF" do
     with_metadata(path, metadata.merge({"mistral3.attention.temperature_scale" => JSON::Any.new(0.1)})) do |file|
       expect_raises(Error, /query scaling without YaRN/) { Llama.load(file) }
     end
-    with_metadata(path, metadata.merge({"general.architecture" => JSON::Any.new("qwen3")})) do |file|
-      expect_raises(Error, /holds a qwen3 model/) { Llama.load(file) }
+    with_metadata(path, metadata.merge({"general.architecture" => JSON::Any.new("gemma3")})) do |file|
+      expect_raises(Error, /holds a gemma3 model/) { Llama.load(file) }
     end
   end
 end
@@ -206,7 +220,7 @@ describe "M15: Ministral 3 from GGUF" do
     end
 
     it "holds every tensor the model needs and no others" do
-      blocks = (0...26).flat_map { |i| Llama::GGUF_BLOCK.values.map { |name| "blk.#{i}.#{name}" } }
+      blocks = (0...26).flat_map { |i| Llama::GGUF_BLOCK.values.reject(/_norm.weight$/).push("attn_norm.weight", "ffn_norm.weight").map { |name| "blk.#{i}.#{name}" } }
       file.names.to_set.should eq (blocks + ["token_embd.weight", "output_norm.weight"]).to_set
     end
 
@@ -218,5 +232,45 @@ describe "M15: Ministral 3 from GGUF" do
     end
   else
     pending "needs TENSOMITE_MINISTRAL_GGUF, Ministral 3 3B's Q8_0 GGUF (see scripts/fetch_ministral_gguf.sh)"
+  end
+end
+
+describe "M15: Qwen3 4B" do
+  fixture = "#{__DIR__}/fixtures/qwen3"
+  check = ->(model : Llama, bpe : BPE) do
+    expected = JSON.parse(File.read("#{fixture}/expected.json"))
+    expected["texts"].as_a.zip(expected["ids"].as_a) { |text, ids| bpe.encode(text.as_s).should eq ids.as_a.map(&.as_i) }
+    logits = JSON.parse(File.read("#{fixture}/logits.json"))
+    prompt = bpe.encode(logits["prompt"].as_s)
+    prompt.should eq logits["prompt_ids"].as_a.map(&.as_i)
+    model.generate(prompt, logits["greedy"].size).should eq logits["greedy"].as_a.map(&.as_i)
+  end
+
+  path = ENV["TENSOMITE_QWEN3_GGUF"]? || ""
+  if File.exists?(path)
+    it "tokenises and answers greedily at Q8_0 as transformers does from the BF16 weights" do
+      file = GGUF.open(path)
+      check.call(Llama.load(file, BLAS.default), BPE.from_gguf(file))
+    end
+  else
+    pending "needs TENSOMITE_QWEN3_GGUF, Qwen3 4B's Q8_0 GGUF (see scripts/fetch_qwen3_gguf.sh)"
+  end
+
+  dir = ENV["TENSOMITE_QWEN3_DIR"]? || ""
+  if File.exists?("#{dir}/model.safetensors.index.json")
+    it "tokenises and answers greedily from shards, quantised to Q8_0 here, as transformers does" do
+      file = SafeTensors.open("#{dir}/model.safetensors.index.json")
+      config = Llama::Config.from_json(File.read("#{dir}/config.json"))
+      model = Llama.new(config, Builder.new(device: BLAS.default, init: Init.placeholder))
+      file.names.to_set.should eq model.named_params.keys.to_set
+      # One tensor at a time, so that the whole model is never held in F32.
+      model.named_params.each do |name, param|
+        value = file[name, BLAS.default].to(DType::F32).realize.detach
+        param.value = value.shape.size == 2 ? value.quantize(DType::Q8_0) : value
+      end
+      check.call(model.merge_projections, BPE.from_json("#{dir}/tokenizer.json"))
+    end
+  else
+    pending "needs TENSOMITE_QWEN3_DIR, Qwen3 4B's directory (see scripts/fetch_qwen3.sh)"
   end
 end

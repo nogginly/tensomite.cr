@@ -65,8 +65,9 @@ module Tensomite
     end
 
     def grouped_attention(width : Int32, heads : Int32, kv_heads : Int32, head_width : Int32 = width // heads,
-                          bias : Bool = @bias, init : Init? = @init) : GroupedQueryAttention
-      GroupedQueryAttention.new(width, heads, kv_heads, head_width, bias: bias, init: init || Init.normal(0.02), rng: rng, device: device)
+                          bias : Bool = @bias, init : Init? = @init, qk_norm_eps : Float64? = nil) : GroupedQueryAttention
+      GroupedQueryAttention.new(width, heads, kv_heads, head_width, bias: bias, init: init || Init.normal(0.02), rng: rng, device: device,
+        qk_norm_eps: qk_norm_eps)
     end
 
     def swiglu(width : Int32, hidden : Int32, init : Init? = @init) : SwiGLU
