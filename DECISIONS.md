@@ -776,3 +776,15 @@ The `F16` file runs in `F32` through the tiled matmul of Decision AD. The quanti
 - **When tiles are used.** A tile takes about as long for one row as for its 64, so short products can lose. On the GB10 small products leave the GPU idle either way, and tiles won or came within about 10% from 4 rows and 24,576 outputs. On the M5 Pro they lost at 16 rows and won or tied at 32, for all five shapes of Ministral's layers; `Auto` uses them there from 24 rows, between the two, and 32,768 outputs.
 - **CUDA no longer gives a thread to each output.** Lanes were faster in every product measured, by 1.4 to 16 times. Ministral's head, one row of 131,072 outputs, takes 1.7 ms on lanes against 4.1.
 - **Metal gives fewer than 16 rows lanes, whatever the outputs.** The head takes 1.6 ms so, against 2.5 with a thread per output. From 16 rows, threads are as fast or faster.
+
+<a id="decision-ep"></a>
+## EP: which of Ministral 3's two chat templates to follow
+
+The newer, in its repository, rather than the one in its GGUF file (decided). It allows every chat the older does and renders it alike, fills in the dates of the default system message, and joins consecutive messages from one side. See Q-GZ.
+
+<a id="decision-eq"></a>
+## EQ: a model's thoughts stay in its text
+
+Qwen3 writes its thoughts between `<think>` and `</think>` before it answers. `Serve::Engine` leaves them in the completion's text, and leaves them out of earlier turns when it renders a chat, as the model's template does (decided). An app that wants to hide or fold them splits the text at `</think>`; one that sends replies back whole needs to do nothing. Some servers move them to a field of their own, `reasoning_content`, which OpenAI's API does not have; that can be added without changing the engine's text.
+
+ChatML with `<think>` in any other template is refused, since each model that thinks opens its thoughts differently: Qwen3.5's template opens them for the model, and SmolLM3's switches them in the system message.

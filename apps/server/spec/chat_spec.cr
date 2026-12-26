@@ -52,6 +52,16 @@ describe "Server::Handler chatting" do
     post_chat(url, body.merge({min_p: "a"})).status_code.should eq 400
   end
 
+  it "reads whether to think from chat_template_kwargs" do
+    thinking = ->(kwargs : String) do
+      json = %({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": #{kwargs}})
+      Server.parse_chat_request(JSON.parse(json))[0].thinking
+    end
+    thinking.call(%({"enable_thinking": false})).should be_false
+    ["{}", "null", %({"enable_thinking": true})].each { |kwargs| thinking.call(kwargs).should be_true }
+    ["1", %({"enable_thinking": "no"})].each { |kwargs| expect_raises(Serve::RequestError) { thinking.call(kwargs) } }
+  end
+
   it "rejects malformed chats with 400" do
     post_chat(url, {messages: [] of String}).status_code.should eq 400
     post_chat(url, {messages: [{role: "robot", content: "hi"}]}).status_code.should eq 400

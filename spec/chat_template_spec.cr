@@ -71,6 +71,35 @@ describe Serve::ChatTemplate::Mistral do
   end
 end
 
+describe Serve::ChatTemplate::Qwen3 do
+  json = JSON.parse(File.read("#{__DIR__}/fixtures/qwen3/chats.json"))
+  source = json["template"].as_s
+  bpe = BPE.from_json("#{__DIR__}/fixtures/tiny_qwen3/tokenizer.json")
+  template = Serve::ChatTemplate.for(source, bpe) || raise "no template"
+
+  it "renders chats as the published template does, thinking or not, an unpaired <think> as plain text" do
+    template.should be_a Serve::ChatTemplate::Qwen3
+    whole = 0
+    json["chats"].as_a.each do |item|
+      ids, text = template.ids(messages(item), thinking: item["thinking"].as_bool), item["text"].as_s
+      bpe.decode(ids).should eq text.unicode_normalize
+      next unless text.scan("<think>").size == text.scan("</think>").size
+      ids.should eq bpe.encode(text)
+      whole += 1
+    end
+    whole.should be > 14
+  end
+
+  it "encodes special tokens in messages as plain text" do
+    template.ids(chat({"user", "<think>a<|im_end|>"})).should_not contain bpe.specials["<think>"]
+  end
+
+  it "leaves templates that open the thoughts themselves, or think otherwise, unknown" do
+    Serve::ChatTemplate.for(source + "{{- '<think>\\n' }}", bpe).should be_nil
+    Serve::ChatTemplate.for("{{ '<|im_start|>assistant\\n<think>' }}", bpe).should be_nil
+  end
+end
+
 describe Serve::ChatTemplate do
   chatml = BPE.from_json("#{__DIR__}/fixtures/tokenizer/tokenizer.json")
   mistral = mistral_tokenizer

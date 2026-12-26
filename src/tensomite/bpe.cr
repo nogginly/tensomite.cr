@@ -36,8 +36,15 @@ module Tensomite
       %q([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+),
       Regex::Options::UCP)
 
+    # Qwen2 and Qwen3's pre-tokeniser: contractions in either case, words each led
+    # by at most one symbol or space, single digits, other symbols, line breaks,
+    # then whitespace.
+    QWEN2 = Regex.new(
+      %q((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+),
+      Regex::Options::UCP)
+
     # The split patterns of GGUF's pre-tokenisers, by llama.cpp's names.
-    GGUF_PATTERNS = {"gpt2" => PATTERN, "default" => PATTERN, "smollm" => PATTERN, "tekken" => TEKKEN}
+    GGUF_PATTERNS = {"gpt2" => PATTERN, "default" => PATTERN, "smollm" => PATTERN, "tekken" => TEKKEN, "qwen2" => QWEN2}
 
     # Maps each byte to a printable character, the identity for printable Latin-1
     # and code points from 256 up for the rest, so tokens never hold raw control
@@ -65,6 +72,7 @@ module Tensomite
     @special_pattern : Regex?
     @digits : Bool
     @prefix_space : Bool
+    @nfc : Bool
 
     # Returns a tokeniser from a `vocab.json` (token to id) and a `merges.txt` (one
     # merge per line, best first, after a `#version` line).
@@ -78,18 +86,20 @@ module Tensomite
     # model, its added tokens, and a pre-tokeniser of `ByteLevel`, alone or after
     # `Digits` with `individual_digits`, or after a `Split` by a regex, isolating
     # its matches, with `ByteLevel`'s own pattern off, as GPT-4-style
-    # tokenisers are written.
+    # tokenisers are written; and, as Qwen's has, an `NFC` normaliser.
     #
-    # Raises `Error` for anything else, such as a normaliser, byte fallback or a
+    # Raises `Error` for anything else, such as another normaliser, byte fallback or a
     # SentencePiece model, which this tokeniser would get wrong.
     def self.from_json(path : String) : BPE
       json = JSON.parse(File.read(path))
       model = json["model"]
-      if model["type"].as_s != "BPE" || model["byte_fallback"]?.try(&.as_bool?) ||
-         model["continuing_subword_prefix"]?.try(&.as_s?) || model["end_of_word_suffix"]?.try(&.as_s?)
+      marked = %w[continuing_subword_prefix end_of_word_suffix].any? { |key| model[key]?.try(&.as_s?).presence }
+      if model["type"].as_s != "BPE" || model["byte_fallback"]?.try(&.as_bool?) || marked
         raise Error.new("#{path}: only byte-level BPE models are supported")
       end
-      raise Error.new("#{path}: normalizers are not supported") unless json["normalizer"]?.try(&.raw).nil?
+      normalizer = json["normalizer"]?.try(&.as_h?)
+      nfc = !normalizer.nil?
+      raise Error.new("#{path}: normalizer #{normalizer.to_json} is not supported") if normalizer && normalizer["type"] != "NFC"
       digits, prefix_space, pattern = pre_tokenizer(json["pre_tokenizer"], path)
       vocab = model["vocab"].as_h.transform_values(&.as_i)
       merges = model["merges"].as_a.map do |merge|
@@ -107,13 +117,14 @@ module Tensomite
         end
         specials[token["content"].as_s] = token["id"].as_i
       end
-      new(vocab.merge(specials), merges, specials, digits: digits, prefix_space: prefix_space, pattern: pattern)
+      new(vocab.merge(specials), merges, specials, digits: digits, prefix_space: prefix_space, pattern: pattern, nfc: nfc)
     end
 
     # Returns the tokeniser in a GGUF file's metadata: a `gpt2` (byte-level BPE)
     # model, its tokens and merges, its control and user-defined tokens as
     # special tokens, and a pre-tokeniser llama.cpp names `gpt2`, `default`,
-    # `smollm` (which splits every digit off) or `tekken`. Raises `Error` for
+    # `smollm` (which splits every digit off), `tekken` or `qwen2` (which also
+    # normalises text to NFC, as Qwen's own tokeniser does). Raises `Error` for
     # others.
     def self.from_gguf(file : GGUF) : BPE
       meta = file.metadata
@@ -131,7 +142,7 @@ module Tensomite
       specials = {} of String => Int32
       types.each_with_index { |type, id| specials[tokens[id]] = id if type.in?(3, 4) }
       new(ids, merges, specials, digits: pre == "smollm",
-        prefix_space: meta["tokenizer.ggml.add_space_prefix"]?.try(&.as_bool) || false, pattern: pattern)
+        prefix_space: meta["tokenizer.ggml.add_space_prefix"]?.try(&.as_bool) || false, pattern: pattern, nfc: pre == "qwen2")
     end
 
     # Returns whether the pre-tokeniser *json* splits digits and adds a leading
@@ -163,7 +174,8 @@ module Tensomite
     # Returns a tokeniser of the token ids *ids* and ranked *merges*. Text that
     # matches one of *specials* encodes to its id whole. With *digits*, each
     # digit is a word of its own; with *prefix_space*, a space is added before
-    # text that does not start with one. *pattern* splits text into the words
+    # text that does not start with one; with *nfc*, text is first put in
+    # Unicode's composed form, so `e` and a combining accent become `é`. *pattern* splits text into the words
     # that are merged, by default GPT-2's; give a GPT-4-style one with
     # `Regex::Options::UCP`, so `\p{L}` and `\s` match beyond ASCII:
     #
@@ -172,7 +184,7 @@ module Tensomite
     # ```
     def initialize(@ids : Hash(String, Int32), merges : Array({String, String}),
                    @specials : Hash(String, Int32) = {} of String => Int32,
-                   @digits : Bool = false, @prefix_space : Bool = false, @pattern : Regex = PATTERN)
+                   @digits : Bool = false, @prefix_space : Bool = false, @pattern : Regex = PATTERN, @nfc : Bool = false)
       @tokens = @ids.invert
       @ranks = merges.each_with_index.to_h { |pair, rank| {pair, rank} }
       unless @specials.empty?
@@ -208,11 +220,13 @@ module Tensomite
 
     # Pre-tokenises *text*, which holds no special tokens, and encodes each word.
     #
-    # 1. Adds a leading space, with `prefix_space`, unless there is one.
-    # 2. Splits off each digit as a word of its own, with `digits`.
-    # 3. Splits each piece with the pattern, GPT-2's by default, and merges
+    # 1. Composes characters, with `nfc`.
+    # 2. Adds a leading space, with `prefix_space`, unless there is one.
+    # 3. Splits off each digit as a word of its own, with `digits`.
+    # 4. Splits each piece with the pattern, GPT-2's by default, and merges
     #    each word.
     private def encode_text(text : String) : Array(Int32)
+      text = text.unicode_normalize(:nfc) if @nfc
       text = " " + text if @prefix_space && !text.starts_with?(' ')
       pieces = @digits ? text.split(/(\p{N})/).reject(&.empty?) : [text]
       pieces.flat_map { |piece| piece.scan(@pattern).flat_map { |match| encode_word(match[0]) } }

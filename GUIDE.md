@@ -548,7 +548,7 @@ For other weights in safetensors files, `SafeTensors.open(path)` lists them (`na
 
 ## Pretrained models: Llama family
 
-`Llama` loads Llama-family models, such as SmolLM2, from a Hugging Face model directory: its `config.json` gives the sizes and its `model.safetensors` the weights. `scripts/fetch_smollm2.sh` downloads SmolLM2-135M-Instruct into `models/smollm2-135m-instruct`. Its weights ship as `BF16`; they load as `F32`, or as they are with `dtype: DType::BF16`. Compared with GPT-2, the parts are different but play the same roles:
+`Llama` loads Llama-family models, such as SmolLM2, from a Hugging Face model directory: its `config.json` gives the sizes and its `model.safetensors` the weights, or the shards `model.safetensors.index.json` lists. `scripts/fetch_smollm2.sh` downloads SmolLM2-135M-Instruct into `models/smollm2-135m-instruct`. Its weights ship as `BF16`; they load as `F32`, or as they are with `dtype: DType::BF16`. Compared with GPT-2, the parts are different but play the same roles:
 
 GPT-2                                |Llama                                    |What it changes                                                                         
 -------------------------------------|-----------------------------------------|----------------------------------------------------------------------------------------
@@ -591,10 +591,10 @@ file.metadata["llama.attention.head_count_kv"].as_i   # => 3
 
 The file's metadata names its architecture and how its tokeniser splits text, and both must be ones tensomite implements; anything else raises, rather than load and answer wrongly:
 
-Metadata              |Accepted
-----------------------|----------------------------------------
-`general.architecture`|`llama`, `mistral3`
-`tokenizer.ggml.pre`  |`gpt2`, `default`, `smollm`, `tekken`
+Metadata              |Accepted                                      
+----------------------|----------------------------------------------
+`general.architecture`|`llama`, `mistral3`, `qwen3`                  
+`tokenizer.ggml.pre`  |`gpt2`, `default`, `smollm`, `tekken`, `qwen2`
 
 **Ministral 3** is a `mistral3` model with the `tekken` pre-tokeniser. `scripts/fetch_ministral_gguf.sh` downloads the 3B Instruct model at Q8_0 (3.7 GB). Its prompts begin with `<s>` and put the user's words between `[INST]` and `[/INST]`, which `Serve::Engine` does for a chat:
 
@@ -612,7 +612,18 @@ engine.complete(Serve::Request.new("", max_tokens: 64, temperature: 0.1, message
 
 A chat without a system message gets the one the model publishes, about 550 tokens long, with today's and yesterday's dates filled in; `engine.system = nil` leaves it out. Mistral recommends a temperature of 0.1 or less for everyday use.
 
-**Chat templates.** `engine.template` is a `Serve::ChatTemplate`: `ChatML` for models such as SmolLM2, or `Mistral`. Each turns messages into token ids in Crystal, checked against the published Jinja template. A model whose template is of neither kind is refused for chats rather than sent a wrong prompt. To run the model yourself, `engine.chat_ids(messages)` gives the prompt, and `engine.template.not_nil!.end_tokens` where to stop.
+**Qwen3** normalises each attention head's queries and keys (`Llama::Config#qk_norm`), and composes accented characters before splitting text. `scripts/fetch_qwen3_gguf.sh` downloads the 4B model at Q8_0 (4.3 GB), and `scripts/fetch_qwen3.sh` its `BF16` weights in three shards (8 GB); both take the name of another size, such as `Qwen3-0.6B`. `Serve::Engine` loads shards in `F32`, 16 GB for the 4B, so the GGUF file suits it better:
+
+```crystal
+engine = Serve::Engine.load("models/qwen3-4b-gguf/Qwen3-4B-Q8_0.gguf", device: BLAS.default)
+question = [Serve::Message.new("user", "What is 12 + 345?")]
+engine.complete(Serve::Request.new("", max_tokens: 2048, temperature: 0.6, top_k: 20, top_p: 0.95, messages: question))
+engine.complete(Serve::Request.new("", max_tokens: 64, temperature: 0.7, top_k: 20, top_p: 0.8, messages: question, thinking: false))
+```
+
+It thinks before it answers: the text starts with `<think>`, and the answer follows `</think>`, often hundreds of tokens later, so allow for them in `max_tokens`. With `thinking: false` it answers at once. Pass its replies back whole in the next request; the template leaves out the thoughts of earlier turns. The sampling settings above are those Qwen recommends for each mode; it advises against greedy decoding while thinking, which can repeat itself without end.
+
+**Chat templates.** `engine.template` is a `Serve::ChatTemplate`: `ChatML` for models such as SmolLM2, `Qwen3` or `Mistral`. Each turns messages into token ids in Crystal, checked against the published Jinja template. A model whose template is of no kind here is refused for chats rather than sent a wrong prompt. To run the model yourself, `engine.chat_ids(messages)` gives the prompt, and `engine.template.not_nil!.end_tokens` where to stop.
 
 It reaches 262,144 positions from an original 16,384 through YaRN, which slows the rotary pairs that turn slowest, and by scaling queries past the original context (`RotaryEmbedding::Yarn`). Give `new_cache` the capacity a chat needs, since by default it holds the whole context.
 
