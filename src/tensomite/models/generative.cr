@@ -232,6 +232,36 @@ module Tensomite
       result
     end
 
+    # Gives each parameter its tensor in *file*, by the GGUF name that *key*
+    # gives for its own, and changed as the block returns it from the stored one.
+    #
+    # 1. Raises for a tensor that is missing, or that is left over and does not
+    #    match *ignore*.
+    # 2. Converts float tensors to *dtype*.
+    # 3. Transposes each float weight whose parameter matches *transposed*,
+    #    stored `[outputs, inputs]`, into tensomite's `[inputs, outputs]`, as
+    #    `Module.transposed` does. Quantised weights stay as they are stored,
+    #    the layout `Linear` applies them in.
+    protected def read_gguf(file : GGUF, dtype : DType, transposed : Regex, key : String -> String, ignore : Regex? = nil,
+                            & : String, Tensor -> Tensor) : Nil
+      used = Set(String).new
+      named_params.each do |name, param|
+        stored = key.call(name)
+        raise Error.new("#{file.path} lacks #{stored}") unless file.has_key?(stored)
+        used << stored
+        value = Module.converted(file[stored, param.value.device], dtype)
+        shape = param.shape
+        if transposed.matches?(name)
+          value = yield name, value
+          value.dtype.block? ? (shape = shape.reverse) : (value = Module.transposed(value))
+        end
+        raise ShapeError.new("#{stored}: #{file.path} holds #{value.shape}, the model #{shape}") unless value.shape == shape
+        param.value = value
+      end
+      extra = file.names.reject { |name| used.includes?(name) || ignore.try(&.matches?(name)) }
+      raise Error.new("#{file.path} has #{extra.join(", ")}, which the model lacks") unless extra.empty?
+    end
+
     # Computes any parameter that is still to be computed, so that a forward
     # pass reads it rather than computes it and gives its memory back.
     private def realize_weights : Nil

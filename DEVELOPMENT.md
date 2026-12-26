@@ -128,7 +128,8 @@ Fixture          |Contents                                                      
 `tiktoken/`      |a small tiktoken BPE with the GPT-4-style split pattern, converted to `tokenizer.json`, and the ids tiktoken gives                                               |`tiktoken` and `tokenizers`                           
 `tekken/`        |a small BPE with Mistral's Tekken pre-tokeniser, and the ids Hugging Face's `tokenizers` gives                                                                   |`tokenizers`, 0.23 or earlier                         
 `characters/`    |a small BPE over characters with byte fallback, its merges ranked out of order as Gemma's are, and the ids `tokenizers` gives                                    |`tokenizers`                                          
-`gemma4/`        |the ids Gemma 4's own tokeniser gives                                                                                                                            |its `tokenizer.json` and `tokenizers`                 
+`tiny_gemma/`    |a random 4-layer Gemma 4 with a window of 8 positions, as safetensors and GGUF, and its logits past the window                                                   |`torch`, `transformers`, `gguf` and `tokenizers`      
+`gemma4/`        |the ids Gemma 4's own tokeniser gives, and the 12B model's greedy continuation of a chat                                                                         |its `tokenizer.json`, and its files (24 GB)           
 `tiny_ministral/`|a random 2-layer Ministral 3 whose prompt passes its original context of 16 twice, its logits, and YaRN's frequencies and query scales for the 3B model          |`torch` and `transformers`                            
 `ministral/`     |the ids Ministral 3's own tokeniser gives, and `chats.json`: its two published chat templates (Apache 2.0) and chats as they render them                         |its `tokenizer.json` and templates, and `transformers`
 `tiny_qwen3/`    |a random 2-layer Qwen3 in three shards and as GGUF, its logits, and a small BPE with Qwen's pre-tokeniser and NFC, with the ids Hugging Face's `tokenizers` gives|`torch`, `transformers`, `gguf` and `tokenizers`      
@@ -167,9 +168,11 @@ scripts/fetch_qwen3.sh
 TENSOMITE_QWEN3_DIR=models/qwen3-4b crystal spec --release spec/gguf_spec.cr
 ```
 
-Gemma 4's tokeniser specs need its `tokenizer.json` (32 MB):
+Gemma 4's specs run the 12B model from its GGUF file (7.2 GB) against `transformers`' greedy tokens, and check its tokeniser from `tokenizer.json` (32 MB):
 
 ```sh
+scripts/fetch_gemma4_gguf.sh
+TENSOMITE_GEMMA4_GGUF=models/gemma-4-12b-it-gguf/gemma-4-12B-it-Q4_0.gguf crystal spec --release spec/gemma_spec.cr
 mkdir -p models/gemma-4-12b-it && curl -fL -o models/gemma-4-12b-it/tokenizer.json https://huggingface.co/google/gemma-4-12B-it/resolve/main/tokenizer.json
 TENSOMITE_GEMMA4_DIR=models/gemma-4-12b-it crystal spec --release spec/tokenizer_json_spec.cr
 ```

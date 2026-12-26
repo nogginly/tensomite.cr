@@ -14,6 +14,8 @@
     python scripts/make_fixtures.py tekken              # spec/fixtures/tekken/
     python scripts/make_fixtures.py characters          # spec/fixtures/characters/
     python scripts/make_fixtures.py gemma4 DIR          # spec/fixtures/gemma4/
+    python scripts/make_fixtures.py tiny_gemma          # spec/fixtures/tiny_gemma/
+    python scripts/make_fixtures.py gemma4_greedy DIR [IDS] # spec/fixtures/gemma4/greedy.json
     python scripts/make_fixtures.py ministral DIR       # spec/fixtures/ministral/
     python scripts/make_fixtures.py sampling            # spec/fixtures/sampling/
     python scripts/make_fixtures.py rounding            # spec/fixtures/rounding/
@@ -42,7 +44,14 @@ DIR/gguf_template.jinja, `tokenizer.chat_template` in its GGUF file.
 `characters` needs only `tokenizers`: it trains a small BPE over characters
 with byte fallback, as Gemma's is, ranks its merges at random and the runs of
 spaces and line breaks longest first, as Gemma's are, and records the ids it
-gives. `gemma4` records those DIR's tokenizer.json, Gemma 4's, gives.
+gives. `tiny_gemma` builds a random 4-layer Gemma 4 over that vocabulary, with
+a window of 8 positions that its prompt passes, as safetensors and as GGUF,
+and records its logits. `gemma4` records those DIR's tokenizer.json, Gemma 4's, gives.
+`gemma4_greedy` records the greedy continuation of a chat by the 12B model whose
+config.json, tokenizer.json and model.safetensors (24 GB) are in DIR, in BF16. It
+holds one layer in memory at a time, and runs the prompt and a guess at the
+continuation, IDS, separated by commas, in one pass; it runs another from each
+wrong guess.
 `sampling` records which tokens the logits warpers of `transformers` keep.
 `rounding` needs `numpy` and `ml_dtypes`, whose float16 and bfloat16 round
 to nearest, ties to even, as PyTorch's do: it records the bits each gives
@@ -329,11 +338,108 @@ def characters():
     write_token_ids(out, tok, CORPUS + GEMMA_TEXTS)
 
 
+def tiny_gemma():
+    import torch
+    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+
+    out = FIXTURES / "tiny_gemma"
+    out.mkdir(parents=True, exist_ok=True)
+    tokenizer_json = FIXTURES / "characters" / "tokenizer.json"
+    tok = Tokenizer.from_file(str(tokenizer_json))
+    torch.manual_seed(2)
+    config = Gemma4TextConfig(
+        vocab_size=tok.get_vocab_size(), hidden_size=32, intermediate_size=64, num_hidden_layers=4,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8, global_head_dim=16, num_global_key_value_heads=1,
+        attention_k_eq_v=True, layer_types=["sliding_attention", "full_attention"] * 2, sliding_window=8,
+        hidden_size_per_layer_input=0, max_position_embeddings=128, final_logit_softcapping=4.0,
+        initializer_range=0.1,
+    )
+    model = Gemma4ForCausalLM(config).eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "norm" in name:
+                param.uniform_(0.5, 1.5)
+        for layer in model.model.layers:
+            layer.layer_scalar.uniform_(0.5, 1.2)
+    model.save_pretrained(str(out), safe_serialization=True)
+    (out / "generation_config.json").unlink(missing_ok=True)
+    # As Gemma 4's published configuration gives the global layers' sizes.
+    saved = json.loads((out / "config.json").read_text())
+    del saved["per_layer_config"]
+    saved |= {"global_head_dim": 16, "num_global_key_value_heads": 1}
+    (out / "config.json").write_text(json.dumps(saved, indent=2) + "\n")
+    write_llama_logits(out, tok, model, GEMMA_TEXTS[2], lambda count: list(range(count)), 24, 1)
+    write_gguf(out, tokenizer_json, "gemma4", "", {"": "F32"})
+
+
 def gemma4(directory: str):
     tok = Tokenizer.from_file(str(pathlib.Path(directory) / "tokenizer.json"))
     out = FIXTURES / "gemma4"
     out.mkdir(parents=True, exist_ok=True)
     write_token_ids(out, tok, CORPUS + GEMMA_TEXTS)
+
+
+GEMMA_PROMPT = "<bos><|turn>user\nWhat is the capital of France, and what is it known for?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+
+
+def gemma4_greedy(directory: str, guess: str = "", count: int = 24):
+    import torch
+    from transformers import AutoConfig
+    from transformers.models.gemma4_unified import modeling_gemma4_unified as gemma
+
+    source = pathlib.Path(directory)
+    config = AutoConfig.from_pretrained(directory).text_config
+    config._attn_implementation = "eager"
+    prompt = Tokenizer.from_file(str(source / "tokenizer.json")).encode(GEMMA_PROMPT, add_special_tokens=False).ids
+    file = open(source / "model.safetensors", "rb")
+    start = 8 + int.from_bytes(file.read(8), "little")
+    entries = json.loads(file.read(start - 8))
+
+    def tensor(name):
+        entry = entries[name]
+        assert entry["dtype"] == "BF16", name
+        first, last = entry["data_offsets"]
+        data = bytearray(last - first)
+        file.seek(start + first)
+        assert file.readinto(data) == len(data), name
+        return torch.frombuffer(data, dtype=torch.bfloat16).reshape(entry["shape"])
+
+    top = "model.language_model."
+    rope = gemma.Gemma4UnifiedTextRotaryEmbedding(config)
+    norm = gemma.Gemma4UnifiedRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+    norm.load_state_dict({"weight": tensor(top + "norm.weight")}, assign=True)
+
+    def logits(ids):
+        x = tensor(top + "embed_tokens.weight")[ids][None]
+        x = x * torch.tensor(config.hidden_size**0.5).to(x.dtype)
+        positions = torch.arange(len(ids))[None]
+        behind = positions[0][:, None] - positions[0][None]
+        hidden = {"full_attention": behind < 0, "sliding_attention": (behind < 0) | (behind >= config.sliding_window)}
+        for index, kind in enumerate(config.layer_types):
+            with torch.device("meta"):
+                layer = gemma.Gemma4UnifiedTextDecoderLayer(config, index).eval()
+            prefix = f"{top}layers.{index}."
+            layer.load_state_dict({name: tensor(prefix + name) for name in layer.state_dict()}, assign=True)
+            mask = torch.zeros(hidden[kind].shape, dtype=x.dtype).masked_fill(hidden[kind], torch.finfo(x.dtype).min)
+            x = layer(x, shared_kv_states={}, position_embeddings=rope(x, positions, kind), attention_mask=mask[None, None])
+        table = tensor(top + "embed_tokens.weight")
+        cap = config.final_logit_softcapping
+        return torch.tanh(norm(x[0, len(prompt) - 1:]) @ table.T / cap) * cap
+
+    guessed = [int(id) for id in guess.split(",") if id][:count]
+    greedy, gaps = [], []
+    with torch.no_grad():
+        while len(greedy) < count:
+            tail = greedy + guessed[len(greedy):]
+            for row in logits(prompt + tail)[len(greedy):]:
+                best = row.float().topk(2)
+                greedy.append(best.indices[0].item())
+                gaps.append(round((best.values[0] - best.values[1]).item(), 4))
+                if len(greedy) == count or len(greedy) > len(tail) or greedy[-1] != tail[len(greedy) - 1]:
+                    break
+            print(len(greedy), greedy[-1], flush=True)
+    expected = {"prompt": GEMMA_PROMPT, "prompt_ids": prompt, "greedy": greedy, "gaps": gaps}
+    (FIXTURES / "gemma4" / "greedy.json").write_text(json.dumps(expected, ensure_ascii=False))
 
 
 def ministral(directory: str):
@@ -639,6 +745,11 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
         "self_attn.o_proj": "attn_output", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
         "mlp.down_proj": "ffn_down", "self_attn.q_norm": "attn_q_norm", "self_attn.k_norm": "attn_k_norm",
     }
+    if arch == "gemma4":
+        names.update({
+            "post_attention_layernorm": "post_attention_norm", "pre_feedforward_layernorm": "ffn_norm",
+            "post_feedforward_layernorm": "post_ffw_norm",
+        })
     for suffix, kind in kinds.items():
         writer = gguf.GGUFWriter(str(source / f"model{suffix}.gguf"), arch)
         writer.add_name(f"tiny {arch}")
@@ -647,17 +758,21 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
         writer.add_embedding_length(config["hidden_size"])
         writer.add_feed_forward_length(config["intermediate_size"])
         writer.add_head_count(config["num_attention_heads"])
-        writer.add_head_count_kv(config["num_key_value_heads"])
-        writer.add_rope_freq_base(config["rope_parameters"]["rope_theta"])
+        if arch == "gemma4":
+            write_gemma_layers(writer, config)
+        else:
+            writer.add_head_count_kv(config["num_key_value_heads"])
+            writer.add_rope_freq_base(config["rope_parameters"]["rope_theta"])
         writer.add_layer_norm_rms_eps(config["rms_norm_eps"])
         writer.add_vocab_size(config["vocab_size"])
         if arch == "llama":
             writer.add_rope_dimension_count(config["head_dim"])
-        else:
+        elif arch != "gemma4":
             writer.add_key_length(config["head_dim"])
             writer.add_value_length(config["head_dim"])
-        writer.add_tokenizer_model("gpt2")
-        writer.add_tokenizer_pre(pre)
+        writer.add_tokenizer_model("gemma4" if arch == "gemma4" else "gpt2")
+        if pre:
+            writer.add_tokenizer_pre(pre)
         writer.add_token_list([token for token, _ in vocab])
         writer.add_token_types([3 if id in added else 1 for _, id in vocab])
         writer.add_token_merges([merge if isinstance(merge, str) else " ".join(merge) for merge in tok["model"]["merges"]])
@@ -666,8 +781,8 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
         for name, tensor in weights.items():
             if name.startswith("model.layers."):
                 _, _, layer, rest = name.split(".", 3)
-                part, last = rest.rsplit(".", 1)
-                key = f"blk.{layer}.{names[part]}.{last}"
+                part, last = rest.rsplit(".", 1) if "." in rest else (rest, "")
+                key = f"blk.{layer}." + ("layer_output_scale.weight" if part == "layer_scalar" else f"{names[part]}.{last}")
                 if arch == "llama" and part == "self_attn.q_proj":
                     tensor = gguf_permute(tensor, config["num_attention_heads"])
                 elif arch == "llama" and part == "self_attn.k_proj":
@@ -686,6 +801,24 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file()
         writer.close()
+
+
+def write_gemma_layers(writer, config: dict):
+    """Writes what Gemma 4's two kinds of layer have of their own, as llama.cpp's converter does."""
+    import numpy as np
+
+    windowed = [kind == "sliding_attention" for kind in config["layer_types"]]
+    ropes, near, wide = config["rope_parameters"], config["head_dim"], config["global_head_dim"]
+    writer.add_head_count_kv([config["num_key_value_heads"] if near_layer else config["num_global_key_value_heads"] for near_layer in windowed])
+    writer.add_rope_freq_base(ropes["full_attention"]["rope_theta"])
+    writer.add_float32("gemma4.rope.freq_base_swa", ropes["sliding_attention"]["rope_theta"])
+    writer.add_key_length(wide)
+    writer.add_uint32("gemma4.attention.key_length_swa", near)
+    writer.add_sliding_window(config["sliding_window"])
+    writer.add_array("gemma4.attention.sliding_window_pattern", windowed)
+    writer.add_float32("gemma4.final_logit_softcapping", config["final_logit_softcapping"])
+    turning = int(ropes["full_attention"]["partial_rotary_factor"] * wide // 2)
+    writer.add_tensor("rope_freqs.weight", np.array([1.0] * turning + [1e30] * (wide // 2 - turning), dtype=np.float32))
 
 
 def quant():
@@ -783,8 +916,12 @@ if __name__ == "__main__":
         tekken()
     elif sys.argv[1:2] == ["characters"]:
         characters()
+    elif sys.argv[1:2] == ["tiny_gemma"]:
+        tiny_gemma()
     elif sys.argv[1:2] == ["gemma4"] and len(sys.argv) == 3:
         gemma4(sys.argv[2])
+    elif sys.argv[1:2] == ["gemma4_greedy"] and len(sys.argv) in (3, 4):
+        gemma4_greedy(*sys.argv[2:])
     elif sys.argv[1:2] == ["sampling"]:
         sampling()
     elif sys.argv[1:2] == ["ministral"] and len(sys.argv) == 3:

@@ -1,6 +1,6 @@
 ---
 name: run-a-model
-description: Use when asked to load and run a pretrained GPT-2 or Llama-family model (such as SmolLM2, Ministral 3 or Qwen3) with the tensomite shard in Crystal, from safetensors or GGUF files, to generate or stream text, chat with an instruct model, decode many sequences at once, quantise weights to Q8_0, Q4_0 or Q4_1, or serve a model over HTTP with apps/server. Not for training (use train-a-model) or fine-tuning GPT-2 (use finetune-a-model).
+description: Use when asked to load and run a pretrained GPT-2 or Llama-family model (such as SmolLM2, Ministral 3 or Qwen3), or Gemma 4, with the tensomite shard in Crystal, from safetensors or GGUF files, to generate or stream text, chat with an instruct model, decode many sequences at once, quantise weights to Q8_0, Q4_0 or Q4_1, or serve a model over HTTP with apps/server. Not for training (use train-a-model) or fine-tuning GPT-2 (use finetune-a-model).
 ---
 
 # Run a pretrained model with tensomite
@@ -21,6 +21,7 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
    `scripts/fetch_smollm2_gguf.sh`              |the same as GGUF at F16, Q8_0 and Q4_0
    `scripts/fetch_ministral_gguf.sh`            |Ministral 3 3B Instruct as GGUF at Q8_0 (3.7 GB)
    `scripts/fetch_qwen3_gguf.sh`                |Qwen3 4B as GGUF at Q8_0 (4.3 GB)
+   `scripts/fetch_gemma4_gguf.sh`               |Gemma 4 12B as GGUF at Q4_0 (7.2 GB), for `Gemma.load`
 
 3. **Load the model and its tokeniser.**
 
