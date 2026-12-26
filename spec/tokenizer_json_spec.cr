@@ -103,11 +103,65 @@ describe "BPE.from_json with Qwen's pre-tokeniser and NFC" do
       BPE.from_json(write_json(json.merge({"model" => JSON::Any.new(model.merge(marks))}).to_json))
     end
     marked.call("").encode("Hello").should eq bpe.encode("Hello")
-    expect_raises(Error, /byte-level BPE/) { marked.call("##") }
+    expect_raises(Error, /without subword marks/) { marked.call("##") }
   end
 
   it "encodes composed and decomposed text alike" do
     bpe.encode("cafe\u0301").should eq bpe.encode("caf\u00e9")
+  end
+end
+
+describe "BPE.from_json over characters, as Gemma's" do
+  dir = "#{__DIR__}/fixtures/characters"
+  bpe = BPE.from_json("#{dir}/tokenizer.json")
+  json = JSON.parse(File.read("#{dir}/tokenizer.json")).as_h
+
+  it "encodes and decodes like Hugging Face's tokenizers" do
+    token_cases("#{dir}/expected.json").each do |example|
+      bpe.encode(example.text).should eq example.ids
+      bpe.decode(example.ids).should eq example.decoded
+    end
+  end
+
+  it "merges the leftmost pair of the lowest rank first, though its parts' own merges rank later" do
+    ids = %w[a aa aaa aaaa].each_with_index.to_h { |token, id| {token, id} }
+    BPE.new(ids, [{"aa", "aa"}, {"aa", "a"}, {"a", "a"}]).encode("aaaaa").should eq [2, 1]
+  end
+
+  it "gives ids that are the caller's to change" do
+    small = BPE.new({"a" => 0}.merge((0...256).to_h { |byte| {"<0x%02X>" % byte, byte + 1} }), [] of {String, String}, alphabet: :characters)
+    small.encode("a") << 7
+    small.encode("a").should eq [0]
+  end
+
+  it "writes a character it lacks as bytes, and streams them" do
+    ids = bpe.encode("\u{1F9E0}")
+    ids.map { |id| bpe.decode_bytes([id]).to_a }.should eq [[0xF0_u8], [0x9F_u8], [0xA7_u8], [0xA0_u8]]
+    bpe.decode(ids).should eq "\u{1F9E0}"
+  end
+
+  it "rejects tokenisers it would get wrong" do
+    changed = ->(key : String, value : String) { BPE.from_json(write_json(json.merge({key => JSON.parse(value)}).to_json)) }
+    changed.call("pre_tokenizer", "null").encode("a b").should eq bpe.encode("a b")
+    expect_raises(Error, /normalizer/) { changed.call("normalizer", "null") }
+    expect_raises(Error, /normalizer/) { changed.call("normalizer", %({"type": "Prepend", "prepend": "▁"})) }
+    expect_raises(Error, /pre-tokenizer/) { changed.call("pre_tokenizer", %({"type": "Whitespace"})) }
+    expect_raises(Error, /needs the token <0x00>/) { BPE.new({"a" => 0}, [] of {String, String}, alphabet: :characters) }
+  end
+end
+
+describe "M15: Gemma 4's tokeniser" do
+  dir = ENV["TENSOMITE_GEMMA4_DIR"]? || ""
+  if File.exists?("#{dir}/tokenizer.json")
+    it "encodes and decodes like Hugging Face's tokenizers" do
+      bpe = BPE.from_json("#{dir}/tokenizer.json")
+      token_cases("#{__DIR__}/fixtures/gemma4/expected.json").each do |example|
+        bpe.encode(example.text).should eq example.ids
+        bpe.decode(example.ids).should eq example.decoded
+      end
+    end
+  else
+    pending "needs TENSOMITE_GEMMA4_DIR, with Gemma 4's tokenizer.json"
   end
 end
 

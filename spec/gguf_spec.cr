@@ -65,24 +65,25 @@ describe "BPE.from_gguf" do
     end
   end
 
-  it "encodes with Tekken's pattern when the file names it" do
-    dir = "#{__DIR__}/fixtures/tekken"
-    json = JSON.parse(File.read("#{dir}/tokenizer.json"))
-    specials = json["added_tokens"].as_a.map(&.["id"].as_i)
-    vocab = json["model"]["vocab"].as_h.transform_values(&.as_i).to_a.sort_by!(&.last)
-    any = ->(values : Array(String)) { JSON::Any.new(values.map { |value| JSON::Any.new(value) }) }
-    metadata = {
-      "tokenizer.ggml.model"      => JSON::Any.new("gpt2"),
-      "tokenizer.ggml.pre"        => JSON::Any.new("tekken"),
-      "tokenizer.ggml.tokens"     => any.call(vocab.map(&.first)),
-      "tokenizer.ggml.token_type" => JSON::Any.new(vocab.map { |_, id| JSON::Any.new(id.in?(specials) ? 3_i64 : 1_i64) }),
-      "tokenizer.ggml.merges"     => any.call(json["model"]["merges"].as_a.map(&.as_a.join(' ', &.as_s))),
-    }
-    expected = JSON.parse(File.read("#{dir}/expected.json"))
-    with_metadata("#{__DIR__}/fixtures/quant/blocks.gguf", metadata) do |file|
-      bpe = BPE.from_gguf(file)
-      expected["texts"].as_a.zip(expected["ids"].as_a) do |text, ids|
-        bpe.encode(text.as_s).should eq ids.as_a.map(&.as_i)
+  {"tekken"     => {"tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => "tekken"},
+   "characters" => {"tokenizer.ggml.model" => "gemma4"}}.each do |name, kind|
+    it "encodes as the #{name} tokenizer.json when the file names its kind" do
+      dir = "#{__DIR__}/fixtures/#{name}"
+      json = JSON.parse(File.read("#{dir}/tokenizer.json"))
+      specials = json["added_tokens"].as_a.map(&.["id"].as_i)
+      vocab = json["model"]["vocab"].as_h.transform_values(&.as_i).to_a.sort_by!(&.last)
+      any = ->(values : Array(String)) { JSON::Any.new(values.map { |value| JSON::Any.new(value) }) }
+      metadata = kind.transform_values { |value| JSON::Any.new(value) }.merge({
+        "tokenizer.ggml.tokens"     => any.call(vocab.map(&.first)),
+        "tokenizer.ggml.token_type" => JSON::Any.new(vocab.map { |_, id| JSON::Any.new(id.in?(specials) ? 3_i64 : 1_i64) }),
+        "tokenizer.ggml.merges"     => any.call(json["model"]["merges"].as_a.map(&.as_a.join(' ', &.as_s))),
+      })
+      expected = JSON.parse(File.read("#{dir}/expected.json"))
+      with_metadata("#{__DIR__}/fixtures/quant/blocks.gguf", metadata) do |file|
+        bpe = BPE.from_gguf(file)
+        expected["texts"].as_a.zip(expected["ids"].as_a) do |text, ids|
+          bpe.encode(text.as_s).should eq ids.as_a.map(&.as_i)
+        end
       end
     end
   end

@@ -906,7 +906,7 @@ flowchart LR
 
 ### Tokeniser
 
-`BPE` reproduces GPT-2's byte-level byte-pair encoding from a `vocab.json` and a `merges.txt`, or a `tokenizer.json`:
+`BPE` reproduces GPT-2's byte-level byte-pair encoding from a `vocab.json` and a `merges.txt`, a `tokenizer.json` or a GGUF file:
 
 ```mermaid
 flowchart LR
@@ -920,7 +920,10 @@ flowchart LR
 - **Every byte maps to a printable character** (space becomes `Ġ`, newline `Ċ`), so any byte sequence round-trips, including emoji and broken UTF-8.
 - **The pattern is compiled with `Regex::Options::UCP`,** so `\s` matches Unicode whitespace, such as a no-break space, as in the reference implementations. A `tokenizer.json` with a `Split` regex before a `ByteLevel` whose own regex is off, as GPT-4-style and converted `tiktoken` tokenisers have, supplies its own pattern, such as one that splits numbers into pairs of digits; PCRE2 matches it as Python's `regex` module does.
 - **Decoding** maps characters back to bytes and replaces invalid UTF-8 with U+FFFD, as the reference does.
-- **Words are cached** after their first encoding.
+- **One pair merges at a time,** the leftmost of the lowest rank, and the pairs it forms compete with the rest, as in Hugging Face's `tokenizers`. Merging every copy of the best pair at once gives the same ids only when each merge ranks after those that make its parts. Gemma's do not: its first joins a run of 30 line breaks to one more. A heap of candidate pairs keeps the time close to linear in a word's length, and a pair that has changed since it was queued is skipped when it comes up.
+- **Words of up to 64 bytes are cached** after their first encoding.
+
+Gemma's tokeniser (`Alphabet::Characters`) starts from characters instead. Spaces become `▁`, the text is not split, and a character that is not in the vocabulary becomes its UTF-8 bytes, `<0x00>` to `<0xFF>`. A message is one word, which is why the merge's speed matters.
 
 ### GPT-2
 

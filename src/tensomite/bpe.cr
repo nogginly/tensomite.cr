@@ -2,11 +2,12 @@ require "json"
 require "./errors"
 
 module Tensomite
-  # A byte-level byte-pair-encoding tokeniser, GPT-2's kind.
+  # A byte-pair-encoding tokeniser, over bytes as GPT-2's is, or over characters
+  # as Gemma's is (see `Alphabet`).
   #
-  # Text is split into words with GPT-2's pattern or another, each word's UTF-8 bytes are mapped
-  # onto printable characters, and adjacent symbols are merged in order of merge
-  # rank until no ranked pair remains. Any byte sequence round-trips.
+  # Text is split into words with GPT-2's pattern or another, each word into
+  # symbols, and the adjacent pair of symbols of the lowest merge rank, the
+  # leftmost of equals, is merged until no ranked pair remains.
   #
   # ```
   # bpe = BPE.from_files("vocab.json", "merges.txt")
@@ -23,6 +24,24 @@ module Tensomite
   # bpe.encode("<|im_start|>user") # => [1, 4093]
   # ```
   class BPE
+    # What a tokeniser's symbols are before any merge.
+    enum Alphabet
+      # The bytes of the text's UTF-8, each written as a printable character.
+      Bytes
+      # The text's characters, with each space written as `▁` and the text not
+      # split into words. A character that is not in the vocabulary becomes its
+      # UTF-8 bytes, the tokens `<0x00>` to `<0xFF>`.
+      Characters
+    end
+
+    # The normaliser and pre-tokeniser of a `tokenizer.json` over characters. The
+    # second splits at spaces, of which the first leaves none.
+    CHARACTERS_NORMALIZER    = JSON.parse(%({"type": "Replace", "pattern": {"String": " "}, "content": "▁"}))
+    CHARACTERS_PRE_TOKENIZER = JSON.parse(%({"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false}))
+
+    # The longest word, in bytes, whose ids are remembered.
+    REMEMBERED_BYTES = 64
+
     # GPT-2's pre-tokeniser: contractions, letter runs, number runs, other
     # symbols, then whitespace, each optionally led by one space.
     PATTERN = Regex.new(
@@ -66,7 +85,14 @@ module Tensomite
 
     @ids : Hash(String, Int32)
     @tokens : Hash(Int32, String)
-    @ranks : Hash({String, String}, Int32)
+    # Each pair of symbols that merges, with its rank, and each rank's result.
+    @ranks : Hash({Int32, Int32}, Int32)
+    @merged : Array(Int32)
+    # Symbols that are not in the vocabulary: symbol `-1 - i` is the `i`th.
+    @unlisted = [] of String
+    # The symbol of each byte, and in `Alphabet::Characters` the byte of each symbol.
+    @byte_symbols : Array(Int32)
+    @symbol_bytes = {} of Int32 => UInt8
     @cache = {} of String => Array(Int32)
     @specials : Hash(String, Int32)
     @special_pattern : Regex?
@@ -86,21 +112,23 @@ module Tensomite
     # model, its added tokens, and a pre-tokeniser of `ByteLevel`, alone or after
     # `Digits` with `individual_digits`, or after a `Split` by a regex, isolating
     # its matches, with `ByteLevel`'s own pattern off, as GPT-4-style
-    # tokenisers are written; and, as Qwen's has, an `NFC` normaliser.
+    # tokenisers are written; and, as Qwen's has, an `NFC` normaliser. Or, as
+    # Gemma's is, a BPE model with byte fallback, over characters.
     #
-    # Raises `Error` for anything else, such as another normaliser, byte fallback or a
-    # SentencePiece model, which this tokeniser would get wrong.
+    # Raises `Error` for anything else, such as another normaliser or a
+    # unigram model, which this tokeniser would get wrong.
     def self.from_json(path : String) : BPE
       json = JSON.parse(File.read(path))
       model = json["model"]
       marked = %w[continuing_subword_prefix end_of_word_suffix].any? { |key| model[key]?.try(&.as_s?).presence }
-      if model["type"].as_s != "BPE" || model["byte_fallback"]?.try(&.as_bool?) || marked
-        raise Error.new("#{path}: only byte-level BPE models are supported")
+      if model["type"].as_s != "BPE" || marked
+        raise Error.new("#{path}: only BPE models without subword marks are supported")
       end
-      normalizer = json["normalizer"]?.try(&.as_h?)
-      nfc = !normalizer.nil?
-      raise Error.new("#{path}: normalizer #{normalizer.to_json} is not supported") if normalizer && normalizer["type"] != "NFC"
-      digits, prefix_space, pattern = pre_tokenizer(json["pre_tokenizer"], path)
+      alphabet = model["byte_fallback"]?.try(&.as_bool?) ? Alphabet::Characters : Alphabet::Bytes
+      normalizer = json["normalizer"]?.try { |value| value if value.as_h? }
+      known = alphabet.characters? ? normalizer == CHARACTERS_NORMALIZER : normalizer.nil? || normalizer["type"] == "NFC"
+      raise Error.new("#{path}: normalizer #{normalizer.to_json} is not supported") unless known
+      digits, prefix_space, pattern = alphabet.characters? ? characters_pre_tokenizer(json["pre_tokenizer"]?, path) : pre_tokenizer(json["pre_tokenizer"], path)
       vocab = model["vocab"].as_h.transform_values(&.as_i)
       merges = model["merges"].as_a.map do |merge|
         if pair = merge.as_a?
@@ -117,19 +145,20 @@ module Tensomite
         end
         specials[token["content"].as_s] = token["id"].as_i
       end
-      new(vocab.merge(specials), merges, specials, digits: digits, prefix_space: prefix_space, pattern: pattern, nfc: nfc)
+      new(vocab.merge(specials), merges, specials, digits: digits, prefix_space: prefix_space, pattern: pattern,
+        nfc: alphabet.bytes? && !normalizer.nil?, alphabet: alphabet)
     end
 
-    # Returns the tokeniser in a GGUF file's metadata: a `gpt2` (byte-level BPE)
-    # model, its tokens and merges, its control and user-defined tokens as
-    # special tokens, and a pre-tokeniser llama.cpp names `gpt2`, `default`,
-    # `smollm` (which splits every digit off), `tekken` or `qwen2` (which also
-    # normalises text to NFC, as Qwen's own tokeniser does). Raises `Error` for
-    # others.
+    # Returns the tokeniser in a GGUF file's metadata: its tokens and merges, and
+    # its control and user-defined tokens as special tokens. Its model is
+    # `gemma4`, over characters, or `gpt2`, over bytes, with a pre-tokeniser
+    # llama.cpp names `gpt2`, `default`, `smollm` (which splits every digit off),
+    # `tekken` or `qwen2` (which also normalises text to NFC, as Qwen's own
+    # tokeniser does). Raises `Error` for others.
     def self.from_gguf(file : GGUF) : BPE
       meta = file.metadata
       model = meta["tokenizer.ggml.model"]?.try(&.as_s) || raise Error.new("#{file.path} holds no tokeniser")
-      raise Error.new("#{file.path}: tokeniser model #{model} is not supported") unless model == "gpt2"
+      raise Error.new("#{file.path}: tokeniser model #{model} is not supported") unless model.in?("gpt2", "gemma4")
       pre = meta["tokenizer.ggml.pre"]?.try(&.as_s) || "default"
       pattern = GGUF_PATTERNS[pre]? || raise Error.new("#{file.path}: pre-tokeniser #{pre} is not supported")
       tokens = meta["tokenizer.ggml.tokens"].as_a.map(&.as_s)
@@ -142,7 +171,16 @@ module Tensomite
       specials = {} of String => Int32
       types.each_with_index { |type, id| specials[tokens[id]] = id if type.in?(3, 4) }
       new(ids, merges, specials, digits: pre == "smollm",
-        prefix_space: meta["tokenizer.ggml.add_space_prefix"]?.try(&.as_bool) || false, pattern: pattern, nfc: pre == "qwen2")
+        prefix_space: meta["tokenizer.ggml.add_space_prefix"]?.try(&.as_bool) || false, pattern: pattern, nfc: pre == "qwen2",
+        alphabet: model == "gemma4" ? Alphabet::Characters : Alphabet::Bytes)
+    end
+
+    # Returns what `.pre_tokenizer` does, for a tokeniser over characters.
+    private def self.characters_pre_tokenizer(json : JSON::Any?, path : String) : {Bool, Bool, Regex}
+      unless json.nil? || json.raw.nil? || json == CHARACTERS_PRE_TOKENIZER
+        raise Error.new("#{path}: pre-tokenizer #{json.to_json} is not supported")
+      end
+      {false, false, PATTERN}
     end
 
     # Returns whether the pre-tokeniser *json* splits digits and adds a leading
@@ -175,7 +213,9 @@ module Tensomite
     # matches one of *specials* encodes to its id whole. With *digits*, each
     # digit is a word of its own; with *prefix_space*, a space is added before
     # text that does not start with one; with *nfc*, text is first put in
-    # Unicode's composed form, so `e` and a combining accent become `é`. *pattern* splits text into the words
+    # Unicode's composed form, so `e` and a combining accent become `é`. *alphabet*
+    # says what is merged; over characters, text is one word, and *digits* and
+    # *pattern* do not apply. Otherwise *pattern* splits text into the words
     # that are merged, by default GPT-2's; give a GPT-4-style one with
     # `Regex::Options::UCP`, so `\p{L}` and `\s` match beyond ASCII:
     #
@@ -184,9 +224,21 @@ module Tensomite
     # ```
     def initialize(@ids : Hash(String, Int32), merges : Array({String, String}),
                    @specials : Hash(String, Int32) = {} of String => Int32,
-                   @digits : Bool = false, @prefix_space : Bool = false, @pattern : Regex = PATTERN, @nfc : Bool = false)
+                   @digits : Bool = false, @prefix_space : Bool = false, @pattern : Regex = PATTERN, @nfc : Bool = false,
+                   @alphabet : Alphabet = Alphabet::Bytes)
       @tokens = @ids.invert
-      @ranks = merges.each_with_index.to_h { |pair, rank| {pair, rank} }
+      unlisted = {} of String => Int32
+      symbol = ->(text : String) { @ids[text]? || (unlisted[text] ||= -1 - unlisted.size) }
+      @merged = merges.map { |left, right| symbol.call(left + right) }
+      @ranks = merges.each_with_index.to_h { |(left, right), rank| { {symbol.call(left), symbol.call(right)}, rank } }
+      @byte_symbols = Array(Int32).new(256) do |byte|
+        next symbol.call(BYTE_TO_CHAR[byte].to_s) if alphabet.bytes?
+        token = "<0x#{byte.to_s(16, upcase: true, precision: 2)}>"
+        id = @ids[token]? || raise Error.new("a tokeniser over characters needs the token #{token}")
+        @symbol_bytes[id] = byte.to_u8
+        id
+      end
+      @unlisted = unlisted.keys
       unless @specials.empty?
         @special_pattern = Regex.union(@specials.keys.sort_by! { |token| -token.size })
       end
@@ -222,12 +274,14 @@ module Tensomite
     #
     # 1. Composes characters, with `nfc`.
     # 2. Adds a leading space, with `prefix_space`, unless there is one.
-    # 3. Splits off each digit as a word of its own, with `digits`.
-    # 4. Splits each piece with the pattern, GPT-2's by default, and merges
-    #    each word.
+    # 3. Over characters, writes spaces as `▁` and merges the text whole.
+    # 4. Over bytes, splits off each digit as a word of its own, with `digits`,
+    #    splits each piece with the pattern, GPT-2's by default, and merges each
+    #    word.
     private def encode_text(text : String) : Array(Int32)
       text = text.unicode_normalize(:nfc) if @nfc
       text = " " + text if @prefix_space && !text.starts_with?(' ')
+      return encode_word(text.gsub(' ', '▁')).dup if @alphabet.characters?
       pieces = @digits ? text.split(/(\p{N})/).reject(&.empty?) : [text]
       pieces.flat_map { |piece| piece.scan(@pattern).flat_map { |match| encode_word(match[0]) } }
     end
@@ -246,6 +300,10 @@ module Tensomite
         token = @tokens[id]? || raise Error.new("token id #{id} is not in the vocabulary")
         if @specials[token]? == id
           bytes << token
+        elsif byte = @symbol_bytes[id]?
+          bytes.write_byte(byte)
+        elsif @alphabet.characters?
+          bytes << token.gsub('▁', ' ')
         else
           token.each_char { |char| bytes.write_byte(CHAR_TO_BYTE[char]) }
         end
@@ -260,37 +318,94 @@ module Tensomite
     end
 
     private def encode_word(word : String) : Array(Int32)
-      @cache[word] ||= merge(word.bytes.map { |byte| BYTE_TO_CHAR[byte].to_s }).map do |symbol|
-        @ids[symbol]? || raise Error.new("symbol #{symbol.inspect} is not in the vocabulary")
-      end
+      @cache[word]?.try { |ids| return ids }
+      ids = merge(symbols(word))
+      ids.each { |id| raise Error.new("symbol #{@unlisted[-1 - id].inspect} is not in the vocabulary") if id < 0 }
+      @cache[word] = ids if word.bytesize <= REMEMBERED_BYTES
+      ids
     end
 
-    # Repeatedly merges the adjacent pair with the lowest rank, everywhere it
-    # occurs left to right, until no adjacent pair has a rank.
-    private def merge(symbols : Array(String)) : Array(String)
-      while symbols.size > 1
-        best = nil
-        best_rank = Int32::MAX
-        symbols.each_cons_pair do |a, b|
-          if (rank = @ranks[{a, b}]?) && rank < best_rank
-            best, best_rank = {a, b}, rank
-          end
+    # Returns the symbols of *word* before any merge (see `Alphabet`).
+    private def symbols(word : String) : Array(Int32)
+      return word.bytes.map { |byte| @byte_symbols[byte] } if @alphabet.bytes?
+      symbols = Array(Int32).new(word.bytesize)
+      word.each_char do |char|
+        if id = @ids[char.to_s]?
+          symbols << id
+        else
+          char.each_byte { |byte| symbols << @byte_symbols[byte] }
         end
-        break unless best
-        merged = [] of String
-        i = 0
-        while i < symbols.size
-          if i < symbols.size - 1 && symbols[i] == best[0] && symbols[i + 1] == best[1]
-            merged << best[0] + best[1]
-            i += 2
-          else
-            merged << symbols[i]
-            i += 1
-          end
-        end
-        symbols = merged
       end
       symbols
+    end
+
+    # Merges the adjacent pair with the lowest rank, the leftmost of equals,
+    # until no adjacent pair has a rank.
+    #
+    # 1. Queues each ranked pair as its rank and then its left symbol's index,
+    #    in one integer, so that the least is the next to merge.
+    # 2. Takes the least. It is stale, and skipped, unless the pair at that
+    #    index still has that rank.
+    # 3. Puts the result in the left symbol's place, unlinks the right one, and
+    #    queues the pairs the result forms with its neighbours.
+    private def merge(symbols : Array(Int32)) : Array(Int32)
+      count = symbols.size
+      following = Array(Int32).new(count) { |i| i + 1 }
+      preceding = Array(Int32).new(count) { |i| i - 1 }
+      ranks = Array(Int32).new(count, -1)
+      queue = Queue.new
+      rank_at = ->(i : Int32) do
+        right = following[i]
+        ranks[i] = (@ranks[{symbols[i], symbols[right]}]? if right < count) || -1
+        queue.push(ranks[i].to_i64 << 32 | i) if ranks[i] >= 0
+      end
+      count.times { |i| rank_at.call(i) }
+      while least = queue.pop?
+        i, rank = (least & UInt32::MAX).to_i, (least >> 32).to_i
+        next unless ranks[i] == rank
+        right = following[i]
+        symbols[i] = @merged[rank]
+        ranks[right] = -1
+        following[i] = following[right]
+        preceding[following[i]] = i if following[i] < count
+        rank_at.call(i)
+        rank_at.call(preceding[i]) if preceding[i] >= 0
+      end
+      result = [] of Int32
+      i = 0
+      while i < count
+        result << symbols[i]
+        i = following[i]
+      end
+      result
+    end
+
+    # A binary heap that gives back the least of the integers in it.
+    private struct Queue
+      @items = [] of Int64
+
+      def push(item : Int64) : Nil
+        @items << item
+        i = @items.size - 1
+        while i > 0 && @items[parent = (i - 1) // 2] > @items[i]
+          @items.swap(i, parent)
+          i = parent
+        end
+      end
+
+      def pop? : Int64?
+        return if @items.empty?
+        @items.swap(0, @items.size - 1)
+        least = @items.pop
+        i = 0
+        while (child = 2 * i + 1) < @items.size
+          child += 1 if child + 1 < @items.size && @items[child + 1] < @items[child]
+          break if @items[i] <= @items[child]
+          @items.swap(i, child)
+          i = child
+        end
+        least
+      end
     end
   end
 end
