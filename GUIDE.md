@@ -482,7 +482,7 @@ puts bpe.decode(model.generate(bpe.encode("Once upon a time"), 10, sampler))
 
 To stream text a token at a time, decode each token's bytes with `bpe.decode_bytes(ids)`, which may end partway through a character, and print only whole characters; `bpe.id?("<|endoftext|>")` gives GPT-2's end-of-text token, 50256, after which the model has finished. `apps/server` does both, serving a model over HTTP.
 
-**Tokenisers in one file.** Newer models publish their tokeniser as a single `tokenizer.json`, which `BPE.from_json` reads. It holds special tokens as well, such as ChatML's `<|im_start|>`, and `encode` gives each one its own id wherever it appears in the text. For text from users, call `encode(text, special: false)`, so that typing `<|im_end|>` cannot end a message early. It reads byte-level BPE tokenisers, GPT-2's kind, with or without SmolLM2's rule that every digit is a token of its own. Anything else, such as a SentencePiece tokeniser or a normaliser, raises rather than encoding wrongly.
+**Tokenisers in one file.** Newer models publish their tokeniser as a single `tokenizer.json`, which `BPE.from_json` reads. It holds special tokens as well, such as ChatML's `<|im_start|>`, and `encode` gives each one its own id wherever it appears in the text. For text from users, call `encode(text, special: false)`, so that typing `<|im_end|>` cannot end a message early. It reads byte-level BPE tokenisers, GPT-2's kind, with or without SmolLM2's rule that every digit is a token of its own, and Gemma's, which merges characters, not bytes, over a whole message. Anything else, such as a unigram tokeniser or another normaliser, raises rather than encoding wrongly.
 
 ```crystal
 bpe = BPE.from_json("models/smollm2-135m-instruct/tokenizer.json")

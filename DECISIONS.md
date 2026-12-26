@@ -788,3 +788,27 @@ The newer, in its repository, rather than the one in its GGUF file (decided). It
 Qwen3 writes its thoughts between `<think>` and `</think>` before it answers. `Serve::Engine` leaves them in the completion's text, and leaves them out of earlier turns when it renders a chat, as the model's template does (decided). An app that wants to hide or fold them splits the text at `</think>`; one that sends replies back whole needs to do nothing. Some servers move them to a field of their own, `reasoning_content`, which OpenAI's API does not have; that can be added without changing the engine's text.
 
 ChatML with `<think>` in any other template is refused, since each model that thinks opens its thoughts differently: Qwen3.5's template opens them for the model, and SmolLM3's switches them in the system message.
+
+<a id="decision-er"></a>
+## ER: which Gemma 4 file to read
+
+ggml-org's `Q4_0` GGUF of Gemma 4 12B, 7.2 GB, rather than Google's of 7.0 GB (decided). Both appear to hold the weights Google trained for 4 bits: six tensors sampled from each, on 26 December 2026, had the same bytes. ggml-org's stores the embeddings in `Q8_0`, which tensomite reads, where Google's stores them in `Q6_K`, which it would need for that one tensor. So M15 does not add `Q6_K`, and Google's file is refused.
+
+The two files list 239 merges that the published `tokenizer.json` lacks, such as `waved` with `eltatdouble`. Tensomite follows whichever file it loads.
+
+<a id="decision-es"></a>
+## ES: a class of its own for Gemma
+
+`Gemma`, beside `Llama`, rather than more options in `Llama` (decided). Its layers come in two kinds, with their own head widths, key and value heads and rotary settings; each has four norms and a learned scale; and its logits are capped. What the two models share, attention, norms and generation, stays shared, and so will windows, which Muse Glimmer has too.
+
+<a id="decision-et"></a>
+## ET: a window's cache forgets by default
+
+40 of Gemma's 48 layers see only the last 1,024 positions. Their caches keep little more than that, unless the caller asks for every position (decided). By the shapes, an `F32` cache of 32,768 positions takes 22.5 GB whole and 2.1 GB with windows of 1,536 positions.
+
+What is lost is rewinding: a full cache can drop its last positions and go on, and a window's cannot go back past what it has overwritten. A server that keeps a chat's cache between turns rewinds at each one, since a new turn leaves out the last one's thoughts (Decision EQ). `Serve::Engine` starts an empty cache for each request, so it loses nothing.
+
+<a id="decision-eu"></a>
+## EU: thinking follows each model's own default
+
+A request that does not say whether to think gets what the model's own template does when it is not told: Qwen3 thinks, Gemma 4 does not (decided). `--think`, `--no-think` and `enable_thinking` override it. Thinking by default everywhere would be one rule, but would have Gemma behave unlike its documentation.
