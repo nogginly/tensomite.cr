@@ -42,6 +42,16 @@ describe "Server::Handler chatting" do
     text.should eq engine.complete(Serve::Request.new("", max_tokens: 8, temperature: 0.0, messages: question)).text
   end
 
+  it "samples with top_p and min_p" do
+    likeliest = JSON.parse(post_chat(url, body).body)["choices"][0]["message"]["content"]
+    [{0, 0}, {1, 1}].each do |(top_p, min_p)|
+      answer = JSON.parse(post_chat(url, body.merge({temperature: 1, top_p: top_p, min_p: min_p})).body)
+      answer["choices"][0]["message"]["content"].should eq likeliest
+    end
+    post_chat(url, body.merge({top_p: 1.5})).status_code.should eq 400
+    post_chat(url, body.merge({min_p: "a"})).status_code.should eq 400
+  end
+
   it "rejects malformed chats with 400" do
     post_chat(url, {messages: [] of String}).status_code.should eq 400
     post_chat(url, {messages: [{role: "robot", content: "hi"}]}).status_code.should eq 400

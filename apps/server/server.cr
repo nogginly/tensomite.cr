@@ -38,6 +38,7 @@ generate = chat = false
 system = nil.as(String?)
 prompt = nil.as(String?)
 max_tokens, temperature, top_k, seed = 64, 1.0, 0, 0
+top_p, min_p = 1.0, 0.0
 stops = [] of String
 
 OptionParser.parse do |parser|
@@ -52,6 +53,8 @@ OptionParser.parse do |parser|
     parser.on("--max-tokens N", "Tokens to write at most (#{max_tokens})") { |value| max_tokens = value.to_i }
     parser.on("--temperature X", "Sampling temperature, 0 for greedy (#{temperature})") { |value| temperature = value.to_f }
     parser.on("--top-k N", "Sample from the N likeliest tokens, 0 for all (#{top_k})") { |value| top_k = value.to_i }
+    parser.on("--top-p X", "Sample from the likeliest tokens that hold X of the probability (#{top_p})") { |value| top_p = value.to_f }
+    parser.on("--min-p X", "Leave out tokens less than X times as likely as the likeliest (#{min_p})") { |value| min_p = value.to_f }
     parser.on("--seed N", "Random seed (#{seed})") { |value| seed = value.to_i }
     parser.on("--stop TEXT", "End before TEXT; may be given up to four times") { |value| stops << value }
   end
@@ -71,6 +74,8 @@ OptionParser.parse do |parser|
   parser.invalid_option { |flag| abort "unknown option #{flag}\n#{parser}" }
 end
 
+abort "--top-p and --min-p must be from 0 to 1" unless 0 <= top_p <= 1 && 0 <= min_p <= 1
+
 device = devices[device_name]?.try(&.call) || abort "unknown device #{device_name}; this build has #{devices.keys.join(", ")}"
 engine = begin
   Tensomite::Serve::Engine.load(model_dir, heads, device)
@@ -80,14 +85,14 @@ end
 engine.system = system if system
 
 if chat
-  abort "#{engine.name}'s tokeniser has no ChatML tokens, so it cannot chat" unless engine.chat?
+  abort "#{engine.name}: #{Tensomite::Serve::NO_TEMPLATE}" unless engine.chat?
   messages = [] of Tensomite::Serve::Message
   loop do
     print "> "
     break unless line = gets
     next if line.blank?
     messages << Tensomite::Serve::Message.new("user", line)
-    request = Tensomite::Serve::Request.new("", max_tokens, temperature, top_k, stops, seed, messages)
+    request = Tensomite::Serve::Request.new("", max_tokens, temperature, top_k, stops, seed, messages, top_p, min_p)
     completion = begin
       engine.complete(request) { |piece| print piece; STDOUT.flush }
     rescue ex : Tensomite::Serve::RequestError
@@ -96,14 +101,19 @@ if chat
       next
     end
     puts
-    messages << Tensomite::Serve::Message.new("assistant", completion.text)
+    # An empty answer cannot stand in a chat, so its question is dropped too.
+    if completion.text.empty?
+      messages.pop
+    else
+      messages << Tensomite::Serve::Message.new("assistant", completion.text)
+    end
   end
 elsif generate
   text = prompt
   abort "generate needs a PROMPT" unless text
   print text
   start = Time.instant
-  request = Tensomite::Serve::Request.new(text, max_tokens, temperature, top_k, stops, seed)
+  request = Tensomite::Serve::Request.new(text, max_tokens, temperature, top_k, stops, seed, top_p: top_p, min_p: min_p)
   completion = begin
     engine.complete(request) { |piece| print piece; STDOUT.flush }
   rescue ex : Tensomite::Serve::RequestError

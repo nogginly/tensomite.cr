@@ -39,15 +39,17 @@ flowchart LR
 
 `POST /v1/completions` takes JSON:
 
-Field        |Type                     |Default|Meaning                                                      
--------------|-------------------------|-------|-------------------------------------------------------------
-`prompt`     |string                   |       |the text to continue; required                               
-`max_tokens` |integer                  |16     |tokens to write at most, cut to what the context has room for
-`temperature`|number                   |1      |0 picks the likeliest token every time                       
-`top_k`      |integer                  |0      |sample among the k likeliest tokens; 0 for all               
-`stop`       |string or up to 4 strings|none   |end before the first of these, which is not returned         
-`seed`       |integer                  |0      |the same seed gives the same text                            
-`stream`     |boolean                  |false  |send server-sent events as text is written                   
+Field        |Type                     |Default|Meaning                                                             
+-------------|-------------------------|-------|--------------------------------------------------------------------
+`prompt`     |string                   |       |the text to continue; required                                      
+`max_tokens` |integer                  |16     |tokens to write at most, cut to what the context has room for       
+`temperature`|number                   |1      |0 picks the likeliest token every time                              
+`top_k`      |integer                  |0      |sample among the k likeliest tokens; 0 for all                      
+`top_p`      |number from 0 to 1       |1      |then among the fewest that hold this much of the probability        
+`min_p`      |number from 0 to 1       |0      |then among those at least this many times as likely as the likeliest
+`stop`       |string or up to 4 strings|none   |end before the first of these, which is not returned                
+`seed`       |integer                  |0      |the same seed gives the same text                                   
+`stream`     |boolean                  |false  |send server-sent events as text is written                          
 
 ```sh
 curl -s localhost:8080/v1/completions -H 'Content-Type: application/json' \
@@ -64,7 +66,7 @@ With `"stream": true` the answer is `text/event-stream`: one `data:` event per p
 
 ## Chat
 
-A model whose tokeniser has ChatML's tokens, `<|im_start|>` and `<|im_end|>`, can chat, as SmolLM2-135M-Instruct does. The engine renders the messages in ChatML, then starts the assistant's turn:
+A model can chat when its published chat template, in its GGUF file, `chat_template.jinja` or `tokenizer_config.json`, is of a kind the engine knows (`Serve::ChatTemplate`): ChatML, as SmolLM2 uses, or Mistral's, as Ministral 3 uses. Any other is refused, rather than sent a wrong prompt. The engine renders the messages, then lets the model answer. In ChatML:
 
 ```text
 <|im_start|>system
@@ -74,9 +76,16 @@ What is the capital of France?<|im_end|>
 <|im_start|>assistant
 ```
 
-- **The system message** comes first. When a chat has none, the engine uses the default from the chat template in `tokenizer_config.json`, if the template has one, or `--system TEXT`.
+In Mistral's, all on one line:
+
+```text
+<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]What is the capital of France?[/INST]
+```
+
+- **The system message** comes first. When a chat has none, the engine uses the default from the model's template, if it has one, or `--system TEXT`. `{today}` and `{yesterday}` in either become dates, as `2026-12-26`. Ministral 3's default is about 550 tokens long.
+- **In Mistral's template,** consecutive messages from the user, or from the assistant, are joined by a blank line, a chat must end with a user or system message, no assistant message may be empty, and no system message may follow an assistant's. Other chats get status 400.
 - **Roles and contents are encoded as plain text,** so a message holding `<|im_end|>` cannot end its turn early or forge another.
-- **The reply ends** at `<|im_end|>`, `<|endoftext|>` or the model's `eos_token_id`, none of which is returned.
+- **The reply ends** at the template's end of turn (`<|im_end|>` or `</s>`), `<|endoftext|>` or the model's `eos_token_id`, none of which is returned.
 
 `server chat` does the same in the terminal: each line is a message, the reply streams after it, and the conversation is kept until the end of input.
 
