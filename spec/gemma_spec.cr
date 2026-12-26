@@ -135,14 +135,24 @@ end
 describe "M15: Gemma 4 12B" do
   path = ENV["TENSOMITE_GEMMA4_GGUF"]? || ""
   if File.exists?(path)
-    it "answers as transformers does in BF16, on #{(GPUS + [BLAS.default]).first.class}" do
+    # The file's weights are rounded to 4 bits and the reference's are not, so a
+    # token the reference chose by a small margin may lose here by a small one.
+    it "chooses the tokens transformers does in BF16, on #{(GPUS + [BLAS.default]).first.class}" do
       json = JSON.parse(File.read("#{__DIR__}/fixtures/gemma4/greedy.json"))
       file = GGUF.open(path)
       prompt = BPE.from_gguf(file).encode(json["prompt"].as_s)
       prompt.should eq json["prompt_ids"].as_a.map(&.as_i)
-      greedy = json["greedy"].as_a.map(&.as_i)
+      greedy, gaps = json["greedy"].as_a.map(&.as_i), json["gaps"].as_a.map(&.as_f)
       model = Gemma.load(file, (GPUS + [BLAS.default]).first)
-      model.generate(prompt, greedy.size).should eq greedy
+
+      logits = model.forward(prompt + greedy[..-2], model.new_cache(64)).to_a(Float32)
+      greedy.each_with_index do |id, i|
+        row = logits[(prompt.size - 1 + i) * model.config.vocab, model.config.vocab]
+        (row.max - row[id]).should be <= (gaps[i] < 1 ? 1 : 0)
+      end
+
+      sure = gaps.index!(&.<(1))
+      model.generate(prompt, sure).should eq greedy.first(sure)
     end
   else
     pending "needs TENSOMITE_GEMMA4_GGUF, Gemma 4 12B's Q4_0 GGUF (see scripts/fetch_gemma4_gguf.sh)"
