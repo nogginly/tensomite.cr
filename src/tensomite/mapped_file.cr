@@ -8,6 +8,12 @@ module Tensomite
     getter pointer : Pointer(UInt8)
     getter size : Int64
 
+    # The smallest page of the systems tensomite runs on.
+    private PAGE = 4096
+
+    # What `#touch` has read, kept so that the reads are not optimised away.
+    @touched = 0_u8
+
     # Maps the file at *path*; raises `Error` when the system refuses.
     def initialize(@path : String)
       file = File.open(path)
@@ -32,6 +38,16 @@ module Tensomite
         raise Error.new("#{path}: bytes #{offset}...#{offset + length} lie outside #{size}")
       end
       Memory.new(pointer + offset, length)
+    end
+
+    # Reads a byte of each page of *memory*, a part of this mapping, so that the
+    # process holds them all, and returns it. A copy by a GPU's driver can take
+    # a hundred times as long from pages the process has not read.
+    def touch(memory : Memory) : Memory
+      start, size = memory.pointer, memory.size
+      0_i64.step(to: size, by: PAGE, exclusive: true) { |offset| @touched &+= start[offset] }
+      @touched &+= start[size - 1] if size > 0
+      memory
     end
 
     def finalize
