@@ -15,7 +15,7 @@ module Tensomite::Serve
   # ```
   abstract class ChatTemplate
     # The families `.for` can return, for messages to people.
-    KNOWN = "ChatML, Qwen3's or Mistral's"
+    KNOWN = "ChatML, Qwen3's, Gemma 4's or Mistral's"
 
     # The system message the published template adds to a chat without one, if any.
     getter default_system : String?
@@ -25,21 +25,24 @@ module Tensomite::Serve
     # its special tokens. Without a *source*, a tokeniser with ChatML's tokens
     # gets ChatML.
     def self.for(source : String?, tokenizer : BPE) : ChatTemplate?
-      if source && Qwen3.template?(source)
-        Qwen3.new(tokenizer) if Qwen3.tokens?(tokenizer)
-      elsif source.nil? || (source.includes?("<|im_start|>") && !source.includes?("<think>"))
+      if source.nil? || ChatML.template?(source)
         ChatML.new(tokenizer, source) if ChatML.tokens?(tokenizer)
-      elsif source.includes?("'[INST]'") && source.includes?("'[SYSTEM_PROMPT]'")
+      elsif Qwen3.template?(source)
+        Qwen3.new(tokenizer) if Qwen3.tokens?(tokenizer)
+      elsif Gemma.template?(source)
+        Gemma.new(tokenizer) if Gemma.tokens?(tokenizer)
+      elsif Mistral.template?(source)
         Mistral.new(tokenizer, source) if Mistral.tokens?(tokenizer)
       end
     end
 
     # Returns the token ids of *messages*, up to where the model's answer
     # begins. *system* comes first when they do not start with a system message
-    # of their own. Without *thinking*, a model that thinks before it answers is
-    # told not to; other families ignore it. Raises `RequestError` for a chat
-    # the family does not allow.
-    abstract def ids(messages : Array(Message), system : String? = default_system, thinking : Bool = true) : Array(Int32)
+    # of their own. *thinking* says whether a model that can think before it
+    # answers should, and nil leaves it to the family's default; families that
+    # cannot ignore it. Raises `RequestError` for a chat the family does not
+    # allow.
+    abstract def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
 
     # Returns the tokens that end an answer.
     abstract def end_tokens : Array(Int32)
@@ -57,6 +60,11 @@ module Tensomite::Serve
       @start : Int32
       @stop : Int32
 
+      # Returns true when *source* is ChatML for a model that does not think.
+      def self.template?(source : String) : Bool
+        source.includes?("<|im_start|>") && !source.includes?("<think>")
+      end
+
       # Returns true when *tokenizer* has ChatML's special tokens.
       def self.tokens?(tokenizer : BPE) : Bool
         {"<|im_start|>", "<|im_end|>"}.all? { |token| tokenizer.id?(token) }
@@ -69,7 +77,7 @@ module Tensomite::Serve
         @default_system = source.try(&.match(/'<\|im_start\|>system\n(.*?)<\|im_end\|>/m)).try(&.[1])
       end
 
-      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool = true) : Array(Int32)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
         with_system(messages, system).flat_map { |message| message_ids(message) } + answer_ids
       end
 
@@ -99,7 +107,8 @@ module Tensomite::Serve
     #
     # Thoughts in the assistant's messages before the user's last are left out,
     # since the model was trained not to see them; those after it are kept.
-    # Without *thinking*, the answer starts after an empty pair of thoughts.
+    # It thinks unless *thinking* is false, when the answer starts after an empty
+    # pair of thoughts.
     class Qwen3 < ChatML
       @think : Int32
       @thought : Int32
@@ -122,14 +131,14 @@ module Tensomite::Serve
         @thought = tokenizer.specials["</think>"]
       end
 
-      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool = true) : Array(Int32)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
         messages = with_system(messages, system)
         asked = messages.rindex { |message| message.role == "user" && !tool_response?(message.content) } || messages.size - 1
         ids = messages.each_with_index.flat_map do |message, index|
           next message_ids(message) unless message.role == "assistant"
           assistant_ids(message.content, recent: index > asked, last: index == messages.size - 1)
         end.to_a + answer_ids
-        thinking ? ids : ids + [@think] + plain("\n\n") + [@thought] + plain("\n\n")
+        thinking != false ? ids : ids + [@think] + plain("\n\n") + [@thought] + plain("\n\n")
       end
 
       private def tool_response?(content : String) : Bool
@@ -153,6 +162,83 @@ module Tensomite::Serve
       end
     end
 
+    # Gemma 4's template: `<bos>`, then each message as
+    # `<|turn>role\ncontent<turn|>\n`, without the white space around its content
+    # and with an assistant's role written `model`. The answer follows
+    # `<|turn>model\n`.
+    #
+    # The model thinks only when *thinking* is true, which `<|think|>` at the head
+    # of the first system message tells it, and writes its thoughts between
+    # `<|channel>thought\n` and `<channel|>`. Otherwise the answer starts after an
+    # empty pair of them. Thoughts in the assistant's messages are left out, and
+    # its consecutive messages become one.
+    class Gemma < ChatTemplate
+      @specials : Hash(String, Int32)
+
+      private TOKENS = {"<bos>", "<|turn>", "<turn|>", "<|think|>", "<|channel>", "<channel|>"}
+
+      # Returns true when *source* is Gemma 4's template, with its empty pair of
+      # thoughts.
+      def self.template?(source : String) : Bool
+        source.includes?(%q('<|turn>system\n')) && source.includes?(%q('<|think|>\n')) &&
+          source.includes?(%q('<|channel>thought\n<channel|>'))
+      end
+
+      # Returns true when *tokenizer* has the template's special tokens.
+      def self.tokens?(tokenizer : BPE) : Bool
+        TOKENS.all? { |token| tokenizer.id?(token) }
+      end
+
+      def initialize(@tokenizer : BPE)
+        @specials = @tokenizer.specials
+      end
+
+      # 1. Opens with a system turn if the chat has one or the model is to think.
+      # 2. Writes each message as a turn, an assistant's consecutive ones as one.
+      # 3. Opens the model's turn, past an empty pair of thoughts unless it is to
+      #    think.
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
+        messages = with_system(messages, system)
+        first = messages.first.role == "system" ? messages.first.content.strip : nil
+        messages = messages.skip(1) if first
+        ids = [@specials["<bos>"]]
+        if thinking
+          ids.concat(turn(plain("system\n") + [@specials["<|think|>"]] + plain("\n#{first}")))
+        elsif first
+          ids.concat(turn(plain("system\n#{first}")))
+        end
+        messages.chunk_while { |a, b| a.role == "assistant" && b.role == "assistant" }.each { |run| ids.concat(turn(run_ids(run))) }
+        ids.concat([@specials["<|turn>"]] + plain("model\n"))
+        thinking ? ids : ids + [@specials["<|channel>"]] + plain("thought\n") + [@specials["<channel|>"]]
+      end
+
+      # Returns the end of a turn, the end of text, and the token that opens a
+      # tool's response, which only the caller could go on to write.
+      def end_tokens : Array(Int32)
+        {"<turn|>", "<eos>", "<|tool_response>"}.compact_map { |token| @specials[token]? }.to_a
+      end
+
+      private def run_ids(run : Array(Message)) : Array(Int32)
+        case role = run.first.role
+        when "assistant"      then plain("model\n#{run.map { |message| without_thoughts(message.content) }.join}")
+        when "system", "user" then plain("#{role}\n#{run.first.content.strip}")
+        else                       raise RequestError.new("a message's role must be system, user or assistant, not #{role}")
+        end
+      end
+
+      private def without_thoughts(content : String) : String
+        content.split("<channel|>").map(&.split("<|channel>").first).join.strip
+      end
+
+      private def turn(body : Array(Int32)) : Array(Int32)
+        [@specials["<|turn>"]] + body + [@specials["<turn|>"]] + plain("\n")
+      end
+
+      private def plain(text : String) : Array(Int32)
+        @tokenizer.encode(text, special: false)
+      end
+    end
+
     # Mistral's template for its Tekken models, as Ministral 3 uses it: `<s>`,
     # then `[SYSTEM_PROMPT]…[/SYSTEM_PROMPT]` for a system message,
     # `[INST]…[/INST]` for a user's, and `…</s>` for an assistant's. The answer
@@ -165,6 +251,12 @@ module Tensomite::Serve
       @specials : Hash(String, Int32)
 
       private TOKENS = {"<s>", "</s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]"}
+
+      # Returns true when *source* is Mistral's template without spaces around its
+      # tokens.
+      def self.template?(source : String) : Bool
+        source.includes?("'[INST]'") && source.includes?("'[SYSTEM_PROMPT]'")
+      end
 
       # Returns true when *tokenizer* has the template's special tokens.
       def self.tokens?(tokenizer : BPE) : Bool
@@ -187,7 +279,7 @@ module Tensomite::Serve
         literal.gsub(/\\(.)/m) { $1 == "n" ? "\n" : $1 == "t" ? "\t" : $1 }
       end
 
-      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool = true) : Array(Int32)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
         raise RequestError.new("a chat must end with a user message") if messages.last?.try(&.role) == "assistant"
         previous = nil
         turns = merge(with_system(messages, system))

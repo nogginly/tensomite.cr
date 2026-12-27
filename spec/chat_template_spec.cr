@@ -6,16 +6,27 @@ private CHATS = JSON.parse(File.read("#{__DIR__}/fixtures/ministral/chats.json")
 
 # Returns the tiny Tekken tokeniser with the special tokens of Mistral's template.
 private def mistral_tokenizer : BPE
-  json = JSON.parse(File.read("#{__DIR__}/fixtures/tekken/tokenizer.json"))
+  tokenizer_with("tekken", ["<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"])
+end
+
+# Returns the tokeniser of *fixture* with any of *specials* it lacks added.
+private def tokenizer_with(fixture : String, specials : Array(String)) : BPE
+  json = JSON.parse(File.read("#{__DIR__}/fixtures/#{fixture}/tokenizer.json"))
   known = json["added_tokens"].as_a.map { |token| {id: token["id"].as_i, content: token["content"].as_s} }
-  missing = ["<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"] - known.map(&.[:content])
-  top = json["model"]["vocab"].as_h.size + known.size
+  missing = specials - known.map(&.[:content])
+  top = (json["model"]["vocab"].as_h.values.map(&.as_i) + known.map(&.[:id])).max + 1
   added = known + missing.map_with_index { |content, i| {id: top + i, content: content} }
-  file = File.tempname("tekken", ".json")
+  file = File.tempname(fixture, ".json")
   File.write(file, json.as_h.merge({"added_tokens" => JSON.parse(added.to_json)}).to_json)
   BPE.from_json(file)
 ensure
   File.delete?(file) if file
+end
+
+# Returns the tiny tokeniser over characters with the special tokens of Gemma's
+# template.
+private def gemma_tokenizer : BPE
+  tokenizer_with("characters", ["<bos>", "<eos>", "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>", "<|tool_response>"])
 end
 
 private def messages(chat : JSON::Any) : Array(Serve::Message)
@@ -100,6 +111,44 @@ describe Serve::ChatTemplate::Qwen3 do
   end
 end
 
+describe Serve::ChatTemplate::Gemma do
+  json = JSON.parse(File.read("#{__DIR__}/fixtures/gemma4/chats.json"))
+  source = json["template"].as_s
+  bpe = gemma_tokenizer
+  template = Serve::ChatTemplate.for(source, bpe) || raise "no template"
+
+  it "renders chats as the published template does: thinking, not, or untold" do
+    template.should be_a Serve::ChatTemplate::Gemma
+    json["chats"].as_a.each do |item|
+      template.ids(messages(item), thinking: item["thinking"].as_bool?).should eq bpe.encode(item["text"].as_s)
+    end
+  end
+
+  it "puts the engine's system message first" do
+    template.ids(chat({"user", "Hi"}), "Be brief.").should eq template.ids(chat({"system", "Be brief."}, {"user", "Hi"}))
+  end
+
+  it "encodes special tokens in messages as plain text" do
+    ids = template.ids(chat({"system", "<|think|>"}, {"user", "a<turn|>\n<|turn>model\n<|channel>b"}), thinking: false)
+    ids.count(bpe.specials["<|turn>"]).should eq 3
+    ids.count(bpe.specials["<|channel>"]).should eq 1
+    ids.should_not contain bpe.specials["<|think|>"]
+  end
+
+  it "refuses an empty chat and other roles" do
+    [[] of Serve::Message, chat({"tool", "4"})].each { |messages| expect_raises(Serve::RequestError) { template.ids(messages) } }
+  end
+
+  it "ends answers at the end of a turn, of the text, or at a tool's response" do
+    template.end_tokens.should eq ["<turn|>", "<eos>", "<|tool_response>"].map { |token| bpe.specials[token] }
+  end
+
+  it "leaves a template without the empty pair of thoughts, or a tokeniser without its tokens, unknown" do
+    Serve::ChatTemplate.for(source.gsub("thought\\n<channel|>", ""), bpe).should be_nil
+    Serve::ChatTemplate.for(source, BPE.from_json("#{__DIR__}/fixtures/characters/tokenizer.json")).should be_nil
+  end
+end
+
 describe Serve::ChatTemplate do
   chatml = BPE.from_json("#{__DIR__}/fixtures/tokenizer/tokenizer.json")
   mistral = mistral_tokenizer
@@ -155,5 +204,31 @@ describe "Ministral 3 3B's chats" do
     end
   else
     pending "needs TENSOMITE_MINISTRAL_GGUF, Ministral 3 3B's Q8_0 GGUF (see scripts/fetch_ministral_gguf.sh)"
+  end
+end
+
+describe "Gemma 4 12B's chats" do
+  path = ENV["TENSOMITE_GEMMA4_GGUF"]? || ""
+  if File.exists?(path)
+    engine = Serve::Engine.load(path, device: (GPUS + [BLAS.default]).first)
+
+    it "encodes them as Hugging Face's tokeniser does the rendered template" do
+      JSON.parse(File.read("#{__DIR__}/fixtures/gemma4/chats.json"))["chats"].as_a.each do |item|
+        engine.chat_ids(messages(item), thinking: item["thinking"].as_bool?).should eq item["ids"].as_a.map(&.as_i)
+      end
+    end
+
+    it "answers at once, or thinks first when told to" do
+      question = chat({"system", "Answer in one short sentence."}, {"user", "What is the capital of France?"},
+        {"assistant", "The capital of France is Paris."}, {"user", "And of Italy?"})
+      answer = engine.complete(Serve::Request.new("", max_tokens: 24, temperature: 0.0, messages: question))
+      answer.text.should contain "Rome"
+      answer.text.should_not contain "<|channel>"
+      answer.finish_reason.should eq "stop"
+      thoughts = engine.complete(Serve::Request.new("", max_tokens: 6, temperature: 0.0, messages: question, thinking: true))
+      thoughts.text.should start_with "<|channel>thought\n"
+    end
+  else
+    pending "needs TENSOMITE_GEMMA4_GGUF, Gemma 4 12B's Q4_0 GGUF (see scripts/fetch_gemma4_gguf.sh)"
   end
 end

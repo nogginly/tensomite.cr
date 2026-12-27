@@ -46,7 +46,8 @@ with byte fallback, as Gemma's is, ranks its merges at random and the runs of
 spaces and line breaks longest first, as Gemma's are, and records the ids it
 gives. `tiny_gemma` builds a random 4-layer Gemma 4 over that vocabulary, with
 a window of 8 positions that its prompt passes, as safetensors and as GGUF,
-and records its logits. `gemma4` records those DIR's tokenizer.json, Gemma 4's, gives.
+and records its logits. `gemma4` records those DIR's tokenizer.json, Gemma 4's, gives, and chats
+as DIR's chat_template.jinja renders them.
 `gemma4_greedy` records the greedy continuation of a chat by the 12B model whose
 config.json, tokenizer.json and model.safetensors (24 GB) are in DIR, in BF16. It
 holds one layer in memory at a time, and runs the prompt and a guess at the
@@ -377,6 +378,9 @@ def gemma4(directory: str):
     out = FIXTURES / "gemma4"
     out.mkdir(parents=True, exist_ok=True)
     write_token_ids(out, tok, CORPUS + GEMMA_TEXTS)
+    template = (pathlib.Path(directory) / "chat_template.jinja").read_text()
+    chats = gemma_chats(template, tok)
+    (out / "chats.json").write_text(json.dumps({"template": template, "chats": chats}, ensure_ascii=False))
 
 
 GEMMA_PROMPT = "<bos><|turn>user\nWhat is the capital of France, and what is it known for?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
@@ -660,6 +664,37 @@ def qwen_chats(template: str, tok):
     return chats
 
 
+GEMMA_CHATS = [
+    [("user", "What is 12 + 345?")],
+    [("system", " Be brief.\n"), ("user", "\u00a0 Café 🙂\n\nthanks \u3000\n")],
+    [("user", "Hi"), ("assistant", "<|channel>thought\nA greeting.\n<channel|>Hello!"), ("user", "More")],
+    [("user", "Hi"), ("assistant", "<|channel>thought\nA greeting.\n<channel|>Hello!")],
+    [("user", "Hi"), ("assistant", " One. "), ("assistant", "Two."), ("assistant", ""), ("user", "Again")],
+    [("user", "Hi"), ("assistant", "a<channel|> b <|channel>c<|channel>d<channel|> e"), ("user", "Again")],
+    [("user", "Hi"), ("assistant", "<|channel>thought\nCut sho"), ("system", "Be kind."), ("user", "Go on")],
+    [("user", "One."), ("user", "    Two.")],
+    [("system", "Be brief."), ("system", "Be kind."), ("user", "")],
+    [("system", "Say hello.")],
+    [("assistant", "Hello."), ("user", "Hi")],
+]
+
+
+def gemma_chats(template: str, tok):
+    """Returns the chats as *template* renders them, thinking, not, or as it does untold, with their ids."""
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    chats = []
+    for chat in GEMMA_CHATS:
+        for thinking in (True, False, None):
+            messages = [{"role": role, "content": content} for role, content in chat]
+            told = {} if thinking is None else {"enable_thinking": thinking}
+            rendered, _ = render_jinja_template(
+                [messages], chat_template=template, add_generation_prompt=True, bos_token="<bos>", **told)
+            ids = tok.encode(rendered[0], add_special_tokens=False).ids
+            chats.append({"messages": messages, "thinking": thinking, "text": rendered[0], "ids": ids})
+    return chats
+
+
 def tiny_qwen3():
     import torch
     from transformers import Qwen3Config, Qwen3ForCausalLM
@@ -771,6 +806,8 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
             writer.add_key_length(config["head_dim"])
             writer.add_value_length(config["head_dim"])
         writer.add_tokenizer_model("gemma4" if arch == "gemma4" else "gpt2")
+        if arch == "gemma4":
+            writer.add_add_bos_token(True)
         if pre:
             writer.add_tokenizer_pre(pre)
         writer.add_token_list([token for token, _ in vocab])

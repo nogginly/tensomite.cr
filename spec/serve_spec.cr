@@ -233,3 +233,33 @@ describe "Serve::Engine on a Qwen3 directory" do
     FileUtils.rm_rf(copy) if copy
   end
 end
+
+describe "Serve::Engine with a Gemma 4" do
+  gemma = "#{__DIR__}/fixtures/tiny_gemma"
+  bpe = BPE.from_json("#{__DIR__}/fixtures/characters/tokenizer.json")
+  model = Gemma.load(gemma)
+  greedy = model.generate([bpe.specials["<bos>"]] + bpe.encode("Hello"), 6)
+  request = Serve::Request.new("Hello", max_tokens: 6, temperature: 0.0)
+
+  it "loads a GGUF file, and starts a prompt with <bos>" do
+    engine = Serve::Engine.load("#{gemma}/model.gguf")
+    engine.chat?.should be_false
+    engine.complete(request).text.should eq bpe.decode(greedy)
+  end
+
+  it "loads a directory, and never writes the tokens it says to suppress" do
+    dir = File.tempname("server-gemma")
+    Dir.mkdir(dir)
+    %w[config.json model.safetensors].each { |file| FileUtils.cp(File.join(gemma, file), dir) }
+    FileUtils.cp("#{__DIR__}/fixtures/characters/tokenizer.json", dir)
+    Serve::Engine.load(dir).complete(request).text.should eq bpe.decode(greedy)
+    File.write(File.join(dir, "generation_config.json"), {suppress_tokens: [greedy.first]}.to_json)
+    prompt = [bpe.specials["<bos>"]] + bpe.encode("Hello")
+    scores = model.forward_last(prompt, model.new_cache).to_a(Float32)
+    second = scores.each_with_index.reject { |_, id| id == greedy.first }.max_by(&.[0])[1]
+    one = Serve::Request.new("Hello", max_tokens: 1, temperature: 0.0)
+    Serve::Engine.load(dir).complete(one).text.should eq bpe.decode([second])
+  ensure
+    FileUtils.rm_rf(dir) if dir
+  end
+end

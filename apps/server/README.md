@@ -1,6 +1,6 @@
 # server
 
-An inference server for GPT-2 and Llama-family models, built on tensomite: OpenAI-style text completions and chats over HTTP, streamed or whole, and the same engine in the terminal.
+An inference server for GPT-2, Llama-family and Gemma 4 models, built on tensomite: OpenAI-style text completions and chats over HTTP, streamed or whole, and the same engine in the terminal.
 
 ```sh
 scripts/fetch_gpt2.sh models/gpt2                       # GPT-2 small, once
@@ -66,7 +66,7 @@ With `"stream": true` the answer is `text/event-stream`: one `data:` event per p
 
 ## Chat
 
-A model can chat when its published chat template, in its GGUF file, `chat_template.jinja` or `tokenizer_config.json`, is of a kind the engine knows (`Serve::ChatTemplate`): ChatML, as SmolLM2 uses, Qwen3's, or Mistral's, as Ministral 3 uses. Any other is refused, rather than sent a wrong prompt. The engine renders the messages, then lets the model answer. In ChatML:
+A model can chat when its published chat template, in its GGUF file, `chat_template.jinja` or `tokenizer_config.json`, is of a kind the engine knows (`Serve::ChatTemplate`): ChatML, as SmolLM2 uses, Qwen3's, Gemma 4's, or Mistral's, as Ministral 3 uses. Any other is refused, rather than sent a wrong prompt. The engine renders the messages, then lets the model answer. In ChatML:
 
 ```text
 <|im_start|>system
@@ -85,8 +85,10 @@ In Mistral's, all on one line:
 - **The system message** comes first. When a chat has none, the engine uses the default from the model's template, if it has one, or `--system TEXT`. `{today}` and `{yesterday}` in either become dates, as `2026-12-26`. Ministral 3's default is about 550 tokens long.
 - **In Mistral's template,** consecutive messages from the user, or from the assistant, are joined by a blank line, a chat must end with a user or system message, no assistant message may be empty, and no system message may follow an assistant's. Other chats get status 400.
 - **Qwen3's template** is ChatML for a model that thinks first. A reply starts with its thoughts, between `<think>` and `</think>`, and the answer follows, all in `content`. Send replies back whole: the engine leaves out the thoughts of turns before the user's last message, as the model was trained. `--no-think`, or `"chat_template_kwargs": {"enable_thinking": false}` in a request, has it answer at once.
+- **Gemma 4's template** answers at once unless told to think, with `--think`, or `"enable_thinking": true` in a request's `chat_template_kwargs`. The thoughts then come first, between `<|channel>thought` and `<channel|>`. Send replies back whole here too: the engine leaves out all earlier thoughts. Google recommends `--temperature 1 --top-k 64 --top-p 0.95`.
+- **Without either setting,** each model thinks or not as its own template has it.
 - **Roles and contents are encoded as plain text,** so a message holding `<|im_end|>` cannot end its turn early or forge another.
-- **The reply ends** at the template's end of turn (`<|im_end|>` or `</s>`), `<|endoftext|>` or the model's `eos_token_id`, none of which is returned.
+- **The reply ends** at the template's end of turn (`<|im_end|>`, `<turn|>` or `</s>`), `<|endoftext|>` or the model's `eos_token_id`, none of which is returned.
 
 `server chat` does the same in the terminal: each line is a message, the reply streams after it, and the conversation is kept until the end of input.
 

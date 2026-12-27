@@ -129,7 +129,8 @@ module Server
   # streamed: `messages`, each with a `role` of `system`, `user` or `assistant`
   # and a string `content`, and the options of `parse_request`, with
   # `max_tokens` 512 unless given. `chat_template_kwargs` with `enable_thinking`
-  # false has a model that thinks first answer at once.
+  # true or false has a model that can think first do so or answer at once;
+  # without it, the model does as its chat template has it.
   def self.parse_chat_request(body : JSON::Any) : {Request, Bool}
     fields = body.as_h? || raise RequestError.new("the body must be a JSON object")
     list = fields["messages"]?.try(&.as_a?) || raise RequestError.new("`messages` must be an array")
@@ -159,12 +160,13 @@ module Server
     {request, boolean(fields, "stream", false)}
   end
 
-  # Returns `enable_thinking` in the field `chat_template_kwargs`, or true when
-  # either is absent.
-  private def self.thinking(fields : Hash(String, JSON::Any)) : Bool
-    kwargs = fields["chat_template_kwargs"]? || return true
-    return true if kwargs.raw.nil?
-    boolean(kwargs.as_h? || raise(RequestError.new("`chat_template_kwargs` must be an object")), "enable_thinking", true)
+  # Returns `enable_thinking` in the field `chat_template_kwargs`, or nil when
+  # either is absent or null.
+  private def self.thinking(fields : Hash(String, JSON::Any)) : Bool?
+    kwargs = fields["chat_template_kwargs"]?
+    return if kwargs.nil? || kwargs.raw.nil?
+    options = kwargs.as_h? || raise RequestError.new("`chat_template_kwargs` must be an object")
+    boolean(options, "enable_thinking", false) unless options["enable_thinking"]?.try(&.raw).nil?
   end
 
   # Returns field *name*, a number from 0 to 1, or *default* when it is absent
