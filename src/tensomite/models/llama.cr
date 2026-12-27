@@ -248,36 +248,19 @@ module Tensomite
     # Returns the model in *file*, a GGUF file, with its weights on *device*.
     #
     # 1. Reads the configuration from the metadata.
-    # 2. Reads each parameter's tensor by its GGUF name, raising for a missing
-    #    one or for any tensor left over, and converts float tensors to *dtype*.
+    # 2. Reads each parameter's tensor (see `Generative#read_gguf`).
     # 3. Undoes llama.cpp's reordering of each head's query and key rows,
     #    which pairs features `(2i, 2i + 1)` for its own rotary embeddings,
     #    back to Hugging Face's `(i, i + width/2)`. Qwen3's files keep Hugging
     #    Face's order.
-    # 4. Transposes each float `Linear` weight, stored `[outputs, inputs]`, into
-    #    tensomite's `[inputs, outputs]`, as `Module.transposed` does. Quantised
-    #    weights stay as they are stored, the layout `Linear` applies them in.
     def self.load(file : GGUF, device : Device = CPU.default, dtype : DType = DType::F32) : Llama
       config = config(file)
       reordered = file.metadata["general.architecture"].as_s != "qwen3"
       model = new(config, Builder.new(device: device, init: Init.placeholder))
-      used = Set(String).new
-      model.named_params.each do |name, param|
-        key = gguf_name(name)
-        raise Error.new("#{file.path} lacks #{key}") unless file.has_key?(key)
-        used << key
-        value = Module.converted(file[key, device], dtype)
-        if TRANSPOSED.matches?(name)
-          heads = name.ends_with?("q_proj.weight") ? config.heads : name.ends_with?("k_proj.weight") ? config.kv_heads : nil
-          value = unpermute(value, heads) if heads && reordered
-          value = Module.transposed(value) unless value.dtype.block?
-        end
-        expected = value.dtype.block? && TRANSPOSED.matches?(name) ? param.shape.reverse : param.shape
-        raise ShapeError.new("#{key}: #{file.path} holds #{value.shape}, the model #{expected}") unless value.shape == expected
-        param.value = value
+      model.read_gguf(file, dtype, TRANSPOSED, ->gguf_name(String)) do |name, value|
+        heads = name.ends_with?("q_proj.weight") ? config.heads : name.ends_with?("k_proj.weight") ? config.kv_heads : nil
+        heads && reordered ? unpermute(value, heads) : value
       end
-      extra = file.names.reject { |key| used.includes?(key) }
-      raise Error.new("#{file.path} has #{extra.join(", ")}, which the model lacks") unless extra.empty?
       model.merge_projections
       model
     end

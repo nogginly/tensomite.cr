@@ -84,6 +84,7 @@ Type            |File                      |Role
 `Sampler`       |`sampler.cr`              |Picks the next token: greedy, or seeded sampling with a temperature, top-k, top-p and min-p.                                                                                           
 `GPT2`          |`models/gpt2.cr`          |The GPT-2 decoder with a KV cache.                                                                                                                                                     
 `Llama`         |`models/llama.cr`         |Llama-family decoders, Ministral 3 and Qwen3 among them (RoPE, RMSNorm, SwiGLU, grouped-query attention), from safetensors or GGUF.                                                    
+`Gemma`         |`models/gemma.cr`         |Gemma 4's text decoder: windowed and global layers, each kind with its own heads and rotary embeddings.                                                                                
 
 ```mermaid
 classDiagram
