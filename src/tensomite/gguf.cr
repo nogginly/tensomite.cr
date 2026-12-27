@@ -122,7 +122,7 @@ module Tensomite
         if device.is_a?(HostDevice) && aligned
           device.adopt(bytes, @mapping)
         else
-          device.alloc(bytes.size).tap { |buf| device.upload(buf, bytes) }
+          device.alloc(bytes.size).tap { |buf| device.upload(buf, @mapping.touch(bytes)) }
         end
       Tensor.new(Node.new(buffer, entry.shape, dtype, device), View.contiguous(entry.shape))
     end

@@ -146,7 +146,7 @@ module Tensomite
         if device.is_a?(HostDevice) && bytes.pointer.address % entry.dtype.bytes_for(1) == 0
           device.adopt(bytes, shard.mapping)
         else
-          device.alloc(bytes.size).tap { |buf| device.upload(buf, bytes) }
+          device.alloc(bytes.size).tap { |buf| device.upload(buf, shard.mapping.touch(bytes)) }
         end
       Tensor.new(Node.new(buffer, entry.shape, entry.dtype, device), View.contiguous(entry.shape))
     end
