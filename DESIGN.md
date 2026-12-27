@@ -895,6 +895,7 @@ flowchart LR
 
 - **Nothing is read until used.** The operating system pages weights in as kernels touch them.
 - **Unaligned tensors are copied.** A tensor is read in place only when its data starts on a 4-byte boundary. Older safetensors writers do not pad the header: in GPT-2 small's published file the data section starts at byte 14,291, so every tensor is 3 bytes off and is copied into a new, aligned buffer at load. Reading `Float32`s from unaligned addresses happens to work on x86 and ARM64, but LLVM treats it as undefined behaviour, and GPU uploads need alignment anyway.
+- **A copy to a GPU reads the pages first (Decision EV).** `MappedFile#touch` reads a byte of each page before CUDA's driver copies them, which is about 100 times as fast on the GB10 as leaving the driver to bring them in.
 - **The mapping lives as long as any tensor over it,** because each `HostBuffer` holds its `MappedFile`.
 - **Limits:** one tensor holds at most 2³¹ − 1 elements, of any byte size; the file is mapped and read as `Memory`. `F32`, `BF16`, `F16` and `I32` tensors load; other dtypes raise `DTypeError`.
 - **A model in shards** opens by its index, `model.safetensors.index.json`: each file it names is mapped, and the tensors of them all are listed together. An index that names a file outside its directory, or a tensor its file lacks, raises.

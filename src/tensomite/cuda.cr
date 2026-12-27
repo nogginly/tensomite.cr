@@ -422,10 +422,10 @@ module Tensomite
       end
     end
 
-    # Copies *bytes* to a new buffer in device memory; a file mapping cannot be
-    # shared with the GPU.
+    # Copies *memory* to a new buffer in device memory; a file mapping cannot be
+    # shared with the GPU. Its pages are read first (see `MappedFile#touch`).
     def adopt(memory : Memory, owner : MappedFile) : Buffer
-      alloc(memory.size).tap { |buffer| upload(buffer, memory) }
+      alloc(memory.size).tap { |buffer| upload(buffer, owner.touch(memory)) }
     end
 
     # Queues the CUDA kernel for *node*, or, for an op without one, runs the

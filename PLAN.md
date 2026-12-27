@@ -332,6 +332,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [ES](DECISIONS.md#decision-es): a class of its own for Gemma (decided).
 - [ET](DECISIONS.md#decision-et): a window's cache forgets by default (decided).
 - [EU](DECISIONS.md#decision-eu): thinking follows each model's own default (decided).
+- [EV](DECISIONS.md#decision-ev): read a mapped file's pages before copying them to a GPU (decided).
 
 ## Risks
 

@@ -812,3 +812,10 @@ What is lost is rewinding: a full cache can drop its last positions and go on, a
 ## EU: thinking follows each model's own default
 
 A request that does not say whether to think gets what the model's own template does when it is not told: Qwen3 thinks, Gemma 4 does not (decided). `--think`, `--no-think` and `enable_thinking` override it. Thinking by default everywhere would be one rule, but would have Gemma behave unlike its documentation.
+
+<a id="decision-ev"></a>
+## EV: read a mapped file's pages before copying them to a GPU
+
+Weights files are mapped into memory, and the system gives the process each page when it is first read. `cuMemcpyHtoD` was the first to read them. On the GB10, copying Gemma 4 12B's 7.2 GB took 26.6 s from a new mapping, and 0.14 s to read a byte of each page and 0.13 s to copy them after that, with the file already in the system's cache both times. So `MappedFile#touch` reads the pages just before each copy to a CUDA device (decided). Metal copies them on the CPU, and took 0.7 s at most.
+
+Reading the whole file into a buffer of our own would do as well, and hold the weights twice.
