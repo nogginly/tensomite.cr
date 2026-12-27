@@ -65,13 +65,18 @@ module Tensomite
     end
 
     def grouped_attention(width : Int32, heads : Int32, kv_heads : Int32, head_width : Int32 = width // heads,
-                          bias : Bool = @bias, init : Init? = @init, qk_norm_eps : Float64? = nil) : GroupedQueryAttention
+                          bias : Bool = @bias, init : Init? = @init, qk_norm_eps : Float64? = nil,
+                          v_norm_eps : Float64? = nil, scale : Float64? = nil, shared_values : Bool = false) : GroupedQueryAttention
       GroupedQueryAttention.new(width, heads, kv_heads, head_width, bias: bias, init: init || Init.normal(0.02), rng: rng, device: device,
-        qk_norm_eps: qk_norm_eps)
+        qk_norm_eps: qk_norm_eps, v_norm_eps: v_norm_eps, scale: scale, shared_values: shared_values)
     end
 
     def swiglu(width : Int32, hidden : Int32, init : Init? = @init) : SwiGLU
       SwiGLU.new(width, hidden, init: init || Init.normal(0.02), rng: rng, device: device)
+    end
+
+    def geglu(width : Int32, hidden : Int32, init : Init? = @init) : GeGLU
+      GeGLU.new(width, hidden, init: init || Init.normal(0.02), rng: rng, device: device)
     end
 
     # Returns a parameter of *shape* drawn from *init*.

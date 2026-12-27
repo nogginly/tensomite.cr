@@ -237,8 +237,19 @@ module Tensomite
     # A step of a packed `#forward`: each sequence's *segments*, each new
     # position's *slots* in the `SharedCache`, `row * capacity + position`,
     # and its *table* entries for `Tensor.ragged_attention`: its row, the last
-    # position it may see, and the positions its row holds.
-    record Pack, segments : Array(Segment), slots : Array(Int32), table : Array(Int32)
+    # position it may see, and the positions its row holds. The table is empty
+    # when the masks hide anything else.
+    record Pack, segments : Array(Segment), slots : Array(Int32), table : Array(Int32) do
+      # Returns this step for a layer in which each position sees at most
+      # *window* positions before it.
+      def windowed(window : Int32) : Pack
+        narrowed = segments.map do |segment|
+          mask = Tensor.causal_mask(segment.count, segment.length, segment.mask.device, window: window, dtype: segment.mask.dtype)
+          segment.copy_with(mask: mask)
+        end
+        Pack.new(narrowed, slots, [] of Int32)
+      end
+    end
 
     getter heads : Int32
     getter c_attn : Linear
@@ -343,7 +354,9 @@ module Tensomite
 
   # Rotary position embeddings, as in Llama: each head's features are taken as
   # pairs `(i, i + width/2)`, and the pair at position `p` is rotated by the
-  # angle `p · θ^(-2i/width)`, or by one *scaling* slows (see `Yarn`).
+  # angle `p · θ^(-2i/width)`, or by one *scaling* slows (see `Yarn`). With
+  # *pairs*, only the first so many turn, as in Gemma 4's global layers, and the
+  # rest carry no position.
   #
   # The cosines and sines are computed in `Float32`, as PyTorch computes them,
   # and kept on *device* for the positions used so far, in tables that double
@@ -427,10 +440,11 @@ module Tensomite
     @converted = {} of DType => {Tensor, Tensor}
 
     def initialize(@width : Int32, @context : Int32, @theta : Float64 = 10_000.0, @device : Device = CPU.default,
-                   @scaling : Yarn? = nil)
+                   @scaling : Yarn? = nil, pairs : Int32 = width // 2)
       raise ShapeError.new("rotary embeddings need an even width, not #{width}") unless width.even?
+      raise ShapeError.new("#{pairs} pairs do not fit a width of #{width}") unless 0 <= pairs <= width // 2
       @frequencies = scaling.try(&.frequencies(width, theta)) ||
-                     Array(Float32).new(width // 2) { |i| 1.0_f32 / (theta.to_f32 ** ((2 * i).to_f32 / width)) }
+                     Array(Float32).new(width // 2) { |i| i < pairs ? 1.0_f32 / (theta.to_f32 ** ((2 * i).to_f32 / width)) : 0.0_f32 }
       @positions = Math.min(context, FIRST_POSITIONS)
       @cos, @sin, @query_scale = build(@positions)
     end
@@ -521,6 +535,10 @@ module Tensomite
   #
   # With *qk_norm_eps*, each head's queries and keys pass an RMS norm of that
   # epsilon before they are rotated, as in Qwen3; the heads share its weight.
+  # With *v_norm_eps*, each head's values pass one without a weight. *scale*
+  # multiplies the scores, by default 1/√(head width). With *shared_values*, the
+  # values are the keys' projection, before its norm, and there is no `v_proj`.
+  # Gemma 4 uses all three.
   #
   # Its parts are named as in Hugging Face's Llama (`q_proj`, `k_proj`,
   # `v_proj`, `o_proj`) and Qwen3 (`q_norm`, `k_norm`). The keys and values held in a
@@ -530,24 +548,33 @@ module Tensomite
     getter kv_heads : Int32
     getter q_proj : Linear
     getter k_proj : Linear
-    getter v_proj : Linear
+    @v_proj : Linear?
     getter o_proj : Linear
     getter q_norm : RMSNorm?
     getter k_norm : RMSNorm?
+    @v_norm_eps : Float64?
+    @scale : Float64
     @qkv : Tensor? = nil
 
     def initialize(width : Int32, @heads : Int32, @kv_heads : Int32, head_width : Int32 = width // heads,
                    bias : Bool = false, init : Init = Init.normal(0.02),
-                   rng : Random = Tensomite.rng, device : Device = CPU.default, qk_norm_eps : Float64? = nil)
+                   rng : Random = Tensomite.rng, device : Device = CPU.default, qk_norm_eps : Float64? = nil,
+                   @v_norm_eps : Float64? = nil, scale : Float64? = nil, shared_values : Bool = false)
+      @scale = scale || 1 / Math.sqrt(head_width)
       raise ShapeError.new("#{heads} query heads do not group into #{kv_heads} key and value heads") unless kv_heads > 0 && heads % kv_heads == 0
       @q_proj = Linear.new(width, heads * head_width, bias: bias, init: init, rng: rng, device: device)
       @k_proj = Linear.new(width, kv_heads * head_width, bias: bias, init: init, rng: rng, device: device)
-      @v_proj = Linear.new(width, kv_heads * head_width, bias: bias, init: init, rng: rng, device: device)
+      @v_proj = Linear.new(width, kv_heads * head_width, bias: bias, init: init, rng: rng, device: device) unless shared_values
       @o_proj = Linear.new(heads * head_width, width, bias: bias, init: init, rng: rng, device: device)
       if qk_norm_eps
         @q_norm = RMSNorm.new(head_width, qk_norm_eps, device: device)
         @k_norm = RMSNorm.new(head_width, qk_norm_eps, device: device)
       end
+    end
+
+    # Returns the values' projection: the keys', when they share it.
+    def v_proj : Linear
+      @v_proj || k_proj
     end
 
     # Returns the attention of *x*, `[batch * length, width]`, under *mask*,
@@ -557,7 +584,7 @@ module Tensomite
     #
     # 1. Projects *x* to queries `[batch, heads, length, head width]`, and keys
     #    and values `[batch, kv_heads, length, head width]`, and normalises
-    #    each head's queries and keys if it has norms for them.
+    #    each head's queries, keys and values if it has norms for them.
     # 2. Rotates queries and keys by position, and scales the queries if *rope*
     #    does (see `RotaryEmbedding::Yarn`).
     # 3. Appends the keys and values to *cache*, if given.
@@ -588,9 +615,8 @@ module Tensomite
       q = rope.scale_queries(rope.call(q.reshape([total, heads, head_width]), angles), angles).reshape([total, heads * head_width])
       keys, values = cache.append(rope.call(k.reshape([total, kv_heads, head_width]), angles),
         v.reshape([total, kv_heads, head_width]), pack.slots)
-      if Tensor.ragged_attention?(x.device, pack.table, head_width)
-        attended = Tensor.ragged_attention(q.reshape([total, heads, head_width]), keys, values, pack.table,
-          scale: 1 / Math.sqrt(head_width))
+      if !pack.table.empty? && Tensor.ragged_attention?(x.device, pack.table, head_width)
+        attended = Tensor.ragged_attention(q.reshape([total, heads, head_width]), keys, values, pack.table, scale: @scale)
         return o_proj.call(attended.reshape([total, heads * head_width]))
       end
       parts = pack.segments.map do |segment|
@@ -617,12 +643,11 @@ module Tensomite
       k, v = held if held
       k, v = cache.append(k, v) if cache
       grouped = q.reshape([batch, kv_heads, group * length, head_width])
-      scale = 1 / Math.sqrt(head_width)
       attended = if mask.is_a?(AttentionBand)
-                   Tensor.attention(grouped, k, v, scale: scale, causal: true, window: mask.window, group: group, form: mask.form)
+                   Tensor.attention(grouped, k, v, scale: @scale, causal: true, window: mask.window, group: group, form: mask.form)
                  else
                    masks = group == 1 ? mask : mask.expand([group] + mask.shape).reshape([group * length, mask.shape[1]])
-                   Tensor.attention(grouped, k, v, scale: scale, mask: masks)
+                   Tensor.attention(grouped, k, v, scale: @scale, mask: masks)
                  end
       attended = attended.reshape([batch, heads, length, head_width])
       attended.permute([0, 2, 1, 3]).reshape([rows, heads * head_width])
@@ -632,29 +657,38 @@ module Tensomite
     # `Linear.merge`), which `#forward` uses while they hold their shares of it.
     # Returns true when they could be joined.
     def merge : Bool
-      !(@qkv = Linear.merge([q_proj, k_proj, v_proj])).nil?
+      !(@qkv = Linear.merge(projections)).nil?
+    end
+
+    # Returns the projections of the input, each once.
+    private def projections : Array(Linear)
+      [q_proj, k_proj, @v_proj].compact
     end
 
     # Returns the queries, keys and values of *x*: from one product of the
-    # joined projections while `#merge`'s join holds, else from three; the
-    # queries and keys are normalised head by head when there are norms.
+    # joined projections while `#merge`'s join holds, else from one each; they
+    # are normalised head by head when there are norms.
     private def project(x : Tensor) : {Tensor, Tensor, Tensor}
-      parts = [q_proj, k_proj, v_proj]
+      parts = projections
       if (joined = @qkv) && Linear.merged?(parts, joined)
         all = Linear.apply(x, joined)
         sizes = parts.map { |part| part.weight.value.dtype.block? ? part.weight.value.shape[0] : part.weight.value.shape[1] }
-        q, k, v = all.slice(1, 0, sizes[0]), all.slice(1, sizes[0], sizes[0] + sizes[1]), all.slice(1, sizes[0] + sizes[1], sizes.sum)
+        stops = sizes.accumulate
+        outputs = stops.zip(sizes).map { |stop, size| all.slice(1, stop - size, stop) }
       else
-        q, k, v = q_proj.call(x), k_proj.call(x), v_proj.call(x)
+        outputs = parts.map(&.call(x))
       end
-      {normalise(q, heads, q_norm), normalise(k, kv_heads, k_norm), v}
+      q, k, v = outputs[0], outputs[1], outputs[2]? || outputs[1]
+      q_norm.try { |norm| q = by_head(q, heads) { |rows| norm.call(rows) } }
+      k_norm.try { |norm| k = by_head(k, kv_heads) { |rows| norm.call(rows) } }
+      @v_norm_eps.try { |eps| v = by_head(v, kv_heads, &.rmsnorm(eps)) }
+      {q, k, v}
     end
 
-    # Returns *x*, `[rows, count * head width]`, with each head's features
-    # normalised by *norm*, or *x* itself without one.
-    private def normalise(x : Tensor, count : Int32, norm : RMSNorm?) : Tensor
-      return x unless norm
-      norm.call(x.reshape([x.shape[0], count, x.shape[1] // count])).reshape(x.shape)
+    # Returns *x*, `[rows, count * head width]`, after the block has run on it as
+    # `[rows, count, head width]`.
+    private def by_head(x : Tensor, count : Int32, & : Tensor -> Tensor) : Tensor
+      (yield x.reshape([x.shape[0], count, x.shape[1] // count])).reshape(x.shape)
     end
 
     private def split(x : Tensor, batch : Int32, length : Int32, count : Int32, head_width : Int32) : Tensor
@@ -681,9 +715,14 @@ module Tensomite
       if (joined = @gate_up) && Linear.merged?([gate_proj, up_proj], joined)
         both = Linear.apply(x, joined)
         hidden = both.shape[-1] // 2
-        return down_proj.call(both.slice(-1, 0, hidden).swiglu(both.slice(-1, hidden, 2 * hidden)))
+        return down_proj.call(gated(both.slice(-1, 0, hidden), both.slice(-1, hidden, 2 * hidden)))
       end
-      down_proj.call(gate_proj.call(x).swiglu(up_proj.call(x)))
+      down_proj.call(gated(gate_proj.call(x), up_proj.call(x)))
+    end
+
+    # Returns *up* gated by *gate*.
+    protected def gated(gate : Tensor, up : Tensor) : Tensor
+      gate.swiglu(up)
     end
 
     # Joins the gate and up projections into one product (see `Linear.merge`),
@@ -691,6 +730,13 @@ module Tensomite
     # when they could be joined.
     def merge : Bool
       !(@gate_up = Linear.merge([gate_proj, up_proj])).nil?
+    end
+  end
+
+  # Gemma's MLP: `SwiGLU` with GELU, in its tanh approximation, for SiLU.
+  class GeGLU < SwiGLU
+    protected def gated(gate : Tensor, up : Tensor) : Tensor
+      gate.gelu * up
     end
   end
 

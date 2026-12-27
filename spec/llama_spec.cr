@@ -1,37 +1,7 @@
 require "./spec_helper"
 require "json"
 require "file_utils"
-
-# Reference outputs from scripts/make_fixtures.py: PyTorch's Llama run on the
-# same weights and Hugging Face's tokenizers on the same tokeniser.
-private record LlamaExpected, prompt : String, prompt_ids : Array(Int32), logit_rows : Array(Int32),
-  logits : Array(Array(Float32)), greedy : Array(Int32) do
-  def self.read(path : String) : LlamaExpected
-    json = JSON.parse(File.read(path))
-    ints = ->(any : JSON::Any) { any.as_a.map(&.as_i) }
-    new(json["prompt"].as_s, ints.call(json["prompt_ids"]), ints.call(json["logit_rows"]),
-      json["logits"].as_a.map { |row| row.as_a.map(&.as_f.to_f32) }, ints.call(json["greedy"]))
-  end
-
-  # Returns the largest absolute difference between the expected rows and *logits*.
-  def error(logits : Tensor) : Float32
-    width = logits.shape[1]
-    values = logits.to_a(Float32)
-    logit_rows.zip(logits_expected).max_of do |row, want|
-      want.each_with_index.max_of { |value, col| (values[row * width + col] - value).abs }
-    end
-  end
-
-  private def logits_expected : Array(Array(Float32))
-    logits
-  end
-end
-
-# Runs *ids* one position at a time and returns the logits of every position.
-private def decode_one_by_one(model : Llama, ids : Array(Int32)) : Array(Float32)
-  cache = model.new_cache(ids.size)
-  ids.flat_map { |id| model.forward([id], cache).to_a(Float32) }
-end
+require "./support/model_helper"
 
 # Returns the tiny Ministral with its configuration as the block changes it.
 private def tiny_ministral(&) : Llama
@@ -42,7 +12,7 @@ end
 
 describe "Llama on the tiny Ministral 3 reference model" do
   dir = "#{__DIR__}/fixtures/tiny_ministral"
-  expected = LlamaExpected.read("#{dir}/logits.json")
+  expected = ModelExpected.read("#{dir}/logits.json")
 
   it "reads YaRN and query scaling from config.json" do
     Llama.load(dir).config.rope_scaling.should eq RotaryEmbedding::Yarn.new(8.0, 16, query_beta: 0.1)
@@ -96,7 +66,7 @@ end
 
 describe "Llama on the tiny Qwen3 reference model" do
   dir = "#{__DIR__}/fixtures/tiny_qwen3"
-  expected = LlamaExpected.read("#{dir}/logits.json")
+  expected = ModelExpected.read("#{dir}/logits.json")
 
   it "reads query and key norms from config.json, and refuses a sliding window" do
     json = File.read("#{dir}/config.json")
@@ -240,7 +210,7 @@ end
 
 describe "Llama on the tiny reference model" do
   dir = "#{__DIR__}/fixtures/tiny_llama"
-  expected = LlamaExpected.read("#{dir}/logits.json")
+  expected = ModelExpected.read("#{dir}/logits.json")
   bpe = BPE.from_json("#{__DIR__}/fixtures/tokenizer/tokenizer.json")
 
   it "reads its configuration from config.json" do
@@ -328,7 +298,7 @@ end
 describe "M9 exit: SmolLM2-135M-Instruct" do
   dir = ENV["TENSOMITE_SMOLLM2_DIR"]? || ""
   if File.exists?("#{dir}/model.safetensors")
-    expected = LlamaExpected.read("#{__DIR__}/fixtures/smollm2/logits.json")
+    expected = ModelExpected.read("#{__DIR__}/fixtures/smollm2/logits.json")
     bpe = BPE.from_json("#{dir}/tokenizer.json")
 
     it "tokenises the ChatML prompt like the reference" do
