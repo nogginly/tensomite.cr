@@ -58,7 +58,8 @@ describe "Server::Handler chatting" do
       Server.parse_chat_request(JSON.parse(json))[0].thinking
     end
     thinking.call(%({"enable_thinking": false})).should be_false
-    ["{}", "null", %({"enable_thinking": true})].each { |kwargs| thinking.call(kwargs).should be_true }
+    thinking.call(%({"enable_thinking": true})).should be_true
+    ["{}", "null", %({"enable_thinking": null})].each { |kwargs| thinking.call(kwargs).should be_nil }
     ["1", %({"enable_thinking": "no"})].each { |kwargs| expect_raises(Serve::RequestError) { thinking.call(kwargs) } }
   end
 

@@ -623,18 +623,20 @@ engine.complete(Serve::Request.new("", max_tokens: 64, temperature: 0.7, top_k: 
 
 It thinks before it answers: the text starts with `<think>`, and the answer follows `</think>`, often hundreds of tokens later, so allow for them in `max_tokens`. With `thinking: false` it answers at once. Pass its replies back whole in the next request; the template leaves out the thoughts of earlier turns. The sampling settings above are those Qwen recommends for each mode; it advises against greedy decoding while thinking, which can repeat itself without end.
 
-**Gemma 4** is a model of its own, `Gemma`, used as `Llama` is. `scripts/fetch_gemma4_gguf.sh` downloads the 12B Instruct model at Q4_0 (7.2 GB); `Gemma.load` also reads a Hugging Face directory, leaving out its vision and audio parts. `Serve::Engine` does not load it yet, so the prompt is written out:
+**Gemma 4** is a model of its own, `Gemma`, used as `Llama` is. `scripts/fetch_gemma4_gguf.sh` downloads the 12B Instruct model at Q4_0 (7.2 GB); `Gemma.load` also reads a Hugging Face directory, leaving out its vision and audio parts. `Serve::Engine` loads either:
 
 ```crystal
-file = GGUF.open("models/gemma-4-12b-it-gguf/gemma-4-12B-it-Q4_0.gguf")
-model, bpe = Gemma.load(file, BLAS.default), BPE.from_gguf(file)
-ids = bpe.encode("<bos><|turn>user\nWhat is the capital of France?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
-model.generate(ids, 100, stop: [bpe.specials["<turn|>"]]) { |id| print bpe.decode([id]) }
+engine = Serve::Engine.load("models/gemma-4-12b-it-gguf/gemma-4-12B-it-Q4_0.gguf", device: BLAS.default)
+question = [Serve::Message.new("user", "What is 12 + 345?")]
+engine.complete(Serve::Request.new("", max_tokens: 64, top_k: 64, top_p: 0.95, messages: question))
+engine.complete(Serve::Request.new("", max_tokens: 2048, top_k: 64, top_p: 0.95, messages: question, thinking: true))
 ```
 
-In 40 of its 48 layers each position sees only the latest 1,024, itself among them. The cache still keeps every position in all of them, 0.7 MB each, so give `new_cache` the capacity a chat needs: 8,192 positions take 5.6 GB.
+It answers at once unless told to think, the reverse of Qwen3: leave out `thinking:` and each model does as its own template has it (Decision EU). With `thinking: true` the text starts with `<|channel>thought`, and the answer follows `<channel|>`. Pass replies back whole; the template leaves out all earlier thoughts. The sampling settings are those Google publishes with the model, and the engine never writes the tokens the model's files say to suppress.
 
-**Chat templates.** `engine.template` is a `Serve::ChatTemplate`: `ChatML` for models such as SmolLM2, `Qwen3` or `Mistral`. Each turns messages into token ids in Crystal, checked against the published Jinja template. A model whose template is of no kind here is refused for chats rather than sent a wrong prompt. To run the model yourself, `engine.chat_ids(messages)` gives the prompt, and `engine.template.not_nil!.end_tokens` where to stop.
+In 40 of its 48 layers each position sees only the latest 1,024, itself among them. The cache still keeps every position in all of them, 0.7 MB each, so give `new_cache` the capacity a chat needs: 8,192 positions take 5.6 GB. The engine makes a cache of the prompt's length and `max_tokens`.
+
+**Chat templates.** `engine.template` is a `Serve::ChatTemplate`: `ChatML` for models such as SmolLM2, `Qwen3`, `Gemma` or `Mistral`. Each turns messages into token ids in Crystal, checked against the published Jinja template. A model whose template is of no kind here is refused for chats rather than sent a wrong prompt. To run the model yourself, `engine.chat_ids(messages)` gives the prompt, and `engine.template.not_nil!.end_tokens` where to stop.
 
 It reaches 262,144 positions from an original 16,384 through YaRN, which slows the rotary pairs that turn slowest, and by scaling queries past the original context (`RotaryEmbedding::Yarn`). Give `new_cache` the capacity a chat needs, since by default it holds the whole context.
 
