@@ -1,10 +1,12 @@
 # Times a long prompt's prefill (`Generative#forward_last`) in pieces of several
 # sizes (`#prefill_rows`), with each one's peak of live memory beyond the model
-# and its cache, on a Llama-family GGUF file or directory:
+# and its cache, then 32 tokens decoded after it, on a Llama-family or Gemma 4
+# GGUF file, or a Llama-family directory. `whole` has every layer's cache hold
+# every position, where a layer with a window otherwise holds only the latest:
 #
 #     crystal run --release bench/prefill.cr -- MODEL                       # BLAS, 4096 tokens
 #     crystal run --release bench/prefill.cr -- MODEL metal 4096
-#     crystal run --release -Dcuda bench/prefill.cr -- MODEL cuda 16384
+#     crystal run --release -Dcuda bench/prefill.cr -- MODEL cuda 16384 whole
 require "../src/tensomite"
 require "../src/tensomite/blas"
 {% if flag?(:darwin) && flag?(:aarch64) %}
@@ -15,8 +17,9 @@ require "../src/tensomite/blas"
 {% end %}
 include Tensomite
 
-path = ARGV[0]? || abort "usage: prefill MODEL [blas|metal|cuda] [TOKENS]"
+path = ARGV[0]? || abort "usage: prefill MODEL [blas|metal|cuda] [TOKENS] [whole]"
 tokens = (ARGV[2]? || "4096").to_i
+whole = ARGV[3]? == "whole"
 
 device = case kind = ARGV[1]? || "blas"
          when "blas" then BLAS.default.as(Device)
@@ -35,21 +38,38 @@ device = case kind = ARGV[1]? || "blas"
          else abort "unknown device #{kind}"
          end
 
-model = Llama.load(path, device)
-prompt = Array.new(tokens) { |i| (i * 7919 + 1000) % model.config.vocab }
-cache = model.new_cache(tokens)
-model.forward_last(prompt.first(64), cache)
-GC.collect
-held = device.live_bytes
+DECODED = 32
 
-puts "#{File.basename(path)}, #{tokens} tokens on #{device.class}"
-puts "rows  seconds  tokens/s  peak MiB"
-[1024, 512, 256, 128].each do |rows|
-  model.prefill_rows = rows
-  cache.reset
-  device.reset_peak
-  start = Time.instant
-  model.forward_last(prompt, cache).to_a(Float32)
-  seconds = (Time.instant - start).total_seconds
-  puts "%4d  %7.2f  %8.0f  %8d" % [rows, seconds, tokens / seconds, (device.peak_live_bytes - held) >> 20]
+# Runs the bench on *model*, named *name*, with a prompt of *tokens* tokens.
+def bench(model, name : String, tokens : Int32, whole : Bool, device : Device) : Nil
+  prompt = Array.new(tokens) { |i| (i * 7919 + 1000) % model.config.vocab }
+  model.forward_last(prompt.first(64), model.new_cache(64))
+  GC.collect
+  weights = device.live_bytes
+  cache = model.new_cache(tokens + DECODED, whole: whole)
+  model.forward_last(prompt.first(64), cache)
+  held = device.live_bytes
+
+  puts "#{name}, #{tokens} tokens on #{device.class}, a cache of #{(held - weights) >> 20} MiB"
+  puts "rows  seconds  tokens/s  peak MiB  decoded/s"
+  [1024, 512, 256, 128].each do |rows|
+    model.prefill_rows = rows
+    cache.reset
+    device.reset_peak
+    start = Time.instant
+    model.forward_last(prompt, cache).to_a(Float32)
+    seconds = (Time.instant - start).total_seconds
+    peak = (device.peak_live_bytes - held) >> 20
+    start = Time.instant
+    DECODED.times { |i| model.forward_last([prompt[i]], cache).to_a(Float32) }
+    puts "%4d  %7.2f  %8.0f  %8d  %9.1f" % [rows, seconds, tokens / seconds, peak, DECODED / (Time.instant - start).total_seconds]
+  end
+end
+
+name = File.basename(path)
+gemma = path.ends_with?(".gguf") && GGUF.open(path).metadata["general.architecture"]?.try(&.as_s) == "gemma4"
+if gemma
+  bench(Gemma.load(path, device), name, tokens, whole, device)
+else
+  bench(Llama.load(path, device), name, tokens, whole, device)
 end
