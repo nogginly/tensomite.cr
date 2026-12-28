@@ -1,5 +1,5 @@
 # Breaks down where a model's time goes on a host device, per decoded token:
-# GPT-2, or a Llama-family model, quantised or not.
+# GPT-2, a Llama-family model or Gemma 4, quantised or not.
 #
 #     crystal run --release bench/profile_decode_cpu.cr -- models/smollm2-1.7b-instruct --quantize Q4_0
 #     crystal run --release bench/profile_decode_cpu.cr -- models/smollm2-1.7b-instruct --quantize Q4_0 --device cpu
@@ -39,8 +39,4 @@ def profile(model : M, device : HostDevice, prompt : Int32, decode : Int32) : Ni
   end
 end
 
-if ProfileBench.llama?(path)
-  profile(ProfileBench.quantize(Llama.load(path, device, ProfileBench.dtype), quantize), device, prompt, decode)
-else
-  profile(ProfileBench.quantize(GPT2.load(path, heads, device, ProfileBench.dtype), quantize), device, prompt, decode)
-end
+ProfileBench.profile_model(path, heads, device, quantize, prompt, decode)

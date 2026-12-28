@@ -1,5 +1,5 @@
 # Breaks down where a model's time goes on Metal, per decoded token or per
-# prefill: GPT-2, or a Llama-family model, quantised or not.
+# prefill: GPT-2, a Llama-family model or Gemma 4, quantised or not.
 #
 #     crystal run --release bench/profile_decode.cr -- path/to/gpt2/model.safetensors [heads] [--prefill N]
 #     crystal run --release bench/profile_decode.cr -- models/smollm2-135m-instruct-gguf/SmolLM2-135M-Instruct-Q4_0.gguf
@@ -9,8 +9,9 @@
 # quantiser after loading; `--dtype BF16` or `--dtype F16` loads the model in
 # that dtype instead.
 #
-# Without `--prefill`: 32 decoded tokens after a 64-token prompt. With it: four
-# prefills of N tokens, each into an empty cache. Each workload runs twice:
+# Without `--prefill`: 32 decoded tokens after a prompt of 64 tokens, or of
+# `--prompt N`. With it: four prefills of N tokens, each into an empty cache.
+# Each workload runs twice:
 #
 # 1. Batched, as normal: the wall time split into encoding, allocation, waiting
 #    for the GPU, host ops, and everything else (graph building, scheduling and
@@ -32,28 +33,25 @@ require "./profile_load"
 include Tensomite
 
 path, heads, prefill, quantize = ProfileBench.arguments
+prompt = ProfileBench.option("--prompt").try(&.to_i) || ProfileBench::PROMPT
 
 {% if flag?(:darwin) && flag?(:aarch64) %}
   # Warms the model up, then profiles it as normal and per kernel, and prints the report.
-  def profile(model : M, metal : Metal, prefill : Int32?) : Nil forall M
+  def profile(model : M, metal : Metal, prefill : Int32?, prompt : Int32) : Nil forall M
     runs = prefill ? ProfileBench::PREFILLS : ProfileBench::DECODE
-    unit = prefill ? "prefill of #{prefill} tokens" : "decoded token"
-    ProfileBench.run(model, prefill) { }
+    unit = prefill ? "prefill of #{prefill} tokens" : "decoded token after #{prompt}"
+    ProfileBench.run(model, prefill, prompt) { }
     normal = Metal::Profile.new
-    wall = ProfileBench.run(model, prefill) { |measuring| metal.profile = measuring ? normal : nil }
+    wall = ProfileBench.run(model, prefill, prompt) { |measuring| metal.profile = measuring ? normal : nil }
     timed = Metal::Profile.new(per_kernel: true, shapes: true)
-    ProfileBench.run(model, prefill) { |measuring| metal.profile = measuring ? timed : nil }
+    ProfileBench.run(model, prefill, prompt) { |measuring| metal.profile = measuring ? timed : nil }
     Metal::Profile.report(STDOUT, metal.name, unit, runs, wall, normal, timed)
     puts "\nprefill tokens/s: #{(prefill * runs / wall).round(1)}" if prefill
   end
 
   abort "no Metal GPU" unless Metal.available?
   metal = Metal.default
-  if ProfileBench.llama?(path)
-    profile(ProfileBench.quantize(Llama.load(path, metal, ProfileBench.dtype), quantize), metal, prefill)
-  else
-    profile(ProfileBench.quantize(GPT2.load(path, heads, metal, ProfileBench.dtype), quantize), metal, prefill)
-  end
+  ProfileBench.profile_model(path, heads, metal, quantize, prefill, prompt)
 {% else %}
   puts "bench/profile_decode.cr measures Metal, which needs macOS on Apple Silicon"
 {% end %}
