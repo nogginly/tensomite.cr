@@ -120,6 +120,23 @@ describe "Gemma's cache" do
     end
   end
 
+  it "keeps no more than a few layers' copies at once while its windows move" do
+    config = Gemma::Config.from_json(File.read("#{GEMMA}/config.json")).copy_with(context: 512, kinds: [true] * 40)
+    device = CPU.new
+    model = Gemma.new(config, Builder.new(device: device))
+    model.prefill_rows = 5
+    cache = model.new_cache
+    model.forward_last(ids.first(77), cache)
+    cache.layers[0].held.should eq 77
+    GC.collect
+    held = device.live_bytes
+    device.reset_peak
+    model.forward([1], cache)
+    cache.layers[0].held.should eq 14
+    copies = 40 * 2 * 4 * 14 * config.windowed.kv_heads * config.windowed.head_width
+    (device.peak_live_bytes - held).should be < copies // 4
+  end
+
   it "refuses a rewind its windows cannot make, and changes nothing" do
     model = with_context(CPU.default)
     model.prefill_rows = 5

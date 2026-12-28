@@ -827,4 +827,6 @@ When a windowed layer's buffers are full, the positions still seen move to the f
 
 Sliding alone kept the bits on the CPU but not on the CUDA stand-in, whose kernels add a row in chunks of 64 at fixed offsets: moving a position to another chunk regroups the sum. So the positions attended to start at a multiple of 64 in the sequence, for up to 63 masked ones more. The same prompt cut in other ways then gives the same bits, as it does without a window.
 
+After a prompt of 4,096 tokens, Gemma 4 12B decodes 24.5 tokens/s with windows and 19.6 with whole caches on the M5 Pro, and 24.8 against 20.2 on the GB10, since the windowed layers attend to fewer positions.
+
 Caches of many rows hold every position for now. Each row would slide at its own time, and no application here batches a model with windows.

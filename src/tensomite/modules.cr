@@ -241,6 +241,8 @@ module Tensomite
       # 1. Joins those in tensors of their own.
       # 2. Writes the joined positions, or the latest that fit, from the buffers'
       #    start. The writes read the joined copies, so they follow step 1's reads.
+      # 3. Returns the buffers' positions, so that a copy's memory goes once it is
+      #    written, or the copies when they do not fit.
       private def slide(keys : Tensor, values : Tensor, past : Int32, room : Int32) : {Tensor, Tensor}
         total = past + keys.shape[2]
         kept = Math.min(total, room)
@@ -252,7 +254,7 @@ module Tensomite
         end
         @held = kept
         @length += keys.shape[2]
-        joined
+        kept == total ? {self.keys.as(Tensor), self.values.as(Tensor)} : joined
       end
 
       # Returns the first position that those from *length* on attend to: 0
