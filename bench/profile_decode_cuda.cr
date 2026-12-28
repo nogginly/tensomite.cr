@@ -9,8 +9,8 @@
 # quantiser after loading; `--dtype BF16` or `--dtype F16` loads the model in
 # that dtype instead.
 #
-# Without `--prefill`: 32 decoded tokens after a prompt of 64 tokens, or of
-# `--prompt N`. With it: four prefills of N tokens, each into an empty cache.
+# Without `--prefill`: 32 decoded tokens, or `--decode N`, after a prompt of 64
+# tokens, or `--prompt N`. With it: four prefills of N tokens, each into an empty cache.
 # Each workload runs twice:
 #
 # 1. As normal: the wall time split into launching kernels, allocating, copying
@@ -30,20 +30,21 @@ include Tensomite
 
 path, heads, prefill, quantize = ProfileBench.arguments
 prompt = ProfileBench.option("--prompt").try(&.to_i) || ProfileBench::PROMPT
+decode = ProfileBench.option("--decode").try(&.to_i) || ProfileBench::DECODE
 
 # Warms the model up, then profiles it as normal and per kernel, and prints the report.
-def profile(model : M, cuda : CUDA, prefill : Int32?, prompt : Int32) : Nil forall M
-  runs = prefill ? ProfileBench::PREFILLS : ProfileBench::DECODE
+def profile(model : M, cuda : CUDA, prefill : Int32?, prompt : Int32, decode : Int32) : Nil forall M
+  runs = prefill ? ProfileBench::PREFILLS : decode
   unit = prefill ? "prefill of #{prefill} tokens" : "decoded token after #{prompt}"
-  ProfileBench.run(model, prefill, prompt) { }
+  ProfileBench.run(model, prefill, prompt, decode) { }
   normal = CUDA::Profile.new
-  wall = ProfileBench.run(model, prefill, prompt) { |measuring| cuda.profile = measuring ? normal : nil }
+  wall = ProfileBench.run(model, prefill, prompt, decode) { |measuring| cuda.profile = measuring ? normal : nil }
   timed = CUDA::Profile.new(per_kernel: true, shapes: true)
-  ProfileBench.run(model, prefill, prompt) { |measuring| cuda.profile = measuring ? timed : nil }
+  ProfileBench.run(model, prefill, prompt, decode) { |measuring| cuda.profile = measuring ? timed : nil }
   CUDA::Profile.report(STDOUT, cuda.name, unit, runs, wall, normal, timed)
   puts "\nprefill tokens/s: #{(prefill * runs / wall).round(1)}" if prefill
 end
 
 abort "no CUDA GPU" unless CUDA.available?
 cuda = CUDA.default
-ProfileBench.profile_model(path, heads, cuda, quantize, prefill, prompt)
+ProfileBench.profile_model(path, heads, cuda, quantize, prefill, prompt, decode)

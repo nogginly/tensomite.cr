@@ -484,11 +484,14 @@ module Tensomite
     # Moves retired device memory into the pool, freeing what it cannot hold.
     private def recycle_retired : Nil
       @retired.drain do |pointer, bytesize|
-        next if buffer_pool.give(pointer, bytesize)
-        context.free(pointer)
-        @device_bytes.sub(Math.max(bytesize, 4).to_i64)
-        @profile.try { |profile| profile.frees += 1 }
+        free(pointer, bytesize) unless buffer_pool.give(pointer, bytesize) { |dropped, size| free(dropped, size) }
       end
+    end
+
+    private def free(pointer : LibCUDA::DevicePtr, bytesize : Index) : Nil
+      context.free(pointer)
+      @device_bytes.sub(Math.max(bytesize, 4).to_i64)
+      @profile.try { |profile| profile.frees += 1 }
     end
 
     private def cuda(buffer : Buffer) : CUDABuffer

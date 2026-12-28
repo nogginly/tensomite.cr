@@ -5,18 +5,40 @@ module Tensomite
   # before allocating anew, so a loop that builds the same graph every step, such
   # as training or decoding, stops allocating once it is warm.
   #
+  # A full pool makes room by dropping the sizes no longer asked for: those not
+  # requested in the last `STALE` calls of `#take`. So memory left by one kind of
+  # work, such as reading a long prompt, does not keep out that of the next.
+  #
   # Finalizers can run on any thread, and in the middle of an allocation,
   # including one made by the pool itself. So the pool never waits: while one
   # caller is changing it, `#take` returns `nil` and `#give` returns false, and
   # the caller allocates, or frees the memory, instead.
   class BufferPool(T)
+    # How many requests a size goes without before a full pool drops it: more
+    # than a training step makes, so that a step needing more than the pool holds
+    # keeps what it has.
+    STALE = 16_384_i64
+
+    # Free memory of one size, and when it was last requested, as a count of the
+    # requests before it.
+    private class Shelf(T)
+      getter items = [] of T
+      property requested : Int64
+
+      def initialize(@requested : Int64)
+      end
+    end
+
     # The most bytes the pool holds; memory beyond it is left to be freed.
     getter limit : Int64
 
     # Bytes held now.
     getter held = 0_i64
 
-    @free = {} of Index => Array(T)
+    @free = {} of Index => Shelf(T)
+    @requests = 0_i64
+    # The number of requests before which no size can be stale.
+    @next_sweep = 0_i64
     @lock = Atomic(Bool).new(false)
     @hits = Atomic(Int64).new(0)
     @misses = Atomic(Int64).new(0)
@@ -39,7 +61,10 @@ module Tensomite
       memory = nil
       if lock
         begin
-          if memory = @free[bytesize]?.try(&.pop?)
+          @requests += 1
+          shelf = @free[bytesize] ||= Shelf(T).new(@requests)
+          shelf.requested = @requests
+          if memory = shelf.items.pop?
             @held -= bytesize
           end
         ensure
@@ -51,17 +76,45 @@ module Tensomite
     end
 
     # Keeps *memory* of *bytesize* bytes and returns true, or returns false when
-    # the pool is busy or would exceed its limit.
-    def give(memory : T, bytesize : Index) : Bool
+    # the pool is busy or would exceed its limit. Yields memory it drops to make
+    # room, with its size, for the caller to free.
+    def give(memory : T, bytesize : Index, & : T, Index ->) : Bool
       return false if bytesize == 0 || !lock
       begin
-        return false if @held + bytesize > limit
-        (@free[bytesize] ||= [] of T) << memory
+        if @held + bytesize > limit
+          sweep { |dropped, size| yield dropped, size }
+          return false if @held + bytesize > limit
+        end
+        (@free[bytesize] ||= Shelf(T).new(@requests)).items << memory
         @held += bytesize
       ensure
         unlock
       end
       true
+    end
+
+    # :ditto:
+    #
+    # Memory it drops is left to the collector.
+    def give(memory : T, bytesize : Index) : Bool
+      give(memory, bytesize) { }
+    end
+
+    # Drops every size not requested in the last `STALE` requests, yielding its
+    # memory. Does nothing until the size requested longest ago can be stale.
+    private def sweep(& : T, Index ->) : Nil
+      return if @requests < @next_sweep
+      oldest = @requests
+      @free.reject! do |bytesize, shelf|
+        if @requests - shelf.requested < STALE
+          oldest = Math.min(oldest, shelf.requested)
+          next false
+        end
+        shelf.items.each { |memory| yield memory, bytesize }
+        @held -= bytesize * shelf.items.size
+        true
+      end
+      @next_sweep = oldest + STALE
     end
 
     private def lock : Bool
