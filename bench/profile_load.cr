@@ -7,8 +7,8 @@ module ProfileBench
   DECODE   = 32
   PREFILLS =  4
 
-  USAGE = "usage: PATH [HEADS] [--prefill N] [--quantize TYPE | --dtype BF16|F16]: a GPT-2 model.safetensors (with its heads, " \
-          "12 by default), a Llama-family directory, or a Llama GGUF file"
+  USAGE = "usage: PATH [HEADS] [--prefill N | --prompt N] [--quantize TYPE | --dtype BF16|F16]: a GPT-2 model.safetensors (with its heads, " \
+          "12 by default), or a Llama-family or Gemma 4 directory or GGUF file"
 
   # Returns the model path, GPT-2's heads, the prefill length, if any, and the
   # block format to quantise to, if any.
@@ -33,37 +33,53 @@ module ProfileBench
     ARGV.index(name).try { |i| ARGV[i + 1]? || abort "#{name} needs a value" }
   end
 
-  # Returns *model* with its matrices and embeddings quantised to *dtype*, or
-  # as it is when *dtype* is `nil`.
-  def self.quantize(model : M, dtype : Tensomite::DType?) : M forall M
-    dtype ? model.quantize(dtype, embeddings: true) : model
+  # Loads the model at *path* on *device*, in `--dtype`, quantises its matrices
+  # and embeddings to *quantize*, if not nil, and calls the caller's `profile`
+  # with it, the device and *args*. *heads* are GPT-2's.
+  macro profile_model(path, heads, device, quantize, *args)
+    case ProfileBench.family({{ path }})
+    {% for family, load in {"gpt2"   => "GPT2.load(#{path}, #{heads}, #{device}, ProfileBench.dtype)",
+                            "gemma4" => "Gemma.load(#{path}, #{device}, ProfileBench.dtype)",
+                            "llama"  => "Llama.load(#{path}, #{device}, ProfileBench.dtype)"} %}
+    when {{ family }}
+      %model = Tensomite::{{ load.id }}
+      {{ quantize }}.try { |dtype| %model.quantize(dtype, embeddings: true) }
+      profile(%model, {{ device }}, {{ args.splat }})
+    {% end %}
+    end
   end
 
-  # Returns true when *path* holds a Llama-family model: a GGUF file, or a
-  # directory whose config.json says so.
-  def self.llama?(path : String) : Bool
-    return true if path.ends_with?(".gguf")
+  # Returns the family of the model at *path*, from its GGUF metadata or its
+  # directory's config.json: `gemma4`, `llama` for any other it names, or `gpt2`
+  # when neither says.
+  def self.family(path : String) : String
     config = File.join(path, "config.json")
-    File.exists?(config) && JSON.parse(File.read(config))["model_type"]?.try(&.as_s?) == "llama"
+    name = if path.ends_with?(".gguf")
+             Tensomite::GGUF.open(path).metadata["general.architecture"].as_s
+           elsif File.exists?(config)
+             JSON.parse(File.read(config))["model_type"]?.try(&.as_s?)
+           end
+    return "gpt2" if name.nil? || name == "gpt2"
+    name.starts_with?("gemma4") ? "gemma4" : "llama"
   end
 
   # Runs the workload on *model* and returns its wall seconds, calling *watch*
   # with true when the measured part starts and false when it ends: *decode*
   # tokens after a fresh prompt of *prompt_length* tokens (fewer if the context
   # is short), or PREFILLS prefills of *prefill* tokens, each into an empty
-  # cache.
+  # cache, in the pieces `forward_last` cuts them into.
   def self.run(model : M, prefill : Int32?, prompt_length : Int32 = PROMPT, decode : Int32 = DECODE, &watch : Bool ->) : Float64 forall M
     vocab = model.config.vocab
     if prefill
       prompt = Array.new(prefill) { |i| (i * 37) % vocab }
       watch.call(true)
       start = Time.instant
-      PREFILLS.times { model.forward(prompt, model.new_cache(prefill)) }
+      PREFILLS.times { model.forward_last(prompt, model.new_cache(prefill)) }
     else
       length = Math.min(prompt_length, model.config.context - decode)
       prompt = Array.new(length) { |i| (i * 37) % vocab }
       cache = model.new_cache(length + decode)
-      model.forward(prompt, cache)
+      model.forward_last(prompt, cache)
       watch.call(true)
       start = Time.instant
       decode.times { |i| model.forward([i], cache) }

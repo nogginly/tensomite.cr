@@ -1257,10 +1257,13 @@ module Tensomite
     # Moves the buffers retired while GPU work was pending into the pool.
     private def recycle_retired : Nil
       @retired.drain do |mtl, bytesize|
-        next if buffer_pool.give(mtl, bytesize)
-        ObjC.release(mtl)
-        @profile.try { |profile| profile.frees += 1 }
+        release(mtl) unless buffer_pool.give(mtl, bytesize) { |dropped, _| release(dropped) }
       end
+    end
+
+    private def release(mtl : Void*) : Nil
+      ObjC.release(mtl)
+      @profile.try { |profile| profile.frees += 1 }
     end
 
     private def metal(buffer : Buffer) : MetalBuffer

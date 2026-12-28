@@ -1,5 +1,5 @@
 # Breaks down where a model's time goes on CUDA, per decoded token or per
-# prefill: GPT-2, or a Llama-family model, quantised or not.
+# prefill: GPT-2, a Llama-family model or Gemma 4, quantised or not.
 #
 #     crystal run --release -Dcuda bench/profile_decode_cuda.cr -- path/to/gpt2/model.safetensors [heads] [--prefill N]
 #     crystal run --release -Dcuda bench/profile_decode_cuda.cr -- models/smollm2-135m-instruct-gguf/SmolLM2-135M-Instruct-Q4_0.gguf
@@ -9,8 +9,9 @@
 # quantiser after loading; `--dtype BF16` or `--dtype F16` loads the model in
 # that dtype instead.
 #
-# Without `--prefill`: 32 decoded tokens after a 64-token prompt. With it: four
-# prefills of N tokens, each into an empty cache. Each workload runs twice:
+# Without `--prefill`: 32 decoded tokens, or `--decode N`, after a prompt of 64
+# tokens, or `--prompt N`. With it: four prefills of N tokens, each into an empty cache.
+# Each workload runs twice:
 #
 # 1. As normal: the wall time split into launching kernels, allocating, copying
 #    to and from the host, waiting for the GPU, host ops, and everything else
@@ -28,24 +29,22 @@ require "./profile_load"
 include Tensomite
 
 path, heads, prefill, quantize = ProfileBench.arguments
+prompt = ProfileBench.option("--prompt").try(&.to_i) || ProfileBench::PROMPT
+decode = ProfileBench.option("--decode").try(&.to_i) || ProfileBench::DECODE
 
 # Warms the model up, then profiles it as normal and per kernel, and prints the report.
-def profile(model : M, cuda : CUDA, prefill : Int32?) : Nil forall M
-  runs = prefill ? ProfileBench::PREFILLS : ProfileBench::DECODE
-  unit = prefill ? "prefill of #{prefill} tokens" : "decoded token"
-  ProfileBench.run(model, prefill) { }
+def profile(model : M, cuda : CUDA, prefill : Int32?, prompt : Int32, decode : Int32) : Nil forall M
+  runs = prefill ? ProfileBench::PREFILLS : decode
+  unit = prefill ? "prefill of #{prefill} tokens" : "decoded token after #{prompt}"
+  ProfileBench.run(model, prefill, prompt, decode) { }
   normal = CUDA::Profile.new
-  wall = ProfileBench.run(model, prefill) { |measuring| cuda.profile = measuring ? normal : nil }
+  wall = ProfileBench.run(model, prefill, prompt, decode) { |measuring| cuda.profile = measuring ? normal : nil }
   timed = CUDA::Profile.new(per_kernel: true, shapes: true)
-  ProfileBench.run(model, prefill) { |measuring| cuda.profile = measuring ? timed : nil }
+  ProfileBench.run(model, prefill, prompt, decode) { |measuring| cuda.profile = measuring ? timed : nil }
   CUDA::Profile.report(STDOUT, cuda.name, unit, runs, wall, normal, timed)
   puts "\nprefill tokens/s: #{(prefill * runs / wall).round(1)}" if prefill
 end
 
 abort "no CUDA GPU" unless CUDA.available?
 cuda = CUDA.default
-if ProfileBench.llama?(path)
-  profile(ProfileBench.quantize(Llama.load(path, cuda, ProfileBench.dtype), quantize), cuda, prefill)
-else
-  profile(ProfileBench.quantize(GPT2.load(path, heads, cuda, ProfileBench.dtype), quantize), cuda, prefill)
-end
+ProfileBench.profile_model(path, heads, cuda, quantize, prefill, prompt, decode)

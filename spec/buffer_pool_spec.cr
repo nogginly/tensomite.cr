@@ -18,6 +18,38 @@ describe BufferPool do
     pool.give(Bytes.new(0), 0).should be_false
     pool.held.should eq 16
   end
+
+  it "makes room by dropping sizes no longer requested" do
+    pool = BufferPool(Bytes).new(48)
+    old = Array.new(2) { Bytes.new(16) }
+    pool.take(16)
+    old.each { |memory| pool.give(memory, 16).should be_true }
+    dropped = [] of {Bytes, Index}
+    give = -> { pool.give(Bytes.new(24), 24) { |memory, size| dropped << {memory, size} } }
+
+    (BufferPool::STALE - 1).times { pool.take(24) }
+    give.call.should be_false
+    pool.take(24)
+    give.call.should be_true
+    dropped.should eq old.map { |memory| {memory, 16_i64} }
+    pool.held.should eq 24
+    pool.take(16).should be_nil
+    pool.take(24).should_not be_nil
+    pool.held.should eq 0
+  end
+
+  it "keeps what a loop needing more than it holds asks for every time" do
+    pool = BufferPool(Int32).new(100)
+    pool.take(60)
+    pool.take(80)
+    pool.give(1, 60).should be_true
+    (BufferPool::STALE).times do
+      pool.take(60).should eq 1
+      pool.take(80).should be_nil
+      pool.give(1, 60).should be_true
+      pool.give(2, 80).should be_false
+    end
+  end
 end
 
 describe RetiredList do

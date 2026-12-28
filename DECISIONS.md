@@ -830,3 +830,12 @@ Sliding alone kept the bits on the CPU but not on the CUDA stand-in, whose kerne
 After a prompt of 4,096 tokens, Gemma 4 12B decodes 24.5 tokens/s with windows and 19.6 with whole caches on the M5 Pro, and 24.8 against 20.2 on the GB10, since the windowed layers attend to fewer positions.
 
 Caches of many rows hold every position for now. Each row would slide at its own time, and no application here batches a model with windows.
+
+<a id="decision-ex"></a>
+## EX: a full buffer pool drops the sizes no longer asked for
+
+The pool declined memory once full, and never dropped any. Reading a prompt of 4,096 tokens with Gemma 4 12B on the M5 Pro filled it with buffers of a prompt's sizes. Decoding asks for none of those, so 851 of the 1,020 buffers of each token were allocated anew and then freed, at 3.3 ms of a token's 42. The GB10's pool, a quarter of a larger memory, did not fill.
+
+A full pool now drops every size not requested in the last 16,384 requests (decided), some 16 decoded tokens. Dropping whatever was requested longest ago would fail a training step that needs more than the pool holds: it would always drop what the step needs next. A step makes fewer requests than that, 1,066 on GPT-2 small, so its sizes never count as stale.
+
+Over 128 tokens after the same prompt, the M5 Pro then allocated 61 buffers a token anew, in 0.8 ms, and a token took 40.4 ms.
