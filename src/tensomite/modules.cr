@@ -137,51 +137,132 @@ module Tensomite
     # positions, head width]`, so that later positions can attend to them
     # without recomputing them.
     #
-    # With a *capacity*, the cache holds buffers of that many positions, made
-    # on the first append, and each append writes its positions into them in
+    # With a *capacity*, the cache takes up to that many positions into buffers
+    # made on the first append, and each append writes its positions into them in
     # place (`Tensor#write`). Without one, each append joins the new positions
     # to a copy of the old (`Tensor.cat`).
+    #
+    # With a *window* too, for a layer in which each position sees the *window*
+    # latest, itself among them, the buffers hold `window + slack + ALIGNMENT`
+    # positions, if that is less than the capacity. When an append finds them
+    # full, the positions still seen move to the front, and the older ones are
+    # lost. A larger *slack* takes more memory, moves them less often, and lets
+    # `#rewind` go further back.
     class Cache
-      getter capacity : Int32?
+      # The positions new ones attend to start at a multiple of this many, up to
+      # `ALIGNMENT - 1` before the first they see, so that a kernel that adds a row
+      # in chunks at fixed offsets gives the same bits wherever a sequence was cut.
+      ALIGNMENT = 64
 
-      # Returns the number of positions held.
+      getter capacity : Int32?
+      getter window : Int32?
+
+      # Returns the number of positions run so far, held or not.
       getter length = 0
 
+      # Returns the number of positions held, the latest ones.
+      getter held = 0
+
+      @room : Int32?
       @keys : Tensor? = nil
       @values : Tensor? = nil
 
-      def initialize(@capacity : Int32? = nil)
+      def initialize(@capacity : Int32? = nil, *, window : Int32? = nil, slack : Int32 = 512)
+        raise ArgumentError.new("a window of #{window} with a slack of #{slack}") if window && (window < 1 || slack < 0)
+        @window = window if capacity && window && window.to_i64 + slack + ALIGNMENT < capacity
+        @room = @window.try(&.+(slack + ALIGNMENT)) || capacity
       end
 
       # Returns the keys held, or `nil` before the first append.
       def keys : Tensor?
-        @keys.try(&.slice(2, 0, length))
+        @keys.try(&.slice(2, 0, held))
       end
 
       # Returns the values held, or `nil` before the first append.
       def values : Tensor?
-        @values.try(&.slice(2, 0, length))
+        @values.try(&.slice(2, 0, held))
       end
 
       # Empties the cache, keeping its buffers for the positions appended next.
       def reset : Nil
-        @length = 0
+        @length = @held = 0
         @keys = @values = nil unless @capacity
       end
 
+      # Returns true when `#rewind(length)` can drop the positions from *length* on.
+      def rewinds?(length : Int32) : Bool
+        0 <= length <= @length && @length - @held <= first_attended(length)
+      end
+
+      # Drops the positions from *length* on, so that the next append follows the
+      # first *length*. Raises `ShapeError` when the cache has lost positions that
+      # the next one would see (see `#rewinds?`).
+      def rewind(length : Int32) : Nil
+        raise ShapeError.new("cannot rewind to #{length} of #{@length} positions, of which the last #{@held} are held") unless rewinds?(length)
+        @held -= @length - length
+        @length = length
+        @keys, @values = keys, values unless @capacity
+      end
+
+      # Returns how many positions the next *count* attend to, themselves among them.
+      def attended(count : Int32) : Int32
+        length - first_attended(length) + count
+      end
+
+      # Appends *keys* and *values*, and returns those the new positions attend to
+      # (see `#attended`), the new ones last.
+      #
       # :nodoc:
       def append(keys : Tensor, values : Tensor) : {Tensor, Tensor}
-        if capacity = @capacity
-          stop = length + keys.shape[2]
-          raise ShapeError.new("the cache holds #{capacity} positions, not #{stop}") if stop > capacity
-          @keys = (@keys || Cache.empty(keys, capacity)).write(keys, 2, length)
-          @values = (@values || Cache.empty(values, capacity)).write(values, 2, length)
-        else
-          @keys = @keys.try { |past| Tensor.cat([past, keys], 2) } || keys
-          @values = @values.try { |past| Tensor.cat([past, values], 2) } || values
+        count = keys.shape[2]
+        if (capacity = @capacity) && length + count > capacity
+          raise ShapeError.new("the cache holds #{capacity} positions, not #{length + count}")
         end
+        past = length - first_attended(length)
+        room = @room
+        return slide(keys, values, past, room) if room && held + count > room
+        if room
+          @keys = (@keys || Cache.empty(keys, room)).write(keys, 2, held)
+          @values = (@values || Cache.empty(values, room)).write(values, 2, held)
+        else
+          @keys = @keys.try { |old| Tensor.cat([old, keys], 2) } || keys
+          @values = @values.try { |old| Tensor.cat([old, values], 2) } || values
+        end
+        @held += count
+        @length += count
+        first = held - past - count
+        {@keys.as(Tensor).slice(2, first, held), @values.as(Tensor).slice(2, first, held)}
+      end
+
+      # Appends *keys* and *values* to buffers of *room* positions that lack space
+      # for them, and returns those the new positions attend to: the last *past*
+      # held, and the new.
+      #
+      # 1. Joins those in tensors of their own.
+      # 2. Writes the joined positions, or the latest that fit, from the buffers'
+      #    start. The writes read the joined copies, so they follow step 1's reads.
+      # 3. Returns the buffers' positions, so that a copy's memory goes once it is
+      #    written, or the copies when they do not fit.
+      private def slide(keys : Tensor, values : Tensor, past : Int32, room : Int32) : {Tensor, Tensor}
+        total = past + keys.shape[2]
+        kept = Math.min(total, room)
+        joined = { {@keys, keys}, {@values, values} }.map do |old, new|
+          past == 0 ? new : Tensor.cat([old.as(Tensor).slice(2, held - past, held), new], 2)
+        end
+        @keys, @values = {@keys, @values}.map_with_index do |buffer, i|
+          (buffer || Cache.empty(joined[i], room)).write(joined[i].slice(2, total - kept, total), 2, 0)
+        end
+        @held = kept
         @length += keys.shape[2]
-        {self.keys.as(Tensor), self.values.as(Tensor)}
+        kept == total ? {self.keys.as(Tensor), self.values.as(Tensor)} : joined
+      end
+
+      # Returns the first position that those from *length* on attend to: 0
+      # without a window, else the multiple of `ALIGNMENT` at or before the first
+      # that position *length* sees.
+      private def first_attended(length : Int32) : Int32
+        window = @window
+        window ? Math.max(length + 1 - window, 0) // ALIGNMENT * ALIGNMENT : 0
       end
 
       # Returns a realised tensor shaped as *like*, but with *capacity* positions,

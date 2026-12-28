@@ -634,7 +634,20 @@ engine.complete(Serve::Request.new("", max_tokens: 2048, top_k: 64, top_p: 0.95,
 
 It answers at once unless told to think, the reverse of Qwen3: leave out `thinking:` and each model does as its own template has it (Decision EU). With `thinking: true` the text starts with `<|channel>thought`, and the answer follows `<channel|>`. Pass replies back whole; the template leaves out all earlier thoughts. The sampling settings are those Google publishes with the model, and the engine never writes the tokens the model's files say to suppress.
 
-In 40 of its 48 layers each position sees only the latest 1,024, itself among them. The cache still keeps every position in all of them, 0.7 MB each, so give `new_cache` the capacity a chat needs: 8,192 positions take 5.6 GB. The engine makes a cache of the prompt's length and `max_tokens`.
+In 40 of its 48 layers each position sees only the latest 1,024, itself among them. So `new_cache` has those layers hold little more than their window: a cache of 8,192 positions takes 1.3 GB rather than 5.6, and one of 32,768 takes 2.1 rather than 22.5. The engine makes a cache of the prompt's length and `max_tokens`. A batch cache still holds every position in every layer, 0.7 MB each.
+
+**Going back in a cache.** `cache.rewind(length)` drops the positions from *length* on, so that a prompt which changes only near its end need not run again from the start. A layer with a window has lost its older positions, so for Gemma ask for `whole: true`, which holds them all, at the larger sizes above:
+
+```crystal
+cache = model.new_cache(8192, whole: true)
+model.forward_last(first, cache)
+same = first.zip?(second).index { |a, b| a != b } || Math.min(first.size, second.size)
+same = Math.min(same, second.size - 1) # leave one token to run, for its logits
+cache.rewind(same)
+model.forward_last(second[same..], cache)
+```
+
+Without `whole:`, `cache.rewinds?(length)` says whether the cache can still go back that far. Models without windows, such as Llama and GPT-2, always can.
 
 **Chat templates.** `engine.template` is a `Serve::ChatTemplate`: `ChatML` for models such as SmolLM2, `Qwen3`, `Gemma` or `Mistral`. Each turns messages into token ids in Crystal, checked against the published Jinja template. A model whose template is of no kind here is refused for chats rather than sent a wrong prompt. To run the model yourself, `engine.chat_ids(messages)` gives the prompt, and `engine.template.not_nil!.end_tokens` where to stop.
 

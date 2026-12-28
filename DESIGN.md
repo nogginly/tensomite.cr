@@ -947,6 +947,7 @@ flowchart TD
 ```
 
 - **The KV cache** holds each layer's keys and values in buffers of `[batch, heads, context, head width]`, made on the first token. Each token writes its keys and values into them in place (`Tensor#write`), and attention reads a slice of the positions filled so far. Decision BB; before it, each token joined its positions to a copy of the cache with `Tensor.cat`.
+- **A layer with a window (Decisions ET and EW)** holds the positions its next one sees and some room: the window, `prefill_rows` and 64 more. New positions go after the old until the buffers are full; then those still seen are joined with the new ones and written from the start. The scores keep the sequence's order, and always start at a multiple of 64 positions, since GPUs add a row in chunks of 64 at fixed offsets. The extra leading positions are masked, and add exact zeros. So the bits do not depend on how a sequence was cut. They are also those of a cache that holds everything, up to 4,096 positions, where a GPU's softmax starts a second span of chunks. A `BatchCache` holds every position.
 - **The causal mask** is `Tensor.causal_mask(new, past + new)`, so the same code serves prefill (many new positions) and decode (one).
 - **Weights stay in GPT-2's `[in, out]` layout,** so each linear layer is a plain `x.matmul(w) + b`. The output layer reuses the token embedding through a transposed view, with no copy.
 - **`generate(prompt, count, sampler)`** prefills the prompt, then decodes one token at a time, yielding each.

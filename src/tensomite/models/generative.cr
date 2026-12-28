@@ -28,17 +28,41 @@ module Tensomite
     # which runs a prompt fastest depends on the device (`bench/prefill.cr`).
     property prefill_rows : Int32 = 512
 
-    # Keys and values of every position run so far, one
-    # `CausalSelfAttention::Cache` per block.
+    # Keys and values of the positions run so far, one
+    # `CausalSelfAttention::Cache` per block: of every position, or in a block
+    # that sees only a window of the latest, of little more than those it sees.
     class Cache
       getter layers : Array(CausalSelfAttention::Cache)
 
-      # Returns the number of positions held.
+      # Returns the number of positions run so far.
       getter length = 0
 
-      # A cache of *count* layers, each holding up to *capacity* positions.
+      # A cache of *count* layers for up to *capacity* positions, each layer
+      # holding them all.
       def initialize(count : Int32, capacity : Int32? = nil)
         @layers = Array.new(count) { CausalSelfAttention::Cache.new(capacity) }
+      end
+
+      # A cache for up to *capacity* positions of a layer for each of *windows*:
+      # nil holds them all, and a number, how many of the latest a position sees,
+      # that many and *slack* more.
+      def initialize(windows : Array(Int32?), capacity : Int32, slack : Int32)
+        @layers = windows.map { |window| CausalSelfAttention::Cache.new(capacity, window: window, slack: slack) }
+      end
+
+      # Returns true when `#rewind(length)` can drop the positions from *length* on.
+      def rewinds?(length : Int32) : Bool
+        @layers.all?(&.rewinds?(length))
+      end
+
+      # Drops the positions from *length* on, so that the next forward pass follows
+      # the first *length*. Raises `ShapeError`, changing nothing, when a layer has
+      # lost positions that the next one would see; a cache made with
+      # `new_cache(whole: true)` loses none.
+      def rewind(length : Int32) : Nil
+        raise ShapeError.new("cannot rewind to #{length} of #{@length} positions: a layer has lost some it would see") unless rewinds?(length)
+        @layers.each(&.rewind(length))
+        @length = length
       end
 
       # Empties the cache, keeping its buffers for the positions appended next.
@@ -94,14 +118,30 @@ module Tensomite
       end
     end
 
-    # Returns an empty cache for this model, holding up to *capacity* positions
-    # in place, by default its context.
-    def new_cache(capacity : Int32 = config.context) : Cache
-      Cache.new(config.layers, capacity)
+    # Returns an empty cache for up to *capacity* positions, by default this
+    # model's context. Its buffers are made on the first forward pass.
+    #
+    # A layer that sees only a window of the latest positions, as most of
+    # `Gemma`'s do, holds those and little more than `#prefill_rows` others. With
+    # *whole*, every layer holds every position, so that the cache can
+    # `Cache#rewind` to any.
+    #
+    # On a shape-invariant device, a sequence's logits have the same bits however
+    # it is cut into forward passes, and up to 4,096 positions the same with
+    # *whole* or without; past that, GPUs add the longer rows in another order.
+    def new_cache(capacity : Int32 = config.context, *, whole : Bool = false) : Cache
+      windows = whole ? Array(Int32?).new(config.layers, nil) : layer_windows
+      Cache.new(windows, capacity, slack: Math.max(prefill_rows, 1))
+    end
+
+    # Returns how many of the latest positions each layer's positions see,
+    # themselves among them, or nil for a layer that sees them all.
+    private def layer_windows : Array(Int32?)
+      Array(Int32?).new(config.layers, nil)
     end
 
     # Returns an empty cache of *rows* rows, each holding up to *capacity*
-    # positions in place, by default this model's context.
+    # positions in place, by default this model's context, in every layer.
     def new_batch_cache(rows : Int32, capacity : Int32 = config.context) : BatchCache
       BatchCache.new(rows, config.layers, capacity)
     end

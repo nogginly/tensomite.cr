@@ -278,7 +278,8 @@ module Tensomite
       count, past = ids.size, cache.length
       raise ShapeError.new("forward of no tokens") if count == 0
       raise ShapeError.new("#{past + count} positions exceed the context of #{config.context}") if past + count > config.context
-      near, all = mask(count, past + count, config.window - 1), mask(count, past + count, nil)
+      all = mask(count, past + count, nil)
+      near = config.kinds.index(true).try { |layer| mask(count, cache.layers[layer].attended(count), config.window - 1) } || all
       x = through(embed(Tensor.from(ids, [count], device).named("ids"))) do |block, x, windowed, layer|
         held = cache.layers[layer]
         windowed ? block.call(x, near, windowed_rope, held) : block.call(x, all, global_rope, held)
@@ -306,6 +307,10 @@ module Tensomite
         @layers.each_with_index { |block, layer| x = yield block, x, config.kinds[layer], layer }
       end
       x
+    end
+
+    private def layer_windows : Array(Int32?)
+      config.kinds.map { |windowed| windowed ? config.window : nil }
     end
 
     # Returns the dtype the model computes in: its weights', after `#to(dtype)`,

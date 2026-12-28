@@ -804,7 +804,7 @@ The two files list 239 merges that the published `tokenizer.json` lacks, such as
 <a id="decision-et"></a>
 ## ET: a window's cache forgets by default
 
-40 of Gemma's 48 layers see only the last 1,024 positions. Their caches keep little more than that, unless the caller asks for every position (decided). By the shapes, an `F32` cache of 32,768 positions takes 22.5 GB whole and 2.1 GB with windows of 1,536 positions.
+40 of Gemma's 48 layers see only the last 1,024 positions. Their caches keep little more than that, unless the caller asks for every position (decided). By the shapes, an `F32` cache of 32,768 positions takes 22.5 GB whole and 2.1 GB with buffers of 1,600 positions for the windowed layers.
 
 What is lost is rewinding: a full cache can drop its last positions and go on, and a window's cannot go back past what it has overwritten. A server that keeps a chat's cache between turns rewinds at each one, since a new turn leaves out the last one's thoughts (Decision EQ). `Serve::Engine` starts an empty cache for each request, so it loses nothing.
 
@@ -819,3 +819,14 @@ A request that does not say whether to think gets what the model's own template 
 Weights files are mapped into memory, and the system gives the process each page when it is first read. `cuMemcpyHtoD` was the first to read them. On the GB10, copying Gemma 4 12B's 7.2 GB took 26.6 s from a new mapping, and 0.14 s to read a byte of each page and 0.13 s to copy them after that, with the file already in the system's cache both times. So `MappedFile#touch` reads the pages just before each copy to a CUDA device (decided). Metal copies them on the CPU, and took 0.7 s at most.
 
 Reading the whole file into a buffer of our own would do as well, and hold the weights twice.
+
+<a id="decision-ew"></a>
+## EW: a window's cache slides, at multiples of 64 positions
+
+When a windowed layer's buffers are full, the positions still seen move to the front (decided). A ring, which writes the newest position over the oldest, would never move any, but attention would then add positions in the order they lie in the buffer, not the sequence's, and the sums would round differently from a cache that holds everything. With a slack of 512, a slide comes once in some 500 decoded tokens, or once a piece of a long prompt.
+
+Sliding alone kept the bits on the CPU but not on the CUDA stand-in, whose kernels add a row in chunks of 64 at fixed offsets: moving a position to another chunk regroups the sum. So the positions attended to start at a multiple of 64 in the sequence, for up to 63 masked ones more. The same prompt cut in other ways then gives the same bits, as it does without a window.
+
+After a prompt of 4,096 tokens, Gemma 4 12B decodes 24.5 tokens/s with windows and 19.6 with whole caches on the M5 Pro, and 24.8 against 20.2 on the GB10, since the windowed layers attend to fewer positions.
+
+Caches of many rows hold every position for now. Each row would slide at its own time, and no application here batches a model with windows.
