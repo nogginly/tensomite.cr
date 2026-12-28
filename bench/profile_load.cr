@@ -37,14 +37,14 @@ module ProfileBench
   # and embeddings to *quantize*, if not nil, and calls the caller's `profile`
   # with it, the device and *args*. *heads* are GPT-2's.
   macro profile_model(path, heads, device, quantize, *args)
-    case ProfileBench.family({{path}})
+    case ProfileBench.family({{ path }})
     {% for family, load in {"gpt2"   => "GPT2.load(#{path}, #{heads}, #{device}, ProfileBench.dtype)",
                             "gemma4" => "Gemma.load(#{path}, #{device}, ProfileBench.dtype)",
                             "llama"  => "Llama.load(#{path}, #{device}, ProfileBench.dtype)"} %}
-    when {{family}}
-      %model = Tensomite::{{load.id}}
-      {{quantize}}.try { |dtype| %model.quantize(dtype, embeddings: true) }
-      profile(%model, {{device}}, {{args.splat}})
+    when {{ family }}
+      %model = Tensomite::{{ load.id }}
+      {{ quantize }}.try { |dtype| %model.quantize(dtype, embeddings: true) }
+      profile(%model, {{ device }}, {{ args.splat }})
     {% end %}
     end
   end
