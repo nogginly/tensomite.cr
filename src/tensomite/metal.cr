@@ -48,8 +48,21 @@ module Tensomite
   # may `MatMul`, which splits `k` into chunks (`#matmul_mode`); all of them
   # repeat exactly from run to run and are shape-invariant (Decisions K and S).
   class Metal < HostDevice
-    private PRELUDE          = {{ read_file("#{__DIR__}/metal/prelude.metal") }}
-    private SOURCE           = PRELUDE + {{ read_file("#{__DIR__}/metal/kernels.metal") }}
+    private PRELUDE = {{ read_file("#{__DIR__}/metal/prelude.metal") }}
+    private SOURCE  = PRELUDE + {{ read_file("#{__DIR__}/metal/kernels.metal") }}
+    # Metal 4's headers come before the prelude, whose macros they might meet.
+    private UNITS_SOURCE = "#include <metal_stdlib>\n#include <metal_tensor>\n" \
+                           "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" +
+                           PRELUDE + {{ read_file("#{__DIR__}/metal/matrix_units.metal") }}
+    private UNITS_KERNELS = {DType::Q8_0 => "block_matmul_units_q8_0", DType::Q4_0 => "block_matmul_units_q4_0",
+                             DType::Q4_1 => "block_matmul_units_q4_1"}
+    # `MTLLanguageVersion4_0`, and the GPU families `MTLGPUFamilyMetal4` and
+    # `MTLGPUFamilyApple10`, the M5's.
+    private METAL_4       = 4_u64 << 16
+    private METAL4_FAMILY = 5002_i64
+    private M5_FAMILY     = 1010_i64
+    # Threads in each threadgroup of a quantised matmul on the matrix units.
+    private UNIT_THREADS     =   128
     private MAX_DIMS         =     8
     private STORAGE_SHARED   = 0_u64
     private STATUS_COMPLETED = 4_u64
@@ -83,6 +96,10 @@ module Tensomite
     # tiles fill the GPU, so a product of fewer rows is faster without them.
     private BLOCK_TILED_ROWS    =     24
     private BLOCK_TILED_OUTPUTS = 32_768
+    # The fewest rows and outputs that `Auto` gives tiles when they run on the
+    # matrix units.
+    private BLOCK_UNITS_ROWS    =      4
+    private BLOCK_UNITS_OUTPUTS = 12_288
     # Outputs from which an unordered quantised matmul gives each SIMD group four.
     private LANE_GROUPED_FROM = 2048
     private SLICES            =    8
@@ -681,12 +698,7 @@ module Tensomite
       n, k = w.shape
       rows = node.size // n
       blocks = x.size // DType.block_size
-      # The scratch buffer holds each block's scale, then its d·Σq, then the
-      # quantised activations.
-      scratch = scratch(blocks * 8 + x.size)
-      dispatch_at("quantize_rows_q8_f32", x.size, [metal(x.node.buffer!), scratch, scratch, scratch],
-        [0, 0, blocks * 4, blocks * 8], [view_args(x.view), u32(blocks)])
-      @profile.try { |profile| flush(quantize_label(x, profile)) if profile.per_kernel? }
+      scratch = encode_quantize(x, blocks)
       dims = Slice[n.to_u32, k.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
       buffers = [metal(w.node.buffer!), scratch, scratch, scratch, output, bias ? metal(bias.node.buffer!) : output]
       offsets, constants = [0, 0, blocks * 4, blocks * 8, 0, 0], [blocks_args(w), dims, u32(node.size)]
@@ -694,16 +706,47 @@ module Tensomite
         per = BlockMatMulMode.lane_outputs(node.size >= LANE_GROUPED_FROM ? 4 : 1)
         groups = (node.size + BLOCK_GROUPS * per - 1) // (BLOCK_GROUPS * per)
         dispatch_groups_at("block_matmul_unordered_f32", groups, 32 * BLOCK_GROUPS, buffers, offsets, constants + [u32(per)])
-      elsif block_mode.tiles?(rows, node.size, BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS) && tiles_fit? && w.dtype.bytes_for(w.view.offset).even?
-        side = BLOCK_TILE // TILE_PATCH
-        groups = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (rows + BLOCK_TILE - 1) // BLOCK_TILE}
-        dispatch_groups_at("block_matmul_tiled_f32", groups, {side, side}, buffers, offsets, constants)
+      elsif block_mode.tiles?(rows, node.size, *least_tiled(rows, node.size)) && tiles_fit? && w.dtype.bytes_for(w.view.offset).even?
+        kernel, threads = tile_kernel(w.dtype)
+        dispatch_groups_at(kernel, {tiles(n), tiles(rows)}, threads, buffers, offsets, constants)
       elsif block_mode.lanes?(rows, node.size)
         groups = (node.size + BLOCK_GROUPS - 1) // BLOCK_GROUPS
         dispatch_groups_at(lanes_kernel(w, k), groups, 32 * BLOCK_GROUPS, buffers, offsets, constants)
       else
         dispatch_at("block_matmul_f32", node.size, buffers, offsets, constants)
       end
+    end
+
+    # Encodes the pass that quantises *x*, of *blocks* blocks, and returns the
+    # scratch buffer it fills: each block's scale, then its d·Σq, then the
+    # quantised activations.
+    private def encode_quantize(x : Tensor, blocks : Int32) : MetalBuffer
+      scratch = scratch(blocks * 8 + x.size)
+      dispatch_at("quantize_rows_q8_f32", x.size, [metal(x.node.buffer!), scratch, scratch, scratch],
+        [0, 0, blocks * 4, blocks * 8], [view_args(x.view), u32(blocks)])
+      @profile.try { |profile| flush(quantize_label(x, profile)) if profile.per_kernel? }
+      scratch
+    end
+
+    # Returns the fewest rows and outputs that `Auto` gives tiles, for a product
+    # of *rows* rows and *outputs* outputs in all. A product too small for the
+    # matrix units does not build their kernels.
+    private def least_tiled(rows : Int32, outputs : Int32) : {Int32, Int32}
+      units = rows >= BLOCK_UNITS_ROWS && outputs >= BLOCK_UNITS_OUTPUTS && matrix_units?
+      units ? {BLOCK_UNITS_ROWS, BLOCK_UNITS_OUTPUTS} : {BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS}
+    end
+
+    # Returns the kernel that multiplies tiles by weights of *format*, and the
+    # threads of each of its threadgroups.
+    private def tile_kernel(format : DType) : {String, {Int32, Int32}}
+      side = BLOCK_TILE // TILE_PATCH
+      return {"block_matmul_tiled_f32", {side, side}} if block_mode.tiled? || !matrix_units?
+      {UNITS_KERNELS[format], {UNIT_THREADS, 1}}
+    end
+
+    # Returns the tiles that cover *outputs* outputs.
+    private def tiles(outputs : Int32) : Int32
+      (outputs + BLOCK_TILE - 1) // BLOCK_TILE
     end
 
     # Returns true when the GPU can run a tile's threads in one threadgroup.
@@ -868,14 +911,44 @@ module Tensomite
       build(SOURCE, TYPED + OTHER + FLOAT16, OPTIONAL)
     end
 
+    # Returns true when quantised products can run on the GPU's matrix units: it
+    # has them (`#has_matrix_units?`) and their kernels build, which the first
+    # call tries.
+    getter?(matrix_units : Bool) { has_matrix_units? && build_matrix_units }
+
+    # Returns true when the GPU has matrix units, as the M5 and later do.
+    def has_matrix_units? : Bool
+      {METAL4_FAMILY, M5_FAMILY}.all? { |family| ObjC.send(UInt8, @device, "supportsFamily:", family) != 0 }
+    end
+
+    # Why the matrix units' kernels did not build, once `#matrix_units?` has
+    # tried, or `nil`. Products then run without them.
+    getter matrix_units_error : String? = nil
+
+    # Builds the matrix units' kernels; returns false when Metal cannot, or when
+    # they would not run as `metal/matrix_units.metal` expects.
+    private def build_matrix_units : Bool
+      build(UNITS_SOURCE, UNITS_KERNELS.values, language: METAL_4)
+      UNITS_KERNELS.each_value do |name|
+        lanes = ObjC.send(UInt64, @pipelines[name], "threadExecutionWidth")
+        most = ObjC.send(UInt64, @pipelines[name], "maxTotalThreadsPerThreadgroup")
+        raise DeviceError.new("#{name} runs #{lanes} lanes and #{most} threads") if lanes != 32 || most < UNIT_THREADS
+      end
+      true
+    rescue error : DeviceError
+      @matrix_units_error = error.message
+      false
+    end
+
     # Compiles *source*, with fast math off, and adds a pipeline to the cache for
     # each function named in *names*, and in *optional* when the source has it.
     # Raises `DeviceError` with the compiler's message when the source does not
-    # compile.
-    private def build(source : String, names : Array(String), optional = [] of String) : Nil
+    # compile. *language* is a `MTLLanguageVersion`, or `nil` for the default.
+    private def build(source : String, names : Array(String), optional = [] of String, language : UInt64? = nil) : Nil
       ObjC.autoreleasepool do
         options = ObjC.send(Pointer(Void), ObjC.send(Pointer(Void), ObjC.cls("MTLCompileOptions"), "alloc"), "init")
         ObjC.send(Nil, options, "setFastMathEnabled:", 0_u32)
+        ObjC.send(Nil, options, "setLanguageVersion:", language) if language
         error = Pointer(Void*).malloc(1)
         library = ObjC.send(Pointer(Void), @device, "newLibraryWithSource:options:error:", ObjC.string(source), options, error)
         ObjC.release(options)

@@ -169,7 +169,7 @@ describe "Tensor#linear with block-format weights" do
       end
     end
 
-    {BlockMatMulMode::Tiled => 70, BlockMatMulMode::Auto => 260}.each do |mode, many|
+    {BlockMatMulMode::Tiled => 70, BlockMatMulMode::Units => 70, BlockMatMulMode::Auto => 260}.each do |mode, many|
       it "gives the CPU's sums on #{gpu.class} in #{mode} mode for #{many} rows, over more than one tile" do
         cols, long = 131, 224
         xs, ws, offsets = random_values(many * long, 6), random_values((cols + 1) * long, 7), random_values(cols, 8)
@@ -191,19 +191,28 @@ describe "Tensor#linear with block-format weights" do
       end
     end
 
-    it "gives the same bits on #{gpu.class} on tiles, on lanes and with a thread per output" do
+    it "gives the same bits on #{gpu.class} on tiles, on matrix units, on lanes and with a thread per output" do
       xs, ws = random_values(70 * 224, 6), random_values(131 * 224, 7)
       BLOCK_FORMATS.each do |dtype|
         weight = Tensor.from(ws, [131, 224], gpu).quantize(dtype)
-        results = {BlockMatMulMode::Tiled, BlockMatMulMode::Lanes, BlockMatMulMode::Thread}.map do |mode|
+        results = {BlockMatMulMode::Tiled, BlockMatMulMode::Units, BlockMatMulMode::Lanes, BlockMatMulMode::Thread}.map do |mode|
           result = [] of Float32
           with_block_mode(gpu, mode) { result = Tensor.from(xs, [70, 224], gpu).linear(weight).to_a(Float32) }
           result
         end
-        results[1].should eq results[0]
-        results[2].should eq results[0]
+        results.each(&.should(eq(results[0])))
       end
     end
+
+    {% if flag?(:darwin) && flag?(:aarch64) %}
+      if gpu.is_a?(Metal)
+        it "builds the matrix units' kernels where the GPU has the units" do
+          built = gpu.matrix_units?
+          gpu.matrix_units_error.should be_nil
+          built.should eq gpu.has_matrix_units?
+        end
+      end
+    {% end %}
 
     it "gives no outputs on #{gpu.class} for no rows of activations" do
       weight = Tensor.from(w, [n, k], gpu).quantize(DType::Q8_0)

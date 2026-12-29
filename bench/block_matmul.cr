@@ -1,7 +1,7 @@
 # Times quantised products on a GPU, on the GPU alone: the shapes of Ministral 3
 # 3B's layers, by the number of rows, then its output head for one row and four,
 # as decoding computes it. Each is run one thread per output, on lanes, on
-# tiles, and as `Auto` chooses.
+# tiles, on Metal's matrix units, and as `Auto` chooses.
 #
 #     crystal run --release bench/block_matmul.cr -- metal [q8_0|q4_0|q4_1]
 #     crystal run --release -Dcuda bench/block_matmul.cr -- cuda [q8_0|q4_0|q4_1]
@@ -19,8 +19,8 @@ require "../src/tensomite"
 include Tensomite
 
 ROUNDS = 5
-MODES  = [BlockMatMulMode::Thread, BlockMatMulMode::Lanes, BlockMatMulMode::Tiled, BlockMatMulMode::Auto]
-ROWS   = [1, 4, 8, 16, 32, 128, 512]
+MODES  = [BlockMatMulMode::Thread, BlockMatMulMode::Lanes, BlockMatMulMode::Tiled, BlockMatMulMode::Units, BlockMatMulMode::Auto]
+ROWS   = [1, 4, 8, 16, 24, 32, 64, 128, 512]
 
 # The products, as {name, k, n, rows}.
 SHAPES = [

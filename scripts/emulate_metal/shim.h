@@ -13,6 +13,7 @@
 #include <cstring>
 typedef uint32_t uint;
 typedef uint16_t ushort;
+typedef unsigned char uchar;
 typedef _Float16 half;
 template <typename T, typename S> T as_type(S s) { static_assert(sizeof(T) == sizeof(S)); T t; std::memcpy(&t, &s, sizeof t); return t; }
 using std::rint;

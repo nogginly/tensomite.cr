@@ -898,19 +898,6 @@ TILED_KERNELS(f16, float, f16_f32)
 // F16 scale d (and for Q4_1 an F16 minimum m), then the quantised values. Each
 // kernel computes what the host's `Quant` computes, operation for operation.
 
-// Returns the half at p, little-endian, as a float, exactly.
-static float block_half(device const uchar* p) {
-    return float(as_type<half>(ushort(ushort(p[0]) | ushort(p[1]) << 8)));
-}
-
-// The layout of a block-format tensor: its kind (0 Q8_0, 1 Q4_0, 2 Q4_1), the
-// bytes of one block, and the byte offset of its first row in the buffer.
-struct Blocks {
-    uint kind;
-    uint bytes;
-    uint offset;
-};
-
 // Returns element j of a row of blocks starting at p.
 static float block_value(device const uchar* p, constant Blocks& b, uint j) {
     device const uchar* block = p + (j / 32) * b.bytes;

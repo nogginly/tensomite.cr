@@ -1,10 +1,11 @@
 module Tensomite
   # How a GPU divides the work of a quantised matmul (`Tensor#linear` with a
-  # block-format weight). `Auto`, `Thread`, `Lanes` and `Tiled` give the host's bits
-  # and differ only in speed; the others are for measurement only.
+  # block-format weight). `Auto`, `Thread`, `Lanes`, `Tiled` and `Units`
+  # give the host's bits and differ only in speed; the others are for measurement only.
   enum BlockMatMulMode
     # Whichever is fastest for the product's rows and outputs: tiles for many of
-    # both, from limits each device sets; otherwise lanes on CUDA and, on Metal,
+    # both, from limits each device sets, on the GPU's matrix units if Metal has
+    # them; otherwise lanes on CUDA and, on Metal,
     # lanes or threads as `#lanes?` says.
     Auto
     # One thread per output, adding its blocks in order.
@@ -15,6 +16,9 @@ module Tensomite
     # 64 x 64 outputs per thread block or threadgroup, which share their
     # activations and weights through its memory.
     Tiled
+    # As `Tiled`, but multiplying on the GPU's matrix units, on Metal from the
+    # M5. Elsewhere, as `Tiled`.
+    Units
     # For measurement only: as `Lanes`, but each lane keeps one running sum
     # over its blocks and the lanes' sums are added in a tree, so the bits can
     # differ from the host's. It shows what adding in block order costs.
@@ -44,8 +48,8 @@ module Tensomite
     end
 
     # Returns the mode `TENSOMITE_BLOCK_MATMUL` names (`auto`, `thread`,
-    # `lanes`, `tiled`, `unordered`, `loads`, `stream` or
-    # `stream_activations`), or `Auto` without it, so that the modes can be
+    # `lanes`, `tiled`, `units`, `unordered`, `loads`,
+    # `stream` or `stream_activations`), or `Auto` without it, so that the modes can be
     # timed against each other without rebuilding.
     def self.from_env : BlockMatMulMode
       ENV["TENSOMITE_BLOCK_MATMUL"]?.try { |name| parse?(name) } || Auto
@@ -63,7 +67,7 @@ module Tensomite
     # runs on tiles, on a device whose `Auto` uses them from *least_rows* rows
     # and *least_outputs* outputs.
     def tiles?(rows : Int32, outputs : Int32, least_rows : Int32, least_outputs : Int32) : Bool
-      tiled? || (auto? && rows >= least_rows && outputs >= least_outputs)
+      tiled? || units? || (auto? && rows >= least_rows && outputs >= least_outputs)
     end
 
     # Returns true when a product of *rows* rows and *outputs* outputs in all,

@@ -1,6 +1,6 @@
 // Runs the Metal block-format kernels (quantize_rows_q8_f32,
-// block_matmul_*_f32 and gather_blocks_f32) on the CPU, and checks their results against the
-// host's, bit for bit: the quantising, tiled and lanes kernels as threadgroups
+// block_matmul_* and gather_blocks_f32) on the CPU, and checks their results against the
+// host's, bit for bit: the quantising, tiled, matrix units' and lanes kernels as threadgroups
 // of OS threads, the others one thread at a time. Reads the file blocks_data.cr writes.
 #include <cmath>
 #include <cstdio>
@@ -37,6 +37,8 @@ static int simd_sum(int value) {
     return total;
 }
 #include "blocks.inc"
+#include "tensor_ops.h"
+#include "units.inc"
 
 // Calls body(group, thread) for each of `groups` threadgroups in turn, whose
 // `size` threads are OS threads meeting at a barrier.
@@ -116,6 +118,14 @@ int main(int argc, char** argv) {
                                    uint2{group % wide, group / wide}, uint2{t % 16, t / 16});
         });
         snprintf(label, sizeof label, "block_matmul_tiled %s, %u rows", names[kind], rows);
+        failures += compare(label, got, want);
+        std::fill(got.begin(), got.end(), 0.0f);
+        run_groups(wide * ((rows + 63) / 64), 128, [&](uint group, uint t) {
+            auto units = kind == 0 ? block_matmul_units<0> : kind == 1 ? block_matmul_units<1> : block_matmul_units<2>;
+            units(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
+                  uint2{group % wide, group / wide}, t, t / 32);
+        });
+        snprintf(label, sizeof label, "block_matmul_units %s, %u rows", names[kind], rows);
         failures += compare(label, got, want);
         // Emulating the lanes' shuffles is too slow for many outputs.
         if (count < 1000) {

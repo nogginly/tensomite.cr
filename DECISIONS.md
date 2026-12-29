@@ -727,7 +727,7 @@ After 20 steps of GPT-2 small the validation loss is 3.604 in `BF16` and `F16` a
 
 `bench/train_gpt2.cr`'s peak at batch 8, context 256 is 4.17 GB in `BF16` and `F16` on the GB10, against 4.65 in `F32`. On the M5 Pro it was 4.17 GB in `BF16` against 4.75, before the fused cross-entropy. The peak counts dead tensors not yet collected, and on the GB10 the figure for one dtype has moved by up to 0.4 GB from one version to the next, so the saving is known only roughly.
 
-Training is no faster in 16 bits, because the kernels multiply in `F32`. Tensor cores and the M5's matrix units might be, but would not keep the host's bits; whether to use them is open.
+Training is no faster in 16 bits, because the kernels multiply in `F32`. Tensor cores and the M5's matrix units might be, but would not keep the host's bits for floats; whether to use them so is open. Quantised products use the M5's, on whole numbers (Decision EY).
 
 <a id="decision-en"></a>
 ## EN: the next models, dense ones first
@@ -839,3 +839,27 @@ The pool declined memory once full, and never dropped any. Reading a prompt of 4
 A full pool now drops every size not requested in the last 16,384 requests (decided), some 16 decoded tokens. Dropping whatever was requested longest ago would fail a training step that needs more than the pool holds: it would always drop what the step needs next. A step makes fewer requests than that, 1,066 on GPT-2 small, so its sizes never count as stale.
 
 Over 128 tokens after the same prompt, the M5 Pro then allocated 61 buffers a token anew, in 0.8 ms, and a token took 40.4 ms.
+
+<a id="decision-ey"></a>
+## EY: quantised prompts on the M5's matrix units, in whole numbers
+
+Quantised products took 94% of Gemma 4 12B's prompt time on the M5 Pro. The M5's GPU has matrix units, which Metal 4 reaches through `matmul2d`, but Metal does not say in what order they add, so float products could round differently from the host's.
+
+Whole numbers do not round. Each block of a quantised product is a sum of 32 products of bytes, exact in 32 bits in any order. So the units multiply one block at a time, and the kernel scales each block's sum and adds it to the output in block order, as every other kernel does (decided).
+
+A probe on the M5 Pro multiplied 512 rows by two of Gemma's weights, checking one column in 61 against the host:
+
+Variant                                     |[15360, 3840]|[3840, 15360]|Wrong      
+--------------------------------------------|-------------|-------------|-----------
+The tiled kernel                            |21.86 ms     |22.31 ms     |not checked
+Bytes, whole product                        |2.55 ms      |2.81 ms      |0          
+Bytes, sums without scales                  |1.84 ms      |2.31 ms      |0          
+Halves holding whole numbers, without scales|4.20 ms      |4.16 ms      |0          
+Bytes, whole product, layout assumed        |18.88 ms     |19.39 ms     |0          
+
+- **Bytes beat halves** by about two to one.
+- **Ask for the places, and unroll.** Each thread holds 32 of the sums, and asks `matmul2d` which outputs they are. The loops over them must be unrolled in full. The first version of the library's kernel left that to the compiler and took 11.42 ms for the first weight, against the probe's 2.78 in the same run. With the loops unrolled by a pragma it took 2.70, and no other difference between the two mattered except one that also made the loop's body smaller. The same may explain the slow variant that assumed MLX's layout, whose loops were nested.
+
+Gemma 4 12B then read a prompt of 1,024 tokens at 626 tokens/s on the M5 Pro, against 114 on the tiled kernel and 640 on the GB10. Quantised products are 66% of the time that is left, and attention's products 18%.
+
+On GPUs of the M5's family on, the units take over from 4 rows and 12,288 outputs, where tiles need 24 and 32,768. `bench/block_matmul.cr` found them faster than threads and lanes for every product it timed above both limits, and slower for those below: at 1 row, and at 4 and 8 rows of 1,024 outputs. Older GPUs run `matmul2d` too, but without the units, and [llama.cpp](https://github.com/ggml-org/llama.cpp) finds it no faster there.
