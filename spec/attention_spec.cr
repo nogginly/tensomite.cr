@@ -48,7 +48,7 @@ describe "Tensor.attention" do
   end
 
   GPUS.each do |gpu|
-    [{1, 37, nil}, {3, 37, :causal}, {8, 300, :causal}, {1, 1, nil}].each do |(rows, positions, masked)|
+    [{1, 37, nil}, {3, 37, :causal}, {8, 256, :causal}, {1, 1, nil}].each do |(rows, positions, masked)|
       it "fuses on #{gpu.class}, #{rows} rows of #{positions} positions#{masked ? ", masked" : ""}, with the composite's bits where shape-invariant" do
         q, k, v = inputs(gpu, 2, rows, positions, 64)
         mask = masked ? causal(rows, positions, gpu) : nil
@@ -64,6 +64,13 @@ describe "Tensor.attention" do
 
     it "keeps the composite on #{gpu.class} for more rows than it fuses" do
       q, k, v = inputs(gpu, 1, Tensor::ATTENTION_ROWS + 1, 20, 16)
+      Tensor.attention(q, k, v, scale: 0.25).node.op.should_not eq Op::Attention
+    end
+
+    it "keeps the composite on #{gpu.class} for more positions than it fuses" do
+      q, k, v = inputs(gpu, 1, 1, Tensor::ATTENTION_POSITIONS, 16)
+      Tensor.attention(q, k, v, scale: 0.25).node.op.should eq Op::Attention
+      q, k, v = inputs(gpu, 1, 1, Tensor::ATTENTION_POSITIONS + 1, 16)
       Tensor.attention(q, k, v, scale: 0.25).node.op.should_not eq Op::Attention
     end
 

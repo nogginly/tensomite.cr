@@ -166,7 +166,7 @@ Met (25 Oct 2026, the Linux container and the M5 Pro):
 15. **Current chat models (Decision EN).** A separate project can build a chat server on tensomite for small open models of today, not only Llama-family ones. Text only: vision and audio parts of a file are skipped. Each part ends with one model running.
     - Part 1, Ministral 3 3B: YaRN rotary scaling and the query scaling that goes with it past the original context; GGUF architectures and tensors mapped by name, with a file's vision tensors skipped; the `tekken` pre-tokeniser; `top_p` and `min_p` sampling; chat templates beyond ChatML.
     - Part 2, Qwen3-4B: query and key norms; safetensors split over several files; the `qwen2` pre-tokeniser, and the NFC normaliser of its `tokenizer.json`.
-    - Part 3, Gemma 4 12B: layers that alternate windowed and full attention, each with its own head width, key and value heads and rotary settings, and caches that drop what a window no longer sees; norms after the attention and the MLP; GELU gating; soft-capped logits; Gemma's tokeniser. In five steps (Decisions ER to EU): the tokeniser, the model, chat, caches of a window, and fused attention for its wide heads.
+    - Part 3, Gemma 4 12B: layers that alternate windowed and full attention, each with its own head width, key and value heads and rotary settings, and caches that drop what a window no longer sees; norms after the attention and the MLP; GELU gating; soft-capped logits; Gemma's tokeniser. In five steps (Decisions ER to EU): the tokeniser, the model, chat, caches of a window, and speed on GPUs (Decisions EX to EZ).
     - Part 4, Muse Glimmer 1.5 30B: attention gated by a sigmoid, scaled query and key norms, layers without rotary embeddings, and `Q4_K`, the format of its published GGUF.
     - Exit: each model's greedy continuation matches the reference implementation's on fixed prompts, on the CPU and on one GPU; each chats through the OpenAI-style API with its own template; and decode speed is recorded beside llama.cpp's.
     - Done: the serving engine is in the shard as `tensomite/serve`, beside a `tensomite/core` without the AI layers (Q-GY); parts 1 and 2, but for their decode speed beside llama.cpp's; part 3's tokeniser, model, chat and caches of a window.
@@ -336,6 +336,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EW](DECISIONS.md#decision-ew): a window's cache slides, at multiples of 64 positions (decided).
 - [EX](DECISIONS.md#decision-ex): a full buffer pool drops the sizes no longer asked for (decided).
 - [EY](DECISIONS.md#decision-ey): quantised prompts on the M5's matrix units, in whole numbers (decided).
+- [EZ](DECISIONS.md#decision-ez): attention fuses only over short caches (decided).
 
 ## Risks
 

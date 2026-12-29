@@ -46,7 +46,7 @@ flowchart LR
 
 ### Where it shows up in tensomite
 
-`Tensor.attention` and `Op::Attention` (Decision CZ), for at most 8 rows per head and 4,096 positions, which fit its 16 KB of scores; longer contexts take the composite.
+`Tensor.attention` and `Op::Attention` (Decision CZ), for at most 8 rows per head and 256 positions. The scores would fit on chip up to 4,096, but over longer caches the composite is faster, as it spreads the work over more threads (Decision EZ).
 
 </details>
 

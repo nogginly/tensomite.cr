@@ -97,8 +97,10 @@ module Tensomite
     private REDUCE_CHUNK   =  16
     private SPAN_CHUNKS    = 256
     private NORM_THREADS   = 512
-    # Threads in each block of fused attention, one block per query row.
-    private ATTENTION_THREADS = 128
+    # Threads in each block of fused attention, and of ragged attention, one
+    # block per query row.
+    private ATTENTION_THREADS = 512
+    private RAGGED_THREADS    = 128
     private BLOCK             = 256
     # Warps in each block of a quantised matmul on lanes.
     private BLOCK_WARPS = 4
@@ -677,13 +679,13 @@ module Tensomite
        view_args(srcs[4].view), view_args(srcs[5].view)}
     end
 
-    # Ragged attention: one block of `ATTENTION_THREADS` per query of a head.
+    # Ragged attention: one block of `RAGGED_THREADS` per query of a head.
     private def launch_ragged_attention(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
       q, k, v, table = node.srcs
       items = q.shape[0] * q.shape[1]
       return if items == 0
       scale = node.scale || raise Error.new("attention needs a scale")
-      context.launch(kernels["attention_ragged_#{kind(node.dtype)}"], items, ATTENTION_THREADS, pointer(q), pointer(k), pointer(v),
+      context.launch(kernels["attention_ragged_#{kind(node.dtype)}"], items, RAGGED_THREADS, pointer(q), pointer(k), pointer(v),
         pointer(table), output.pointer, view_args(q.view), view_args(k.view), view_args(v.view), view_args(table.view),
         q.shape[1].to_u32, k.shape[1].to_u32, k.shape[2].to_u32, q.shape[2].to_u32, v.shape[3].to_u32, scale)
     end

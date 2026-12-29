@@ -151,7 +151,7 @@ INSTANCE(write_rows_u16, write_rows<ushort>)
 #define REDUCE_CHUNK 16
 #define SPAN_CHUNKS 256
 #define NORM_THREADS 512
-#define ATTENTION_THREADS 128
+#define ATTENTION_THREADS 512
 #define ATTENTION_POSITIONS 4096
 
 // Returns the position of element s of the run that starts at logical index base.
@@ -1982,7 +1982,7 @@ static void attend_query(device const T* q, device const T* k, device const T* v
 }
 
 // Attention for a few query rows: one threadgroup per query row of a head, of
-// ATTENTION_THREADS threads, adding in the orders the composite's kernels add
+// at most ATTENTION_THREADS threads, adding in the orders the composite's kernels add
 // in, so that it has their bits. Thread t scores positions t, t + threads and
 // so on, `q · k · scale + mask`, the dot product in chunks of CHUNK as the
 // matmul kernels sum, into threadgroup memory. The threadgroup finds the scores' maximum;

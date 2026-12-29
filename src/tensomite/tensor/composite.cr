@@ -177,10 +177,14 @@ module Tensomite
     end
 
     # The most query rows per head, cached positions, and value columns that
-    # `.attention` fuses.
-    ATTENTION_ROWS      =    8
-    ATTENTION_POSITIONS = 4096
-    ATTENTION_COLUMNS   =  128
+    # `.attention` fuses. Over more positions the composite's three ops are
+    # faster, as they spread the work over more threads.
+    ATTENTION_ROWS      =   8
+    ATTENTION_POSITIONS = 256
+    ATTENTION_COLUMNS   = 128
+
+    # The most positions a row may hold in `.ragged_attention`.
+    RAGGED_POSITIONS = 4096
 
     # Returns attention: `softmax(q · kᵀ · scale + mask) · v`, for queries *q*
     # `[..., rows, width]`, keys *k* `[..., positions, width]` and values *v*
@@ -289,7 +293,7 @@ module Tensomite
     # `.attention`'s fused bits for its row alone under a causal mask.
     #
     # Only on a device that `Device#fuses_attention?`, with every row holding
-    # at most `ATTENTION_POSITIONS` positions (see `.ragged_attention?`).
+    # at most `RAGGED_POSITIONS` positions (see `.ragged_attention?`).
     def self.ragged_attention(q : Tensor, k : Tensor, v : Tensor, table : Array(Int32), *, scale : Number) : Tensor
       q.check_compatible("ragged_attention", {k, v})
       tokens, heads = q.shape[0], q.shape[1]
@@ -306,7 +310,7 @@ module Tensomite
     # tokens and values *value_width* wide.
     def self.ragged_attention?(device : Device, table : Array(Int32), value_width : Int32) : Bool
       return false unless device.fuses_attention? && value_width <= ATTENTION_COLUMNS
-      (0...table.size // 3).all? { |token| 0 < table[3 * token + 2] <= ATTENTION_POSITIONS }
+      (0...table.size // 3).all? { |token| 0 < table[3 * token + 2] <= RAGGED_POSITIONS }
     end
 
     # Returns true when `.attention` of these makes one `Op::Attention`.
