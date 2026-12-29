@@ -25,9 +25,13 @@ report = source[source.index("static void report("):source.index("// Output elem
 start = source.index("// Block formats (Q8_0, Q4_0, Q4_1)")
 end = source.index("#if __METAL_VERSION__ >= 300")
 out.write_text(prelude + "\n" + report + "\n" + source[start:end])
+# The matrix units' kernels, whose casts and types drop the address space.
+units = (metal / "matrix_units.metal").read_text()
+units = units.replace("(threadgroup int8_t*)", "(int8_t*)").replace("tensor<threadgroup int8_t", "tensor<int8_t")
+(out.parent / "units.inc").write_text(units)
 PY
 
 crystal run "$here/blocks_data.cr" -- "$work/data.bin"
-g++ -std=c++20 -O1 -ffp-contract=off -fno-fast-math -pthread -Wno-attributes \
+g++ -std=c++20 -O1 -ffp-contract=off -fno-fast-math -fno-strict-aliasing -pthread -Wno-attributes \
   -I"$here" -I"$work" "$here/blocks.cpp" -o "$work/blocks"
 "$work/blocks" "$work/data.bin"

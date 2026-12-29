@@ -335,6 +335,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EV](DECISIONS.md#decision-ev): read a mapped file's pages before copying them to a GPU (decided).
 - [EW](DECISIONS.md#decision-ew): a window's cache slides, at multiples of 64 positions (decided).
 - [EX](DECISIONS.md#decision-ex): a full buffer pool drops the sizes no longer asked for (decided).
+- [EY](DECISIONS.md#decision-ey): quantised prompts on the M5's matrix units, in whole numbers (decided).
 
 ## Risks
 
