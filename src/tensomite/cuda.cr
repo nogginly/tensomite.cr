@@ -97,7 +97,7 @@ module Tensomite
     private REDUCE_CHUNK   =  16
     private SPAN_CHUNKS    = 256
     private NORM_THREADS   = 512
-    # Threads in each block of fused attention, one block per query row.
+    # Threads in each block of ragged attention, one block per query row.
     private ATTENTION_THREADS = 128
     private BLOCK             = 256
     # Warps in each block of a quantised matmul on lanes.
@@ -258,6 +258,12 @@ module Tensomite
 
     # How a quantised matmul divides its work; see `BlockMatMulMode`.
     property block_mode = BlockMatMulMode.from_env
+
+    # How fused attention divides its work, or `nil` for the block that
+    # `AttentionBlock.for` picks. For benchmarks.
+    #
+    # :nodoc:
+    property attention_block : AttentionBlock? = nil
 
     # Fused attention runs in one kernel per op (see `Tensor.attention`).
     def fuses_attention? : Bool
@@ -632,8 +638,8 @@ module Tensomite
       dtype.to_s.downcase
     end
 
-    # Fused attention: one block of `ATTENTION_THREADS` per query row of a
-    # head, or band attention (`#launch_band`).
+    # Fused attention: an `AttentionBlock` for every few query rows of a head,
+    # or ragged attention (`#launch_ragged_attention`) or band attention (`#launch_band`).
     private def launch_attention(kernels : Kernels, node : Node, output : CUDABuffer) : Nil
       return launch_ragged_attention(kernels, node, output) if node.op.try(&.ragged_attention?)
       return launch_band(kernels, node, output) if node.band
@@ -643,7 +649,8 @@ module Tensomite
       items = q.size // width
       return if items == 0
       scale = node.scale || raise Error.new("attention needs a scale")
-      context.launch(kernels["attention_#{kind(node.dtype)}"], items, ATTENTION_THREADS, pointer(q), pointer(k), pointer(v),
+      block = attention_block || AttentionBlock.for(q.shape[-2], k.shape[-2], v.shape[-1])
+      context.launch(kernels["#{block.kernel}_#{kind(node.dtype)}"], items // block.queries, block.threads, pointer(q), pointer(k), pointer(v),
         mask ? pointer(mask) : pointer(q), output.pointer, view_args(q.view), view_args(k.view), view_args(v.view),
         view_args((mask || q).view), q.shape[-2].to_u32, k.shape[-2].to_u32, width.to_u32, v.shape[-1].to_u32,
         scale, mask ? 1_u32 : 0_u32)

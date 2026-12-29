@@ -106,15 +106,16 @@ template <typename T> struct Ops {
     launch(count, 1, [&](uint g, uint) { rope_of<T>(s[0].data(), s[1].data(), s[2].data(), out.data(), va, vc, vs, n, count, g); });
     return out;
   }
-  // q [heads, 1, width], k and v [heads, positions, width], mask [heads, 1, positions].
-  static V attention(const std::vector<V>& s, uint heads, uint positions, uint width) {
-    V out(heads * width);
-    View vq = dense({(int)heads, 1, (int)width}), vk = dense({(int)heads, (int)positions, (int)width}), vv = vk;
-    View vm = dense({(int)heads, 1, (int)positions});
-    uint rows = 1, out_width = width, masked = 1, threads = ATTENTION_THREADS;
+  // q [heads, rows, width], k and v [heads, positions, width], mask [heads,
+  // rows, positions]; R queries a threadgroup of threads.
+  template <uint R> static V attention(const std::vector<V>& s, uint heads, uint rows, uint positions, uint width, uint threads) {
+    V out(heads * rows * width);
+    View vq = dense({(int)heads, (int)rows, (int)width}), vk = dense({(int)heads, (int)positions, (int)width}), vv = vk;
+    View vm = dense({(int)heads, (int)rows, (int)positions});
+    uint out_width = width, masked = 1;
     float scale = 0.25f;
-    launch(heads, threads, [&](uint g, uint t) {
-      attention_rows<T>(s[0].data(), s[1].data(), s[2].data(), s[3].data(), out.data(), vq, vk, vv, vm, rows, positions,
+    launch(heads * rows / R, threads, [&](uint g, uint t) {
+      attention_rows<T, R>(s[0].data(), s[1].data(), s[2].data(), s[3].data(), out.data(), vq, vk, vv, vm, rows, positions,
                         width, out_width, scale, masked, g, t, threads); });
     return out;
   }
@@ -152,10 +153,13 @@ template <typename T> int check_all() {
   failures += check<T>("layernorm", {r, w, b}, [&](const VT& s) { return H::layernorm(s, rows, cols); }, [&](const VF& s) { return F::layernorm(s, rows, cols); });
   failures += check<T>("rmsnorm", {r, w}, [&](const VT& s) { return H::rmsnorm(s, rows, cols); }, [&](const VF& s) { return F::rmsnorm(s, rows, cols); });
   failures += check<T>("rope", {r, m, w}, [&](const VT& s) { return H::rope(s, rows, cols); }, [&](const VF& s) { return F::rope(s, rows, cols); });
-  auto q = values(heads * width), k = values(heads * positions * width), v = values(heads * positions * width);
-  auto mask = values(heads * positions);
-  failures += check<T>("attention", {q, k, v, mask}, [&](const VT& s) { return H::attention(s, heads, positions, width); },
-                       [&](const VF& s) { return F::attention(s, heads, positions, width); });
+  uint queries = 4;
+  auto q = values(heads * queries * width), k = values(heads * positions * width), v = values(heads * positions * width);
+  auto mask = values(heads * queries * positions);
+  auto one = [&](const VF& s) { return F::template attention<1>(s, heads, queries, positions, width, 128); };
+  failures += check<T>("attention", {q, k, v, mask}, [&](const VT& s) { return H::template attention<1>(s, heads, queries, positions, width, 128); }, one);
+  failures += check<T>("attention_by_2", {q, k, v, mask}, [&](const VT& s) { return H::template attention<2>(s, heads, queries, positions, width, 32); }, one);
+  failures += check<T>("attention_by_4", {q, k, v, mask}, [&](const VT& s) { return H::template attention<4>(s, heads, queries, positions, width, 256); }, one);
   return failures;
 }
 

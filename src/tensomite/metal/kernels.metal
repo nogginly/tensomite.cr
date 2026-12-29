@@ -151,7 +151,7 @@ INSTANCE(write_rows_u16, write_rows<ushort>)
 #define REDUCE_CHUNK 16
 #define SPAN_CHUNKS 256
 #define NORM_THREADS 512
-#define ATTENTION_THREADS 128
+#define ATTENTION_THREADS 512
 #define ATTENTION_POSITIONS 4096
 
 // Returns the position of element s of the run that starts at logical index base.
@@ -1898,104 +1898,151 @@ kernel void rmsnorm_rows(device const T* a [[buffer(0)]],
 
 FLOAT_INSTANCES(rmsnorm, rmsnorm_rows)
 
-// One query row of attention, as attention_f32 describes, by the threadgroup
-// that calls it: the query at pq, stride sq; the keys from pk, a position
-// apart by tk and a column by sk; the values likewise from pv by tv and sv.
-// masked is 0 for no mask, 1 to add m at pm, a position apart by sm, and 2 to
-// add 0 up to position limit and -infinity after it, the values a causal mask
-// holds. Writes the row's out_width outputs from dst[at].
-template <typename T>
-static void attend_query(device const T* q, device const T* k, device const T* v, device const T* m,
-                         device T* dst, threadgroup float* scores, threadgroup float* partial, threadgroup float* sums,
-                         int pq, int sq, int pk, int tk, int sk, int pv, int tv, int sv, int pm, int sm, uint masked, int limit,
-                         uint positions, uint width, uint out_width, float scale, uint at, uint t, uint threads) {
-    float top = -3.402823466e38f;
+#define EACH_QUERY _Pragma("clang loop unroll(full)")
+
+// Attention for R query rows of one head, as attention_f32 describes, by the
+// threadgroup that calls it, so that each key and value is read once for them
+// all: the queries at pq, a row apart by tq and a column by sq; the keys from pk, a
+// position apart by tk and a column by sk; the values likewise from pv by tv
+// and sv. masked is 0 for no mask, 1 to add m at pm, a row apart by tm and a
+// position by sm, and 2 to add 0 up to position limit and -infinity after it,
+// the values a causal mask holds. Writes each row's out_width outputs from
+// dst[at] on. Loops over the queries are unrolled, so that the sums stay in
+// registers.
+template <typename T, uint R>
+static void attend_queries(device const T* q, device const T* k, device const T* v, device const T* m, device T* dst,
+    threadgroup float* scores, threadgroup float* partial, threadgroup float* sums, int pq, int tq, int sq, int pk, int tk, int sk,
+    int pv, int tv, int sv, int pm, int tm, int sm, uint masked, int limit, uint positions, uint width,
+    uint out_width, float scale, uint at, uint t, uint threads) {
+    float top[R];
+    EACH_QUERY
+    for (uint r = 0; r < R; r++) top[r] = -3.402823466e38f;
     for (uint p = t; p < positions; p += threads) {
         int row = pk + int(p) * tk;
-        float dot = 0.0f;
+        float dot[R];
+        EACH_QUERY
+        for (uint r = 0; r < R; r++) dot[r] = 0.0f;
         for (uint c = 0; c * CHUNK < width; c++) {
-            float acc = 0.0f;
+            float acc[R];
+            EACH_QUERY
+            for (uint r = 0; r < R; r++) acc[r] = 0.0f;
             uint stop = min(width, (c + 1) * CHUNK);
             for (uint d = c * CHUNK; d < stop; d++) {
-                float product = element(q, pq + int(d) * sq) * element(k, row + int(d) * sk);
-                acc = acc + product;
+                float key = element(k, row + int(d) * sk);
+                EACH_QUERY
+                for (uint r = 0; r < R; r++) {
+                    float product = element(q, pq + int(r) * tq + int(d) * sq) * key;
+                    acc[r] = acc[r] + product;
+                }
             }
-            dot = dot + acc;
+            EACH_QUERY
+            for (uint r = 0; r < R; r++) dot[r] = dot[r] + acc[r];
         }
-        float x = dot * scale;
-        if (masked == 1) x = x + element(m, pm + int(p) * sm);
-        else if (masked == 2) x = x + (int(p) <= limit ? 0.0f : -INFINITY);
-        scores[p] = x;
-        top = x > top ? x : top;
+        EACH_QUERY
+        for (uint r = 0; r < R; r++) {
+            float x = dot[r] * scale;
+            if (masked == 1) x = x + element(m, pm + int(r) * tm + int(p) * sm);
+            else if (masked == 2) x = x + (int(p) <= limit ? 0.0f : -INFINITY);
+            scores[r * positions + p] = x;
+            top[r] = x > top[r] ? x : top[r];
+        }
     }
-    partial[t] = top;
+    EACH_QUERY
+    for (uint r = 0; r < R; r++) partial[r * threads + t] = top[r];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint half_count = threads / 2; half_count > 0; half_count /= 2) {
-        if (t < half_count) partial[t] = partial[t + half_count] > partial[t] ? partial[t + half_count] : partial[t];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    top = partial[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint chunks = (positions + REDUCE_CHUNK - 1) / REDUCE_CHUNK;
-    for (uint c = t; c < chunks; c += threads) {
-        float acc = 0.0f;
-        uint stop = min(positions, (c + 1) * REDUCE_CHUNK);
-        for (uint p = c * REDUCE_CHUNK; p < stop; p++) {
-            float e = precise::exp(scores[p] - top);
-            scores[p] = e;
-            acc = acc + e;
-        }
-        sums[c] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t == 0) {
-        float total = 0.0f;
-        for (uint c = 0; c < chunks; c++) total = total + sums[c];
-        partial[0] = total;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float total = partial[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint p = t; p < positions; p += threads) scores[p] = scores[p] / total;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint lanes = threads / out_width, col = t % out_width, slot = t / out_width;
-    uint spans = (positions + CHUNK - 1) / CHUNK;
-    float out = 0.0f;
-    for (uint first = 0; first < spans; first += lanes) {
-        uint c = first + slot;
-        float acc = 0.0f;
-        if (slot < lanes && c < spans) {
-            uint stop = min(positions, (c + 1) * CHUNK);
-            for (uint p = c * CHUNK; p < stop; p++) {
-                float product = scores[p] * element(v, pv + int(p) * tv + int(col) * sv);
-                acc = acc + product;
+        if (t < half_count) {
+            EACH_QUERY
+            for (uint r = 0; r < R; r++) {
+                uint own = r * threads + t;
+                partial[own] = partial[own + half_count] > partial[own] ? partial[own + half_count] : partial[own];
             }
         }
-        partial[t] = acc;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (slot == 0) {
-            for (uint j = 0; j < lanes && first + j < spans; j++) out = out + partial[j * out_width + col];
-        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (slot == 0) store(dst, at + col, out);
+    uint chunks = (positions + REDUCE_CHUNK - 1) / REDUCE_CHUNK;
+    for (uint i = t; i < R * chunks; i += threads) {
+        uint r = i / chunks, c = i % chunks, base = r * positions;
+        float highest = partial[r * threads], acc = 0.0f;
+        uint stop = min(positions, (c + 1) * REDUCE_CHUNK);
+        for (uint p = c * REDUCE_CHUNK; p < stop; p++) {
+            float e = precise::exp(scores[base + p] - highest);
+            scores[base + p] = e;
+            acc = acc + e;
+        }
+        sums[i] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < R) {
+        float total = 0.0f;
+        for (uint c = 0; c < chunks; c++) total = total + sums[t * chunks + c];
+        partial[t] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < R * positions; i += threads) scores[i] = scores[i] / partial[i / positions];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint spans = (positions + CHUNK - 1) / CHUNK;
+    for (uint left = 0; left < out_width; left += threads) {
+        uint columns = min(threads, out_width - left);
+        uint lanes = threads / columns, col = t % columns, slot = t / columns;
+        float out[R];
+        EACH_QUERY
+        for (uint r = 0; r < R; r++) out[r] = 0.0f;
+        for (uint first = 0; first < spans; first += lanes) {
+            uint c = first + slot;
+            float acc[R];
+            EACH_QUERY
+            for (uint r = 0; r < R; r++) acc[r] = 0.0f;
+            if (slot < lanes && c < spans) {
+                uint stop = min(positions, (c + 1) * CHUNK);
+                for (uint p = c * CHUNK; p < stop; p++) {
+                    float value = element(v, pv + int(p) * tv + int(left + col) * sv);
+                    EACH_QUERY
+                    for (uint r = 0; r < R; r++) {
+                        float product = scores[r * positions + p] * value;
+                        acc[r] = acc[r] + product;
+                    }
+                }
+            }
+            if (lanes == 1) {
+                EACH_QUERY
+                for (uint r = 0; r < R; r++) out[r] = out[r] + acc[r];
+                continue;
+            }
+            EACH_QUERY
+            for (uint r = 0; r < R; r++) partial[r * threads + t] = acc[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (slot == 0) {
+                for (uint j = 0; j < lanes && first + j < spans; j++) {
+                    EACH_QUERY
+                    for (uint r = 0; r < R; r++) out[r] = out[r] + partial[r * threads + j * columns + col];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (slot == 0) {
+            EACH_QUERY
+            for (uint r = 0; r < R; r++) store(dst, at + r * out_width + left + col, out[r]);
+        }
+    }
 }
 
-// Attention for a few query rows: one threadgroup per query row of a head, of
-// ATTENTION_THREADS threads, adding in the orders the composite's kernels add
-// in, so that it has their bits. Thread t scores positions t, t + threads and
+// Attention for a few query rows: one threadgroup per R rows of a head, of at
+// most ATTENTION_THREADS threads, adding in the orders the composite's kernels
+// add in, so that it has their bits. Thread t scores positions t, t + threads and
 // so on, `q · k · scale + mask`, the dot product in chunks of CHUNK as the
-// matmul kernels sum, into threadgroup memory. The threadgroup finds the scores' maximum;
-// threads take the exponentials in chunks of REDUCE_CHUNK, which one thread
-// adds in chunk order, as the softmax kernels do; each score becomes its
-// exponential over the sum. Then the threads take the output columns, each
-// `threads / out_width` threads to a column taking a chunk of CHUNK positions
-// at a time, and the column's first thread adds the chunks' sums of
-// `weight · v` in chunk order. q is `[items, width]` and k and v `[heads,
-// positions, width]` through their views, items = heads × rows; each head's
-// keys and values are found once and stepped through by their views' strides.
-// At most ATTENTION_POSITIONS positions and ATTENTION_THREADS output columns.
-template <typename T>
+// matmul kernels sum, into threadgroup memory. The threadgroup finds each row's
+// maximum; threads take the exponentials in chunks of REDUCE_CHUNK, which one
+// thread a row adds in chunk order, as the softmax kernels do; each score
+// becomes its exponential over the sum. Then the threads take the output
+// columns, as many at a time as there are threads, each `threads / columns`
+// threads to a column taking a chunk of CHUNK positions at a time, and the
+// column's first thread adds the chunks' sums of `weight · v` in chunk order.
+// q is `[items, width]` and k and v `[heads, positions, width]` through their
+// views, items = heads × rows, and R divides rows; each head's keys and values
+// are found once and stepped through by their views' strides. At most
+// ATTENTION_POSITIONS scores in all.
+template <typename T, uint R>
 kernel void attention_rows(device const T* q [[buffer(0)]],
                           device const T* k [[buffer(1)]],
                           device const T* v [[buffer(2)]],
@@ -2011,23 +2058,30 @@ kernel void attention_rows(device const T* q [[buffer(0)]],
                           constant uint& out_width [[buffer(12)]],
                           constant float& scale [[buffer(13)]],
                           constant uint& masked [[buffer(14)]],
-                          uint item [[threadgroup_position_in_grid]],
+                          uint group [[threadgroup_position_in_grid]],
                           uint t [[thread_position_in_threadgroup]],
                           uint threads [[threads_per_threadgroup]]) {
     threadgroup float scores[ATTENTION_POSITIONS];
-    threadgroup float partial[ATTENTION_THREADS];
-    threadgroup float sums[ATTENTION_POSITIONS / REDUCE_CHUNK];
-    uint head = item / rows;
-    int pq = offset_of(vq, int(item * width)), sq = run_stride(vq);
+    threadgroup float partial[R * ATTENTION_THREADS];
+    threadgroup float sums[ATTENTION_POSITIONS / REDUCE_CHUNK + R];
+    uint item = group * R, head = item / rows;
+    int pq = offset_of(vq, int(item * width)), sq = run_stride(vq), tq = vq.strides[vq.ndim - 2];
     int sk = run_stride(vk), sv = run_stride(vv), sm = masked ? run_stride(vm) : 0;
-    int pm = masked ? offset_of(vm, int(item * positions)) : 0;
+    int pm = masked ? offset_of(vm, int(item * positions)) : 0, tm = masked ? vm.strides[vm.ndim - 2] : 0;
     int pk = offset_of(vk, int(head * positions * width)), tk = vk.strides[vk.ndim - 2];
     int pv = offset_of(vv, int(head * positions * out_width)), tv = vv.strides[vv.ndim - 2];
-    attend_query(q, k, v, m, dst, scores, partial, sums, pq, sq, pk, tk, sk, pv, tv, sv, pm, sm, masked ? 1 : 0, 0,
+    attend_queries<T, R>(q, k, v, m, dst, scores, partial, sums, pq, tq, sq, pk, tk, sk, pv, tv, sv, pm, tm, sm, masked ? 1 : 0, 0,
                  positions, width, out_width, scale, item * out_width, t, threads);
 }
 
-FLOAT_INSTANCES(attention, attention_rows)
+#define ATTENTION_INSTANCES(name, R)                  \
+    INSTANCE(name##_f32, attention_rows<float, R>)    \
+    INSTANCE(name##_bf16, attention_rows<bf16, R>)    \
+    INSTANCE(name##_f16, attention_rows<f16, R>)
+
+ATTENTION_INSTANCES(attention, 1)
+ATTENTION_INSTANCES(attention_by_2, 2)
+ATTENTION_INSTANCES(attention_by_4, 4)
 
 // Attention for the new positions of many sequences packed together, each
 // attending to its own row of a shared cache: one threadgroup per query of a
@@ -2063,7 +2117,7 @@ kernel void attention_ragged_rows(device const T* q [[buffer(0)]],
     int pq = offset_of(vq, int(item * width)), sq = run_stride(vq);
     int pk = offset_of(vk, int((uint(row) * kv_heads + kv_head) * capacity * width)), tk = vk.strides[vk.ndim - 2];
     int pv = offset_of(vv, int((uint(row) * kv_heads + kv_head) * capacity * out_width)), tv = vv.strides[vv.ndim - 2];
-    attend_query(q, k, v, q, dst, scores, partial, sums, pq, sq, pk, tk, run_stride(vk), pv, tv, run_stride(vv), 0, 0, 2,
+    attend_queries<T, 1>(q, k, v, q, dst, scores, partial, sums, pq, 0, sq, pk, tk, run_stride(vk), pv, tv, run_stride(vv), 0, 0, 0, 2,
                  limit, positions, width, out_width, scale, item * out_width, t, threads);
 }
 

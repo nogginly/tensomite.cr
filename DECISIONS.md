@@ -863,3 +863,10 @@ Bytes, whole product, layout assumed        |18.88 ms     |19.39 ms     |0
 Gemma 4 12B then read a prompt of 1,024 tokens at 626 tokens/s on the M5 Pro, against 114 on the tiled kernel and 640 on the GB10. Quantised products are 66% of the time that is left, and attention's products 18%.
 
 On GPUs of the M5's family on, the units take over from 4 rows and 12,288 outputs, where tiles need 24 and 32,768. `bench/block_matmul.cr` found them faster than threads and lanes for every product it timed above both limits, and slower for those below: at 1 row, and at 4 and 8 rows of 1,024 outputs. Older GPUs run `matmul2d` too, but without the units, and [llama.cpp](https://github.com/ggml-org/llama.cpp) finds it no faster there.
+
+<a id="decision-ez"></a>
+## EZ: fused attention for wide heads
+
+`Tensor.attention` makes one `Op::Attention` of heads up to 256 wide while decoding, where it stopped at 128 (decided; how a block divides the work awaits measurement). Gemma 4 12B's 40 windowed layers have such heads. Its 8 other layers keep the composite: they hold every position, past the 4,096 the kernel takes, and score 16 queries against one key head.
+
+Reading sets the floor. Gemma's attention reads about 0.8 GB of keys and values a token, some 3 ms at the speed the GPUs read weights, of the 5.4 ms attention takes on the GB10 and 7.0 on the M5 Pro. Its query heads also share key heads in pairs. A block per query, as Decision CZ has, would read each pair's keys twice, so a block may now answer 1, 2 or 4 queries of a head and read once for them all (`AttentionBlock`). It holds at most 4,096 scores. Fewer blocks then share the work, 8 a layer for Gemma, so each has 256 threads; whether they keep a GPU busy is what `bench/fused_attention.cr` measures. A row wider than the threads takes them in passes. Every division gives the composite's bits on CUDA.

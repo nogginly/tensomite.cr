@@ -78,7 +78,7 @@ module Tensomite
     # name_f16; the matmul kernels also as name_bf16_f32 and name_f16_f32, for
     # an F32 product of 16-bit operands.
     private ELEMENT_KERNELS = BINARY.values + UNARY.values +
-                              %w[softmax softmax_scaled log_softmax layernorm rmsnorm rope attention attention_ragged matmul_tiled_chunks_64x64]
+                              %w[softmax softmax_scaled log_softmax layernorm rmsnorm rope attention attention_by_2 attention_by_4 attention_ragged matmul_tiled_chunks_64x64]
     private MATMUL_KERNELS = %w[matmul matmul_split matmul_chunk_sums matmul_tiled_32x32 matmul_tiled_64x64 matmul_tiled_32x64]
     private TYPED          = ELEMENT_KERNELS.flat_map { |name| %w[f32 bf16 f16].map { |kind| "#{name}_#{kind}" } } +
                              MATMUL_KERNELS.flat_map { |name| %w[f32 bf16 bf16_f32 f16 f16_f32].map { |kind| "#{name}_#{kind}" } }
@@ -107,7 +107,7 @@ module Tensomite
     private REDUCE_CHUNK      =   16
     private SPAN_CHUNKS       =  256
     private NORM_THREADS      =  512
-    # Threads in each threadgroup of fused attention, one per query row.
+    # Threads in each threadgroup of ragged attention, one per query row.
     private ATTENTION_THREADS = 128
     # Query rows a threadgroup of band attention takes, keys a tile holds, the
     # widest head, and the threads, as `metal/kernels.metal` defines them.
@@ -213,6 +213,12 @@ module Tensomite
 
     # How a quantised matmul divides its work; see `BlockMatMulMode`.
     property block_mode = BlockMatMulMode.from_env
+
+    # How fused attention divides its work, or `nil` for the block that
+    # `AttentionBlock.for` picks. For benchmarks.
+    #
+    # :nodoc:
+    property attention_block : AttentionBlock? = nil
 
     # Fused attention runs in one kernel per op (see `Tensor.attention`).
     def fuses_attention? : Bool
@@ -979,8 +985,9 @@ module Tensomite
       end
     end
 
-    # Fused attention: one threadgroup of `ATTENTION_THREADS` per query row of a
-    # head.
+    # Fused attention: an `AttentionBlock` for every few query rows of a head, or
+    # ragged attention (`#encode_ragged_attention`) or band attention
+    # (`#encode_band`).
     private def encode_attention(node : Node, output : MetalBuffer) : Nil
       return encode_ragged_attention(node, output) if node.op.try(&.ragged_attention?)
       return encode_band(node, output) if node.band
@@ -988,10 +995,22 @@ module Tensomite
       mask = node.srcs[3]?
       width = q.shape[-1]
       scale = node.scale || raise Error.new("attention needs a scale")
-      dispatch_groups("attention_#{kind(node.dtype)}", {q.size // width, 1}, {ATTENTION_THREADS, 1},
+      block = attention_block || AttentionBlock.for(q.shape[-2], k.shape[-2], v.shape[-1])
+      name = "#{block.kernel}_#{kind(node.dtype)}"
+      dispatch_groups(name, {q.size // width // block.queries, 1}, {threads_within(name, block.threads), 1},
         [mtl(q), mtl(k), mtl(v), mtl(mask || q), output.mtl],
         [view_args(q.view), view_args(k.view), view_args(v.view), view_args((mask || q).view), u32(q.shape[-2]),
          u32(k.shape[-2]), u32(width), u32(v.shape[-1]), Slice[scale].to_unsafe_bytes, u32(mask ? 1 : 0)])
+    end
+
+    # Returns *threads*, or half of them and so on until kernel *name* can run
+    # that many in a threadgroup.
+    private def threads_within(name : String, threads : Int32) : Int32
+      most = ObjC.send(UInt64, @pipelines[name], "maxTotalThreadsPerThreadgroup")
+      while threads > most
+        threads //= 2
+      end
+      threads
     end
 
     # Band attention: a threadgroup of `BAND_THREADS` per `BAND_ROWS` query rows

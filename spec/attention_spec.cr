@@ -29,6 +29,11 @@ private def close(got : Array(Float32), expected : Array(Float32)) : Nil
   got.zip(expected) { |a, e| a.should be_close(e, 1e-5 * Math.max(1f32, e.abs)) }
 end
 
+# Has *gpu* divide fused attention into *block*s, or as it chooses.
+private def divide(gpu : Device, block : AttentionBlock?) : Nil
+  gpu.responds_to?(:attention_block=) ? (gpu.attention_block = block) : raise "#{gpu.class} fuses no attention"
+end
+
 describe "Tensor.attention" do
   it "is the composite on host devices, bit for bit" do
     DEVICES.each do |device|
@@ -47,6 +52,16 @@ describe "Tensor.attention" do
     close(Tensor.lazy(node).to_a(Float32), composite(q, k, v, 0.25, mask).to_a(Float32))
   end
 
+  it "divides wide heads into blocks of as many queries as hold their scores" do
+    AttentionBlock.for(1, 100, 64).should eq AttentionBlock.new(1, 128)
+    AttentionBlock.for(4, 100, 128).should eq AttentionBlock.new(1, 128)
+    AttentionBlock.for(8, 1024, 256).should eq AttentionBlock.new(4, 256)
+    AttentionBlock.for(8, 1025, 256).should eq AttentionBlock.new(2, 256)
+    AttentionBlock.for(2, 1040, 256).should eq AttentionBlock.new(2, 256)
+    AttentionBlock.for(3, 100, 256).should eq AttentionBlock.new(1, 256)
+    AttentionBlock.for(2, 4096, 256).should eq AttentionBlock.new(1, 256)
+  end
+
   GPUS.each do |gpu|
     [{1, 37, nil}, {3, 37, :causal}, {8, 300, :causal}, {1, 1, nil}].each do |(rows, positions, masked)|
       it "fuses on #{gpu.class}, #{rows} rows of #{positions} positions#{masked ? ", masked" : ""}, with the composite's bits where shape-invariant" do
@@ -59,6 +74,33 @@ describe "Tensor.attention" do
         gpu.shape_invariant? ? got.should(eq(same_device)) : close(got, same_device)
         hq, hk, hv = inputs(CPU.default, 2, rows, positions, 64)
         close(got, composite(hq, hk, hv, 0.125, masked ? causal(rows, positions, CPU.default) : nil).to_a(Float32))
+      end
+    end
+
+    [{2, 300, 256}, {4, 130, 200}, {3, 37, 256}, {2, 4000, 256}].each do |(rows, positions, width)|
+      it "fuses heads #{width} wide on #{gpu.class}, #{rows} rows of #{positions} positions, with the composite's bits where shape-invariant" do
+        q, k, v = inputs(gpu, 2, rows, positions, width)
+        mask = causal(rows, positions, gpu)
+        fused = Tensor.attention(q, k, v, scale: 0.0625, mask: mask)
+        fused.node.op.should eq Op::Attention
+        expected = composite(q, k, v, 0.0625, mask).to_a(Float32)
+        gpu.shape_invariant? ? fused.to_a(Float32).should(eq(expected)) : close(fused.to_a(Float32), expected)
+      end
+    end
+
+    it "gives the same bits on #{gpu.class} however blocks divide the work" do
+      [{64, 300}, {256, 300}, {200, 1024}].each do |(width, positions)|
+        q, k, v = inputs(gpu, 3, 4, positions, width)
+        mask = causal(4, positions, gpu)
+        results = AttentionBlock::QUERIES.flat_map do |queries|
+          [128, 256, 512].map do |threads|
+            divide(gpu, AttentionBlock.new(queries, threads))
+            Tensor.attention(q, k, v, scale: 0.0625, mask: mask).to_a(Float32)
+          end
+        end
+        results.uniq.size.should eq 1
+      ensure
+        divide(gpu, nil)
       end
     end
 

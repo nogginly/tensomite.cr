@@ -177,10 +177,13 @@ module Tensomite
     end
 
     # The most query rows per head, cached positions, and value columns that
-    # `.attention` fuses.
+    # `.attention` fuses (see `AttentionBlock` for how a GPU divides them).
     ATTENTION_ROWS      =    8
     ATTENTION_POSITIONS = 4096
-    ATTENTION_COLUMNS   =  128
+    ATTENTION_COLUMNS   =  256
+
+    # The most value columns that `.ragged_attention` takes.
+    RAGGED_COLUMNS = 128
 
     # Returns attention: `softmax(q · kᵀ · scale + mask) · v`, for queries *q*
     # `[..., rows, width]`, keys *k* `[..., positions, width]` and values *v*
@@ -305,7 +308,7 @@ module Tensomite
     # Returns true when `.ragged_attention` can run on *device* for *table*'s
     # tokens and values *value_width* wide.
     def self.ragged_attention?(device : Device, table : Array(Int32), value_width : Int32) : Bool
-      return false unless device.fuses_attention? && value_width <= ATTENTION_COLUMNS
+      return false unless device.fuses_attention? && value_width <= RAGGED_COLUMNS
       (0...table.size // 3).all? { |token| 0 < table[3 * token + 2] <= ATTENTION_POSITIONS }
     end
 
