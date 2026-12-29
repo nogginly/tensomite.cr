@@ -13,7 +13,7 @@ Training now passes a band where it passed a mask. Why can't decoding and prefil
 
 ### In short
 
-Decoding gains nothing from a band and would lose speed. A band saves the attention weights a backward pass would need, and decoding has no backward pass. Its mask is small, one row per new token, and the fused decode op (`Op::Attention`) already keeps scores on chip for up to 8 rows a head and 512 positions. A band would replace that one sweep with three, the price of keeping the composite's bits. A batch's rows also differ in start and length, which a mask or the ragged op's table describes and a band, one length and one window, cannot.
+Decoding gains nothing from a band and would lose speed. A band saves the attention weights a backward pass would need, and decoding has no backward pass. Its mask is small, one row per new token, and the fused decode op (`Op::Attention`) already keeps scores on chip for up to 8 rows a head and 256 positions. A band would replace that one sweep with three, the price of keeping the composite's bits. A batch's rows also differ in start and length, which a mask or the ragged op's table describes and a band, one length and one window, cannot.
 
 ### An analogy
 

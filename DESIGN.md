@@ -622,7 +622,7 @@ The expression language is deliberately small: `+`, `-` (binary and unary), `*`,
 > **Why this design?** Two fusions saved less than expected at first:
 > - The first fused row ops removed half of a decoded token's dispatches but little GPU time: a layer norm of 768 ran on 12 threads, each reading [chunks](#glossary) of 64 through `offset_of`. More threads, with chunks of 16 and stride indexing, did what fusing had promised (M7 part 5 in `PLAN.md`).
 > - The first fused attention kernel found every key and value with `offset_of`'s divisions and left each output column's sum to one thread: 1.73 ms a token on the GB10 and 1.33 on the M5 Pro, against 0.73 and 0.92 for the three ops it replaced. Stepping by stride and sharing each column's sum gave 0.42 and 0.70 (Decision CZ).
-> - That kernel was then used up to 4,096 cached positions, but measured only over short caches. At 1,024 it took up to 3.6 times as long as the three ops, as one block a query leaves a GPU mostly idle; it now stops at 512 (Decision EZ).
+> - That kernel was then used up to 4,096 cached positions, but measured only over short caches. At 1,024 it took up to 3.6 times as long as the three ops, as one block a query leaves a GPU mostly idle; it now stops at 256 (Decision EZ).
 
 ## Band attention
 

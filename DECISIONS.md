@@ -518,7 +518,7 @@ Fused attention next, before reworking Metal's lanes kernel or starting M11 (dec
 <a id="decision-cz"></a>
 ## CZ: how attention fuses
 
-`Tensor.attention` makes one `Op::Attention` on GPUs for at most 8 query rows per head and 4,096 positions (512 since Decision EZ), as decoding has, and the composite otherwise; host devices always compute the composite, so their bits do not change (decided). The kernel takes one threadgroup per query row of a head: scores into shared memory, their maximum and sum, then the weighted values. It adds in the orders the composite's kernels do: dot products in chunks of 64, as the matmul kernels sum, the exponentials in chunks of 16, as softmax does, and the weighted values in chunks of 64. So on CUDA it has the composite's bits, and decoding one token at a time still gives a prefill's logits bit for bit, as shape invariance (Decision K) requires. Its gradient recomputes the softmax weights from the composite. A first kernel found every key and value with `offset_of`'s divisions and left each output column's sum to one thread: 1.73 ms a token on the GB10 and 1.33 on the M5 Pro, against 0.73 and 0.92 for the three ops. Stepping through each head's keys and values by stride, and sharing each column's sum among threads, gave 0.42 ms and 0.70: SmolLM2-1.7B at Q4_0 then decodes in 5.71 ms a token on the GB10 and 6.60 on the M5 Pro.
+`Tensor.attention` makes one `Op::Attention` on GPUs for at most 8 query rows per head and 4,096 positions (256 since Decision EZ), as decoding has, and the composite otherwise; host devices always compute the composite, so their bits do not change (decided). The kernel takes one threadgroup per query row of a head: scores into shared memory, their maximum and sum, then the weighted values. It adds in the orders the composite's kernels do: dot products in chunks of 64, as the matmul kernels sum, the exponentials in chunks of 16, as softmax does, and the weighted values in chunks of 64. So on CUDA it has the composite's bits, and decoding one token at a time still gives a prefill's logits bit for bit, as shape invariance (Decision K) requires. Its gradient recomputes the softmax weights from the composite. A first kernel found every key and value with `offset_of`'s divisions and left each output column's sum to one thread: 1.73 ms a token on the GB10 and 1.33 on the M5 Pro, against 0.73 and 0.92 for the three ops. Stepping through each head's keys and values by stride, and sharing each column's sum among threads, gave 0.42 ms and 0.70: SmolLM2-1.7B at Q4_0 then decodes in 5.71 ms a token on the GB10 and 6.60 on the M5 Pro.
 
 <a id="decision-da"></a>
 ## DA: after fused attention
@@ -867,7 +867,7 @@ On GPUs of the M5's family on, the units take over from 4 rows and 12,288 output
 <a id="decision-ez"></a>
 ## EZ: attention fuses only over short caches
 
-`Tensor.attention` fuses decoding's attention up to 512 cached positions, not 4,096, and its kernel runs 512 threads a block, not 128 (decided). Decision CZ measured the kernel only after short prompts. Timed on the GPU alone at longer ones, it lost to the three ops it replaces, µs per layer:
+`Tensor.attention` fuses decoding's attention up to 256 cached positions, not 4,096, and its kernel runs 512 threads a block, not 128 (decided). Decision CZ measured the kernel only after short prompts. Timed on the GPU alone at longer ones, it lost to the three ops it replaces, µs per layer:
 
 Layer                          |Positions|GB10: three ops|128 threads|512 threads|M5 Pro: three ops|128 threads|512 threads
 -------------------------------|---------|---------------|-----------|-----------|-----------------|-----------|-----------
@@ -879,7 +879,21 @@ Qwen3 4B, 8 key heads of 128   |1,024    |71             |210        |157       
 Qwen3 4B, 8 key heads of 128   |4,096    |189            |779        |602        |303              |1,289      |409        
 Gemma 4 12B, 8 key heads of 256|1,040    |96             |386        |349        |106              |673        |205        
 
-One block answers each query, so a layer has as many blocks as query heads, 32 at most here, and that many blocks do not keep a GPU busy: on the M5 Pro doubling the threads nearly halved the time. The three ops spread the same reading over far more threads. What fusing saves, two launches and the scores' trip through memory, is worth it only while the cache is short. 512 is read off between the 256 and 1,024 rows; `bench/fused_attention.cr` times the lengths between.
+One block answers each query, so a layer has as many blocks as query heads, 32 at most here, and that many blocks do not keep a GPU busy: on the M5 Pro doubling the threads nearly halved the time. The three ops spread the same reading over far more threads. What fusing saves, two launches and the scores' trip through memory, is worth it only while the cache is short. `bench/fused_attention.cr` then timed the lengths between, µs per layer for three ops and fused on 512 threads:
+
+Layer       |Positions|GB10  |M5 Pro
+------------|---------|------|------
+Qwen3 4B    |256      |23, 23|41, 31
+Qwen3 4B    |384      |34, 53|48, 50
+Qwen3 4B    |512      |39, 81|54, 55
+SmolLM2 1.7B|256      |44, 31|45, 33
+SmolLM2 1.7B|384      |46, 49|52, 45
+SmolLM2 1.7B|512      |57, 71|57, 55
+SmolLM2 135M|256      |29, 15|32, 23
+SmolLM2 135M|384      |22, 25|34, 25
+SmolLM2 135M|512      |25, 38|34, 24
+
+At 256 fusing is no slower for any layer on either GPU; by 384 the GB10 loses on all three. The M5 Pro could go on to 512, for at most 10 µs a layer, too little for a limit of its own.
 
 Heads wider than 128 stay unfused. A kernel for them, which also answered 2 or 4 queries a block so as to read shared keys once, had the composite's bits and lost at every length on both GPUs ([#244](https://github.com/nogginly/tensomite.cr/pull/244)).
 

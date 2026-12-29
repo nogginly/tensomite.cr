@@ -180,7 +180,7 @@ module Tensomite
     # `.attention` fuses. Over more positions the composite's three ops are
     # faster, as they spread the work over more threads.
     ATTENTION_ROWS      =   8
-    ATTENTION_POSITIONS = 512
+    ATTENTION_POSITIONS = 256
     ATTENTION_COLUMNS   = 128
 
     # The most positions a row may hold in `.ragged_attention`.

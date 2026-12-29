@@ -48,7 +48,7 @@ describe "Tensor.attention" do
   end
 
   GPUS.each do |gpu|
-    [{1, 37, nil}, {3, 37, :causal}, {8, 512, :causal}, {1, 1, nil}].each do |(rows, positions, masked)|
+    [{1, 37, nil}, {3, 37, :causal}, {8, 256, :causal}, {1, 1, nil}].each do |(rows, positions, masked)|
       it "fuses on #{gpu.class}, #{rows} rows of #{positions} positions#{masked ? ", masked" : ""}, with the composite's bits where shape-invariant" do
         q, k, v = inputs(gpu, 2, rows, positions, 64)
         mask = masked ? causal(rows, positions, gpu) : nil
