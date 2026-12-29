@@ -107,8 +107,10 @@ module Tensomite
     private REDUCE_CHUNK      =   16
     private SPAN_CHUNKS       =  256
     private NORM_THREADS      =  512
-    # Threads in each threadgroup of fused attention, one per query row.
-    private ATTENTION_THREADS = 128
+    # Threads in each threadgroup of fused attention, and of ragged attention,
+    # one threadgroup per query row.
+    private ATTENTION_THREADS = 512
+    private RAGGED_THREADS    = 128
     # Query rows a threadgroup of band attention takes, keys a tile holds, the
     # widest head, and the threads, as `metal/kernels.metal` defines them.
     private BAND_ROWS    =  16
@@ -979,8 +981,8 @@ module Tensomite
       end
     end
 
-    # Fused attention: one threadgroup of `ATTENTION_THREADS` per query row of a
-    # head.
+    # Fused attention: one threadgroup of `ATTENTION_THREADS`, or as many as its
+    # kernel can run, per query row of a head.
     private def encode_attention(node : Node, output : MetalBuffer) : Nil
       return encode_ragged_attention(node, output) if node.op.try(&.ragged_attention?)
       return encode_band(node, output) if node.band
@@ -988,10 +990,21 @@ module Tensomite
       mask = node.srcs[3]?
       width = q.shape[-1]
       scale = node.scale || raise Error.new("attention needs a scale")
-      dispatch_groups("attention_#{kind(node.dtype)}", {q.size // width, 1}, {ATTENTION_THREADS, 1},
+      name = "attention_#{kind(node.dtype)}"
+      dispatch_groups(name, {q.size // width, 1}, {threads_within(name, ATTENTION_THREADS), 1},
         [mtl(q), mtl(k), mtl(v), mtl(mask || q), output.mtl],
         [view_args(q.view), view_args(k.view), view_args(v.view), view_args((mask || q).view), u32(q.shape[-2]),
          u32(k.shape[-2]), u32(width), u32(v.shape[-1]), Slice[scale].to_unsafe_bytes, u32(mask ? 1 : 0)])
+    end
+
+    # Returns *threads*, or half of them and so on until kernel *name* can run
+    # that many in a threadgroup.
+    private def threads_within(name : String, threads : Int32) : Int32
+      most = ObjC.send(UInt64, @pipelines[name], "maxTotalThreadsPerThreadgroup")
+      while threads > most
+        threads //= 2
+      end
+      threads
     end
 
     # Band attention: a threadgroup of `BAND_THREADS` per `BAND_ROWS` query rows
@@ -1014,11 +1027,11 @@ module Tensomite
                                                   Slice[scale].to_unsafe_bytes])
     end
 
-    # Ragged attention: one threadgroup of `ATTENTION_THREADS` per query of a head.
+    # Ragged attention: one threadgroup of `RAGGED_THREADS` per query of a head.
     private def encode_ragged_attention(node : Node, output : MetalBuffer) : Nil
       q, k, v, table = node.srcs
       scale = node.scale || raise Error.new("attention needs a scale")
-      dispatch_groups("attention_ragged_#{kind(node.dtype)}", {q.shape[0] * q.shape[1], 1}, {ATTENTION_THREADS, 1},
+      dispatch_groups("attention_ragged_#{kind(node.dtype)}", {q.shape[0] * q.shape[1], 1}, {RAGGED_THREADS, 1},
         [mtl(q), mtl(k), mtl(v), mtl(table), output.mtl],
         [view_args(q.view), view_args(k.view), view_args(v.view), view_args(table.view), u32(q.shape[1]), u32(k.shape[1]),
          u32(k.shape[2]), u32(q.shape[2]), u32(v.shape[3]), Slice[scale].to_unsafe_bytes])

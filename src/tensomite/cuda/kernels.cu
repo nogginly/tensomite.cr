@@ -140,7 +140,7 @@ extern "C" __global__ void write_rows_u16(const unsigned short* src, const int* 
 #define REDUCE_CHUNK 16
 #define SPAN_CHUNKS 256
 #define NORM_THREADS 512
-#define ATTENTION_THREADS 128
+#define ATTENTION_THREADS 512
 #define ATTENTION_POSITIONS 4096
 // Block-format products on lanes: BLOCK_WARPS warps a block, each computing at
 // most LANE_OUTPUTS outputs, whose contributions it keeps LANE_STRIDE floats
@@ -1390,7 +1390,7 @@ __device__ void attend_query(const T* q, const T* k, const T* v, const T* m, T* 
 }
 
 // Attention for a few query rows: one block per query row of a head, of
-// ATTENTION_THREADS threads, adding in the orders the composite's kernels add
+// at most ATTENTION_THREADS threads, adding in the orders the composite's kernels add
 // in, so that it has their bits. Thread t scores positions t, t + threads and
 // so on, `q · k · scale + mask`, the dot product in chunks of CHUNK as the
 // matmul kernels sum, into shared memory. The block finds the scores' maximum;
