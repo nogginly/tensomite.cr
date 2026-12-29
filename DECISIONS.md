@@ -858,6 +858,6 @@ Halves holding whole numbers, without scales|4.20 ms      |4.16 ms      |0
 Bytes, whole product, layout assumed        |18.88 ms     |19.39 ms     |0          
 
 - **Bytes beat halves** by about two to one.
-- **Ask for the places.** Each thread holds 32 of the sums. Asking `matmul2d` which outputs they are, and walking them in one loop, was seven times faster than assuming MLX's layout and walking it in nested loops. The nested loops may have kept the compiler from holding the sums in registers; it was not measured.
+- **Ask for the places, and unroll.** Each thread holds 32 of the sums, and asks `matmul2d` which outputs they are. The loops over them must be unrolled in full. The first version of the library's kernel left that to the compiler and took 11.42 ms for the first weight, against the probe's 2.78 in the same run. With the loops unrolled by a pragma it took 2.70, and no other difference between the two mattered except one that also made the loop's body smaller. The same may explain the slow variant that assumed MLX's layout, whose loops were nested.
 
-The units run where tiles would, for GPUs of the M5's family on. Older GPUs run `matmul2d` too, but without the units, and [llama.cpp](https://github.com/ggml-org/llama.cpp) finds it no faster there.
+The units run where tiles would, and from 16 rows rather than 24, for GPUs of the M5's family on: at 16 rows even the slower first version beat threads and lanes for every product of 32,768 outputs or more. Older GPUs run `matmul2d` too, but without the units, and [llama.cpp](https://github.com/ggml-org/llama.cpp) finds it no faster there.

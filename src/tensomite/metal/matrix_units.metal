@@ -12,6 +12,10 @@
 // The rows of a SIMD group, and the sums each of its 32 threads holds.
 #define UNIT_ROWS 16u
 #define UNIT_SUMS 32u
+// Unrolls a loop over a thread's sums in full. Without it, whether matmul2d's
+// results are indexed by constants is left to the compiler, and the kernel may
+// run at a quarter of its speed.
+#define EACH_SUM _Pragma("clang loop unroll(full)")
 
 // x · wᵀ for a block-format weight and many rows, on the matrix units: one
 // threadgroup of 4 SIMD groups per UNIT_TILE x UNIT_TILE outputs. KIND is that
@@ -67,6 +71,7 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
     float total[UNIT_SUMS];
     ushort at_row[UNIT_SUMS], at_col[UNIT_SUMS];
     uint x_blocks[UNIT_SUMS];
+    EACH_SUM
     for (ushort i = 0; i < UNIT_SUMS; i++) {
         total[i] = 0.0f;
         auto place = whole.get_multidimensional_index(i);
@@ -107,6 +112,7 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
             a_tensor a((threadgroup int8_t*)(as + first_row * ROW_WORDS + c * 8), a_extents(), array<int, 2>{1, int(UNIT_STRIDE)});
             b_tensor y((threadgroup int8_t*)(bs + c * 8), b_extents(), array<int, 2>{1, int(UNIT_STRIDE)});
             multiply.run(a, y, whole);
+            EACH_SUM
             for (ushort i = 0; i < UNIT_SUMS; i++) {
                 uint x_block = x_blocks[i] + first + c;
                 float sum = float(whole[i]), sx = scales[x_block], d = b_scales[c * UNIT_TILE + at_col[i]];
@@ -119,6 +125,7 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    EACH_SUM
     for (ushort i = 0; i < UNIT_SUMS; i++) {
         if (at_row[i] < rows && at_col[i] < cols)
             dst[(row0 + at_row[i]) * n + col0 + at_col[i]] = with_bias(total[i], bias, col0 + at_col[i], dims.z);

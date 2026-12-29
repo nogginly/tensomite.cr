@@ -96,6 +96,8 @@ module Tensomite
     # tiles fill the GPU, so a product of fewer rows is faster without them.
     private BLOCK_TILED_ROWS    =     24
     private BLOCK_TILED_OUTPUTS = 32_768
+    # The fewest rows that `Auto` gives tiles when they run on the matrix units.
+    private BLOCK_UNITS_ROWS = 16
     # Outputs from which an unordered quantised matmul gives each SIMD group four.
     private LANE_GROUPED_FROM = 2048
     private SLICES            =    8
@@ -702,7 +704,7 @@ module Tensomite
         per = BlockMatMulMode.lane_outputs(node.size >= LANE_GROUPED_FROM ? 4 : 1)
         groups = (node.size + BLOCK_GROUPS * per - 1) // (BLOCK_GROUPS * per)
         dispatch_groups_at("block_matmul_unordered_f32", groups, 32 * BLOCK_GROUPS, buffers, offsets, constants + [u32(per)])
-      elsif block_mode.tiles?(rows, node.size, BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS) && tiles_fit? && w.dtype.bytes_for(w.view.offset).even?
+      elsif block_mode.tiles?(rows, node.size, least_tiled_rows(rows), BLOCK_TILED_OUTPUTS) && tiles_fit? && w.dtype.bytes_for(w.view.offset).even?
         kernel, threads = tile_kernel(w.dtype)
         dispatch_groups_at(kernel, {tiles(n), tiles(rows)}, threads, buffers, offsets, constants)
       elsif block_mode.lanes?(rows, node.size)
@@ -722,6 +724,12 @@ module Tensomite
         [0, 0, blocks * 4, blocks * 8], [view_args(x.view), u32(blocks)])
       @profile.try { |profile| flush(quantize_label(x, profile)) if profile.per_kernel? }
       scratch
+    end
+
+    # Returns the fewest rows that `Auto` gives tiles, for a product of *rows*. A
+    # product too small for the matrix units does not build their kernels.
+    private def least_tiled_rows(rows : Int32) : Int32
+      rows >= BLOCK_UNITS_ROWS && matrix_units? ? BLOCK_UNITS_ROWS : BLOCK_TILED_ROWS
     end
 
     # Returns the kernel that multiplies tiles by weights of *format*, and the
