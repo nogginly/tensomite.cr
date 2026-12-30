@@ -8,7 +8,8 @@ module Tensomite
   # The file is memory-mapped once. Its metadata is read whole, each value as
   # `JSON::Any`. Tensors are read when asked for, in their own dtype: `F32`,
   # `F16`, `BF16` and the block formats (`Q8_0`, `Q4_0`, `Q4_1`), on a
-  # `HostDevice` as realised leaves over the mapping.
+  # `HostDevice` as realised leaves over the mapping. `Q4_K` is read as `Q4_1`:
+  # see `Quant#q4_k_to_q4_1`.
   #
   # ```
   # file = GGUF.open("model.gguf")
@@ -32,6 +33,7 @@ module Tensomite
       Q4_0 =  2
       Q4_1 =  3
       Q8_0 =  8
+      Q4_K = 12
       BF16 = 30
 
       # Returns the bytes that hold *count* elements.
@@ -42,27 +44,29 @@ module Tensomite
         in Q4_0      then count // 32 * 18
         in Q4_1      then count // 32 * 20
         in Q8_0      then count // 32 * 34
+        in Q4_K      then count // Quant::Q4_K_VALUES * Quant::Q4_K_BYTES
         end
       end
 
       # Returns the number of elements in one block of the format.
       def block : Int32
-        quantised? ? 32 : 1
+        return Quant::Q4_K_VALUES if q4_k?
+        quantised? ? DType.block_size : 1
       end
 
       def quantised? : Bool
-        q4_0? || q4_1? || q8_0?
+        q4_0? || q4_1? || q8_0? || q4_k?
       end
 
       # Returns the `DType` a tensor of this kind is read as.
       def dtype : DType
         case self
-        in Q8_0 then DType::Q8_0
-        in Q4_0 then DType::Q4_0
-        in Q4_1 then DType::Q4_1
-        in F32  then DType::F32
-        in F16  then DType::F16
-        in BF16 then DType::BF16
+        in Q8_0       then DType::Q8_0
+        in Q4_0       then DType::Q4_0
+        in Q4_1, Q4_K then DType::Q4_1
+        in F32        then DType::F32
+        in F16        then DType::F16
+        in BF16       then DType::BF16
         end
       end
     end
@@ -109,8 +113,8 @@ module Tensomite
       entries.has_key?(name)
     end
 
-    # Returns tensor *name* as a realised leaf on *device*, in its own dtype;
-    # raises `KeyError` if absent.
+    # Returns tensor *name* as a realised leaf on *device*, in its kind's
+    # `Kind#dtype`; raises `KeyError` if absent.
     def [](name : String, device : Device = CPU.default) : Tensor
       entry = entries[name]
       count = entry.shape.product(1_i64)
@@ -119,12 +123,28 @@ module Tensomite
       dtype = entry.kind.dtype
       aligned = dtype.block? || bytes.pointer.address % dtype.bytes_for(1) == 0
       buffer =
-        if device.is_a?(HostDevice) && aligned
+        if entry.kind.q4_k?
+          converted(bytes, dtype.bytes_for(count), device)
+        elsif device.is_a?(HostDevice) && aligned
           device.adopt(bytes, @mapping)
         else
           device.alloc(bytes.size).tap { |buf| device.upload(buf, @mapping.touch(bytes)) }
         end
       Tensor.new(Node.new(buffer, entry.shape, dtype, device), View.contiguous(entry.shape))
+    end
+
+    # Returns a buffer on *device* of *size* bytes, the `Q4_K` blocks *bytes* as
+    # `Q4_1`, written in place when the host can see the device's memory.
+    private def converted(bytes : Memory, size : Int64, device : Device) : Buffer
+      device.alloc(size).tap do |buffer|
+        if target = device.map(buffer)
+          Quant.q4_k_to_q4_1(bytes, target[0, size])
+        else
+          target = Memory.allocate(size)
+          Quant.q4_k_to_q4_1(bytes, target)
+          device.upload(buffer, target)
+        end
+      end
     end
 
     # Returns the raw bytes of tensor *name*, without copying.

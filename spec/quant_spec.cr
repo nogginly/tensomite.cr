@@ -134,6 +134,40 @@ describe "Block-format tensors" do
     end
   end
 
+  (DEVICES + GPUS).each do |device|
+    it "read Q4_K from GGUF as Q4_1, its scales and minimums rounded to F16, on #{device.class}" do
+      want = JSON.parse(File.read("#{__DIR__}/fixtures/quant/q4_k.json"))
+      values, rounded = {"values", "rounded"}.map { |key| want[key].as_a.map(&.as_f.to_f32) }
+      file = GGUF.open("#{__DIR__}/fixtures/quant/q4_k.gguf")
+      file.entries["q4_k"].kind.should eq GGUF::Kind::Q4_K
+      q = file["q4_k", device]
+      q.dtype.should eq DType::Q4_1
+      q.shape.should eq [2, 768]
+      got = q.dequantize.to_a(Float32)
+      got.should eq rounded
+      values.each_slice(32).with_index do |group, index|
+        bound = group.max_of(&.abs) / 600
+        group.each_with_index { |value, j| got[index * 32 + j].should be_close(value, bound) }
+      end
+    end
+  end
+
+  it "convert Q4_K alike on any number of threads" do
+    source = Memory.allocate(3000 * Quant::Q4_K_BYTES)
+    random = Random.new(7)
+    source.size.times { |i| source.pointer[i] = random.rand(UInt8) }
+    threads = Quant.threads
+    results = {1, 4}.map do |count|
+      Quant.threads = count
+      target = Memory.allocate(DType::Q4_1.bytes_for(3000 * Quant::Q4_K_VALUES))
+      Quant.q4_k_to_q4_1(source, target)
+      target.bytes
+    end
+    results[0].should eq results[1]
+  ensure
+    Quant.threads = threads if threads
+  end
+
   it "slice by whole rows, move between devices, and keep their bytes" do
     q = Tensor.from(table, [3, 64]).quantize(DType::Q4_0)
     whole = q.dequantize.to_a(Float32)

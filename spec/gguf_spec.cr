@@ -66,6 +66,7 @@ describe "BPE.from_gguf" do
   end
 
   {"tekken"     => {"tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => "tekken"},
+   "inkling2"   => {"tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => "inkling2"},
    "characters" => {"tokenizer.ggml.model" => "gemma4"}}.each do |name, kind|
     it "encodes as the #{name} tokenizer.json when the file names its kind" do
       dir = "#{__DIR__}/fixtures/#{name}"
