@@ -3,6 +3,7 @@ module Tensomite
     # Returns this `F32` tensor quantised to *dtype*, a block format, as a new
     # realised leaf on the same device. Its last axis must be a whole number of
     # blocks of 32, and each block is quantised as ggml's reference code does.
+    # `Q4_K` is only read from files.
     #
     # ```
     # w = Tensor.from(values, [576, 1536]).quantize(DType::Q4_0)
@@ -10,6 +11,7 @@ module Tensomite
     # ```
     def quantize(dtype : DType) : Tensor
       raise DTypeError.new("#{dtype} is not a block format") unless dtype.block?
+      raise DTypeError.new("#{dtype} is read from files, not quantised to") unless dtype.quantisable?
       raise DTypeError.new("quantize needs F32, not #{self.dtype}") unless self.dtype.f32?
       unless ndim > 0 && shape.last % DType.block_size == 0
         raise ShapeError.new("quantize needs rows of whole blocks of #{DType.block_size}, not #{shape}")

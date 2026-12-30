@@ -84,6 +84,17 @@ module Tensomite
       end
     end
 
+    # Returns true when this device's own kernels read *dtype*, a block format.
+    # Products by a weight in another run on the host.
+    def reads?(dtype : DType) : Bool
+      true
+    end
+
+    # Returns true when `#reads?` holds for every block format *node* reads.
+    protected def reads_all?(node : Node) : Bool
+      node.srcs.all? { |src| !src.dtype.block? || reads?(src.dtype) }
+    end
+
     # Returns a new buffer of *bytesize* bytes, contents undefined.
     abstract def alloc(bytesize : Int) : Buffer
 

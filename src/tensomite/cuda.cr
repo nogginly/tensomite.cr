@@ -528,7 +528,7 @@ module Tensomite
     # dimensions, or a view `Unview` cannot invert.
     private def launch(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
       return launch_float16(kernels, node, output) if node.float16?
-      return launch_blocks(kernels, node, output) if node.reads_blocks?
+      return reads_all?(node) && launch_blocks(kernels, node, output) if node.reads_blocks?
       return false unless node.gpu_eligible?(MAX_DIMS)
       launch_native(kernels, node, output)
     end
@@ -920,6 +920,11 @@ module Tensomite
           pointer(a), pointer(b), scratch, view_args(a.view), view_args(b.view), m.to_u32, k.to_u32, n.to_u32, run.to_u32)
       end
       run(kernels["matmul_chunk_sums_#{matmul_kind(node)}"], node.size, scratch, output.pointer, bias_pointer(node), m.to_u32, k.to_u32, n.to_u32, node.size.to_u32)
+    end
+
+    # Returns true for the block formats with kernels here: all but `Q4_K`.
+    def reads?(dtype : DType) : Bool
+      dtype.quantisable?
     end
 
     # Queues the kernels of an op that reads a block-format tensor and returns

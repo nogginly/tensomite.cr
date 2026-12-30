@@ -1,10 +1,12 @@
 module Tensomite
   # The element type of a tensor, known at runtime.
   #
-  # `Q8_0`, `Q4_0` and `Q4_1` are ggml's block formats: each block of 32
+  # `Q8_0`, `Q4_0`, `Q4_1` and `Q4_K` are ggml's block formats: each block of 32
   # consecutive elements of a row is stored as integers sharing an `F16` scale
-  # (and, for `Q4_1`, an `F16` minimum). Tensors in them are leaves, read from
-  # files or made by `Tensor#quantize` (Decision N).
+  # (and, for `Q4_1`, an `F16` minimum). `Q4_K` puts eight such groups in a
+  # block of 256, their scales and minimums as 6-bit multiples of the block's
+  # own two. Tensors in them are leaves, read from files or, but for `Q4_K`,
+  # made by `Tensor#quantize` (Decision N).
   #
   # `BF16` and `F16` are 16-bit floats (see `BF16` and `F16`). Ops on them
   # compute in `Float32` and round each result once, to nearest, ties to even.
@@ -14,6 +16,7 @@ module Tensomite
     Q8_0
     Q4_0
     Q4_1
+    Q4_K
     BF16
     F16
 
@@ -29,30 +32,43 @@ module Tensomite
       case self
       in F32, I32  then count * 4
       in BF16, F16 then count * 2
-      in Q8_0, Q4_0, Q4_1
-        raise ShapeError.new("#{count} elements are not whole blocks of #{DType.block_size} for #{self}") unless count % DType.block_size == 0
-        count // DType.block_size * block_bytes
+      in Q8_0, Q4_0, Q4_1, Q4_K
+        raise ShapeError.new("#{count} elements are not whole blocks of #{block_values} for #{self}") unless count % block_values == 0
+        count // block_values * block_bytes
       end
     end
 
-    # Returns the number of elements in each block of a block format.
+    # Returns the number of elements that share a scale in every block format,
+    # and in the quantised activations its products read.
     def self.block_size : Int32
       32
     end
 
+    # Returns the number of elements in each block of this block format: a row
+    # holds whole blocks.
+    def block_values : Int32
+      q4_k? ? 256 : DType.block_size
+    end
+
     # Returns the bytes one block takes in a block format: its scales, then
-    # its 32 quantised elements.
+    # its quantised elements.
     def block_bytes : Int32
       case self
       in Q8_0                then 2 + 32
       in Q4_0                then 2 + 16
       in Q4_1                then 4 + 16
+      in Q4_K                then 4 + 12 + 128
       in F32, I32, BF16, F16 then raise DTypeError.new("#{self} is not a block format")
       end
     end
 
     # Returns true for the block formats.
     def block? : Bool
+      quantisable? || q4_k?
+    end
+
+    # Returns true for the block formats `Tensor#quantize` makes.
+    def quantisable? : Bool
       q8_0? || q4_0? || q4_1?
     end
 

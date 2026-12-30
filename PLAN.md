@@ -337,7 +337,7 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [EX](DECISIONS.md#decision-ex): a full buffer pool drops the sizes no longer asked for (decided).
 - [EY](DECISIONS.md#decision-ey): quantised prompts on the M5's matrix units, in whole numbers (decided).
 - [EZ](DECISIONS.md#decision-ez): attention fuses only over short caches (decided).
-- [FA](DECISIONS.md#decision-fa): `Q4_K` is read as `Q4_1` (decided).
+- [FA](DECISIONS.md#decision-fa): `Q4_K` is read as `Q4_1` (decided; FD replaces it).
 - [FB](DECISIONS.md#decision-fb): Muse Glimmer beside Gemma, from GGUF only (decided).
 - [FC](DECISIONS.md#decision-fc): Muse Glimmer's thoughts are shown as Qwen3's (decided).
 - [FD](DECISIONS.md#decision-fd): `Q4_K` gets kernels of its own (decided).

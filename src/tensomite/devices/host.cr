@@ -85,7 +85,7 @@ module Tensomite
         in .f32?         then execute(Float32, node, output)
         in .i32?         then execute(Int32, node, output)
         in .bf16?, .f16? then execute(UInt16, node, output)
-        in .q8_0?, .q4_0?, .q4_1?
+        in .q8_0?, .q4_0?, .q4_1?, .q4_k?
           raise DTypeError.new("no op computes #{node.dtype} values")
         end
       end

@@ -50,7 +50,7 @@ module Tensomite
         raise DTypeError.new("#{value} is not an integer") unless value.to_i32 == value
         from([value.to_i32], [] of Int32, device)
       in .bf16?, .f16? then scalar(value, DType::F32, device).to(dtype)
-      in .q8_0?, .q4_0?, .q4_1?
+      in .q8_0?, .q4_0?, .q4_1?, .q4_k?
         raise DTypeError.new("cannot make a #{dtype} scalar; quantize an F32 tensor instead")
       end
     end
@@ -62,7 +62,7 @@ module Tensomite
       in .i32? then from(Array.new(shape.product(1), value.to_i32), shape, device)
       in .bf16?, .f16?
         full(shape, value, DType::F32, device).to(dtype).realize
-      in .q8_0?, .q4_0?, .q4_1?
+      in .q8_0?, .q4_0?, .q4_1?, .q4_k?
         full(shape, value, DType::F32, device).quantize(dtype)
       end
     end
