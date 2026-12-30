@@ -339,10 +339,10 @@ describe "Muse Glimmer 1.5 30B's chats" do
       end
     end
 
-    it "answers after few thoughts or none, or thinks first when told to" do
+    it "answers after few thoughts, or thinks first when told to" do
       question = chat({"system", "Answer in one short sentence."}, {"user", "What is the capital of France?"},
         {"assistant", "The capital of France is Paris."}, {"user", "And of Italy?"})
-      answer = engine.complete(Serve::Request.new("", max_tokens: 256, temperature: 0.0, messages: question, thinking: false))
+      answer = engine.complete(Serve::Request.new("", max_tokens: 512, temperature: 0.0, messages: question, thinking: false))
       answer.text.split("</think>").last.should contain "Rome"
       answer.text.should_not contain "<|"
       answer.finish_reason.should eq "stop"

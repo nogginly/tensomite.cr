@@ -645,7 +645,7 @@ engine.complete(Serve::Request.new("", max_tokens: 4096, top_k: 64, top_p: 0.95,
 engine.complete(Serve::Request.new("", max_tokens: 512, top_k: 64, top_p: 0.95, messages: question, thinking: false))
 ```
 
-It thinks before it answers, at its highest strength unless told otherwise, so leave it room in `max_tokens`. `thinking: false` asks for its lowest strength, since it has no way not to think, though it may choose not to. A system message that says `Reasoning strength: 32.` or `256.` picks a level between. The text holds the thoughts between `<think>` and `</think>`, then the answer. Pass replies back whole: unlike the other models, it is given its earlier thoughts again (Decision FC). The sampling settings are those Meta recommends.
+It thinks before it answers, at its highest strength unless told otherwise, so leave it room in `max_tokens`. `thinking: false` asks for its lowest strength, since it has no way to be told not to think: expect a short stretch of thoughts all the same. A system message that says `Reasoning strength: 32.` or `256.` picks a level between. The text holds the thoughts between `<think>` and `</think>`, then the answer. Pass replies back whole: unlike the other models, it is given its earlier thoughts again (Decision FC). The sampling settings are those Meta recommends.
 
 Three layers in four see only the latest 2,048 positions, and a cache of 8,192 takes 0.4 GB. Always give `new_cache` a capacity: the context is 1,048,576 positions, and by default the cache holds them all.
 
