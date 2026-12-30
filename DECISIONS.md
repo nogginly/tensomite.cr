@@ -898,3 +898,15 @@ At 256 fusing is no slower for any layer on either GPU; by 384 the GB10 loses on
 Heads wider than 128 stay unfused. A kernel for them, which also answered 2 or 4 queries a block so as to read shared keys once, had the composite's bits and lost at every length on both GPUs ([#244](https://github.com/nogginly/tensomite.cr/pull/244)).
 
 Ragged attention keeps its 128 threads and 4,096 positions: a batch's rows give it many more blocks, and it has not been timed at long contexts.
+
+With it, Qwen3 4B at `Q8_0` decodes after a prompt of 1,024 tokens in 21.1 ms a token on the M5 Pro, from 29.7, and in 22.9 on the GB10, from 27.0. Its attention takes 3.6 ms, from 12.5, and 2.4, from 6.7.
+
+<a id="decision-fa"></a>
+## FA: `Q4_K` is read as `Q4_1`
+
+A GGUF's `Q4_K` tensors become `Q4_1` as they load, rather than a block format with kernels of its own (decided). Muse Glimmer 1.5 30B's published file, 15.7 GB, holds every matrix in `Q4_K`. That format groups 256 values, with a 6-bit scale and minimum for each 32 of them. `Q4_1` keeps the same 4-bit values with an `F16` scale and minimum for each 32, and runs on every device already, on the M5's matrix units too.
+
+- **What it loses.** Only the scales and minimums are rounded, to `F16`; no value gets new bits, as requantising would give it. In 2.8 million of the file's super-blocks, sampled across it, each has one scale, which `F16` holds exactly, and one minimum. In five of its tensors, 256 rows of each compared with the `gguf` package's values, no weight moved by more than 0.006 of a step between two 4-bit values.
+- **What it costs.** 5 bits a value instead of 4.5, so 11% more memory to hold and to read for each token. Kernels for `Q4_K` could win that back; whether they are worth it waits for the model's profile on both GPUs.
+- **Who else does it.** [llama.cpp](https://github.com/ggml-org/llama.cpp)'s OpenVINO backend loads `Q4_K` as 4-bit values with an `F16` scale and minimum for each 32. Its CPU, CUDA and Metal backends run it as it is.
+- **What it opens.** Any tensor in `Q4_K` loads. The common `Q4_K_M` files also hold `Q6_K`, which tensomite does not read.

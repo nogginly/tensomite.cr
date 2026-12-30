@@ -297,6 +297,35 @@ def tekken():
     write_token_ids(out, tok, CORPUS + TEKKEN_TEXTS)
 
 
+INKLING_PATTERN = r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
+INKLING_SPECIALS = ["<|begin_of_text|>", "<|end_of_text|>", "<|eom|>", "<|eot|>", "<|start|>", "<|message|>"]
+# Text that Muse Glimmer's tokeniser splits unlike Tekken: contractions, which
+# stay with their word, and runs of digits.
+INKLING_TEXTS = TEKKEN_TEXTS[:3] + [
+    "It's DON'T we'll WE'LL 'tis o'clock's I'm'd they've'll l'été's",
+    "1 12 123 1234 1234567 3.14159 v2.10.3 ٣٤٥٦ x86_64 2026-12-30",
+    "<|begin_of_text|><|start|>user<|message|>What's 12345 + 1?<|eot|><|start|>assistant to=user<|message|>12346.<|eot|>",
+    "<|start|",
+]
+
+
+def inkling():
+    out = FIXTURES / "inkling2"
+    out.mkdir(parents=True, exist_ok=True)
+    tok = Tokenizer(models.BPE(ignore_merges=True))
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(Regex(INKLING_PATTERN), "isolated"),
+        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+    ])
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=460, special_tokens=INKLING_SPECIALS, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tok.train_from_iterator(CORPUS + INKLING_TEXTS * 2, trainer)
+    tok.save(str(out / "tokenizer.json"))
+    write_token_ids(out, tok, CORPUS + INKLING_TEXTS)
+
+
 GEMMA_SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<|channel>", "<channel|>", "<|turn>", "<turn|>"]
 # Text for a tokeniser that merges a message whole: code, long runs of spaces and
 # line breaks, `▁` itself, a byte token written out, and control characters.
@@ -898,6 +927,42 @@ def quant():
     (out / "expected.json").write_text(json.dumps(expected))
 
 
+def q4_k():
+    """Writes random `Q4_K` super-blocks, with the values `gguf` reads from them
+    and those left once each group's scale and minimum are rounded to `F16`."""
+    import gguf
+    import numpy as np
+
+    out = FIXTURES / "quant"
+    rng = np.random.default_rng(12)
+    count = 6
+    halves = np.stack([rng.uniform(1e-3, 2e-2, count), rng.uniform(1e-3, 2e-2, count)], 1).astype(np.float16)
+    codes = rng.integers(1, 64, (count, 2, 8), dtype=np.uint8)
+    codes[-1, 0], codes[-1, 1] = 1, 7  # one scale and minimum throughout, as published for Muse Glimmer
+    low, high = codes[:, :, :4], codes[:, :, 4:]
+    packed = np.concatenate([
+        low[:, 0] | (high[:, 0] >> 4) << 6, low[:, 1] | (high[:, 1] >> 4) << 6,
+        (high[:, 0] & 15) | (high[:, 1] & 15) << 4,
+    ], 1)
+    q = rng.integers(0, 16, (count, 8, 32), dtype=np.uint8)
+    q[:, :, 5], q[:, :, 20] = 0, 15
+    nibbles = (q[:, 0::2] | q[:, 1::2] << 4).reshape(count, 128)
+    blocks = np.concatenate([halves.view(np.uint8).reshape(count, 4), packed, nibbles], 1).reshape(2, -1)
+    kind = gguf.GGMLQuantizationType.Q4_K
+    values = gguf.quants.dequantize(blocks, kind)
+    scales, mins = (halves[:, [i]].astype(np.float32) * codes[:, i] for i in (0, 1))
+    assert np.allclose(values.reshape(count, 8, 32), scales[..., None] * q - mins[..., None], atol=1e-6)
+    scales, mins = (part.astype(np.float16).astype(np.float32)[..., None] for part in (scales, mins))
+    rounded = scales * q.astype(np.float32) - mins
+    writer = gguf.GGUFWriter(str(out / "q4_k.gguf"), "llama")
+    writer.add_tensor("q4_k", blocks, raw_dtype=kind)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    (out / "q4_k.json").write_text(json.dumps({"values": values.reshape(-1).tolist(), "rounded": rounded.reshape(-1).tolist()}))
+
+
 def rounding():
     import ml_dtypes
     import numpy as np
@@ -951,6 +1016,10 @@ if __name__ == "__main__":
         tiktoken_fixture()
     elif sys.argv[1:2] == ["tekken"]:
         tekken()
+    elif sys.argv[1:2] == ["inkling"]:
+        inkling()
+    elif sys.argv[1:2] == ["q4_k"]:
+        q4_k()
     elif sys.argv[1:2] == ["characters"]:
         characters()
     elif sys.argv[1:2] == ["tiny_gemma"]:

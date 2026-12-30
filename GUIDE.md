@@ -591,10 +591,10 @@ file.metadata["llama.attention.head_count_kv"].as_i   # => 3
 
 The file's metadata names its architecture and how its tokeniser splits text, and both must be ones tensomite implements; anything else raises, rather than load and answer wrongly:
 
-Metadata              |Accepted                                      
-----------------------|----------------------------------------------
-`general.architecture`|`llama`, `mistral3`, `qwen3`                  
-`tokenizer.ggml.pre`  |`gpt2`, `default`, `smollm`, `tekken`, `qwen2`
+Metadata              |Accepted                                                  
+----------------------|----------------------------------------------------------
+`general.architecture`|`llama`, `mistral3`, `qwen3`                              
+`tokenizer.ggml.pre`  |`gpt2`, `default`, `smollm`, `tekken`, `qwen2`, `inkling2`
 
 **Ministral 3** is a `mistral3` model with the `tekken` pre-tokeniser. `scripts/fetch_ministral_gguf.sh` downloads the 3B Instruct model at Q8_0 (3.7 GB). Its prompts begin with `<s>` and put the user's words between `[INST]` and `[/INST]`, which `Serve::Engine` does for a chat:
 
@@ -653,7 +653,7 @@ Without `whole:`, `cache.rewinds?(length)` says whether the cache can still go b
 
 It reaches 262,144 positions from an original 16,384 through YaRN, which slows the rotary pairs that turn slowest, and by scaling queries past the original context (`RotaryEmbedding::Yarn`). Give `new_cache` the capacity a chat needs, since by default it holds the whole context.
 
-**Quantised tensors.** `DType::Q8_0`, `Q4_0` and `Q4_1` are ggml's block formats. Each run of 32 values along a row is stored as small integers sharing one `F16` scale; `Q4_1` also has an `F16` minimum. That costs 8.5, 4.5 and 5 bits a value, against 32 for `F32`.
+**Quantised tensors.** `DType::Q8_0`, `Q4_0` and `Q4_1` are ggml's block formats. Each run of 32 values along a row is stored as small integers sharing one `F16` scale; `Q4_1` also has an `F16` minimum. That costs 8.5, 4.5 and 5 bits a value, against 32 for `F32`. A GGUF's `Q4_K` tensors load as `Q4_1`: they keep their 4-bit values, and their scales and minimums are rounded to `F16`.
 
 ```crystal
 w = Tensor.from(values, [576, 1536])   # rows of whole blocks of 32

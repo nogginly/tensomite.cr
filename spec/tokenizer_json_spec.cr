@@ -28,6 +28,15 @@ describe "BPE.from_json" do
     cases.each { |example| bpe.decode(bpe.encode(example.text)).should eq example.decoded }
   end
 
+  it "finds the longest of thousands of special tokens" do
+    ids = {} of String => Int32
+    256.times { |byte| ids[BPE::BYTE_TO_CHAR[byte].to_s] = byte }
+    specials = (0...4000).to_h { |i| {"<|reserved_special_token_#{i}", 1000 + i} }
+    many = BPE.new(ids.merge(specials), [] of {String, String}, specials)
+    many.encode("é<|reserved_special_token_3999<|reserved_special_token_12x<|reserved").should eq(
+      many.encode("é", special: false) + [4999, 1012] + many.encode("x<|reserved", special: false))
+  end
+
   it "finds special tokens, and encodes them as text when told to" do
     bpe.specials.keys.should eq ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
     start = bpe.specials["<|im_start|>"]
@@ -74,6 +83,18 @@ end
 
 describe "BPE.from_json with Tekken's pre-tokeniser" do
   dir = "#{__DIR__}/fixtures/tekken"
+  bpe = BPE.from_json("#{dir}/tokenizer.json")
+
+  it "encodes and decodes like Hugging Face's tokenizers" do
+    token_cases("#{dir}/expected.json").each do |example|
+      bpe.encode(example.text).should eq example.ids
+      bpe.decode(example.ids).should eq example.decoded
+    end
+  end
+end
+
+describe "BPE.from_json with Muse Glimmer's pre-tokeniser" do
+  dir = "#{__DIR__}/fixtures/inkling2"
   bpe = BPE.from_json("#{dir}/tokenizer.json")
 
   it "encodes and decodes like Hugging Face's tokenizers" do

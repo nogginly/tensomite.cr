@@ -62,8 +62,15 @@ module Tensomite
       %q((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+),
       Regex::Options::UCP)
 
+    # Muse Glimmer's pre-tokeniser: Tekken's words, each with the contraction that
+    # follows it, runs of up to three digits, then the rest as Tekken's.
+    INKLING2 = Regex.new(
+      %q([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+),
+      Regex::Options::UCP)
+
     # The split patterns of GGUF's pre-tokenisers, by llama.cpp's names.
-    GGUF_PATTERNS = {"gpt2" => PATTERN, "default" => PATTERN, "smollm" => PATTERN, "tekken" => TEKKEN, "qwen2" => QWEN2}
+    GGUF_PATTERNS = {"gpt2" => PATTERN, "default" => PATTERN, "smollm" => PATTERN, "tekken" => TEKKEN, "qwen2" => QWEN2,
+                     "inkling2" => INKLING2}
 
     # Maps each byte to a printable character, the identity for printable Latin-1
     # and code points from 256 up for the rest, so tokens never hold raw control
@@ -95,7 +102,8 @@ module Tensomite
     @symbol_bytes = {} of Int32 => UInt8
     @cache = {} of String => Array(Int32)
     @specials : Hash(String, Int32)
-    @special_pattern : Regex?
+    @special_sizes : Array(Int32)
+    @special_starts : Set(UInt8)
     @digits : Bool
     @prefix_space : Bool
     @nfc : Bool
@@ -153,8 +161,8 @@ module Tensomite
     # its control and user-defined tokens as special tokens. Its model is
     # `gemma4`, over characters, or `gpt2`, over bytes, with a pre-tokeniser
     # llama.cpp names `gpt2`, `default`, `smollm` (which splits every digit off),
-    # `tekken` or `qwen2` (which also normalises text to NFC, as Qwen's own
-    # tokeniser does). Raises `Error` for others.
+    # `tekken`, `inkling2` or `qwen2` (which also normalises text to NFC, as
+    # Qwen's own tokeniser does). Raises `Error` for others.
     def self.from_gguf(file : GGUF) : BPE
       meta = file.metadata
       model = meta["tokenizer.ggml.model"]?.try(&.as_s) || raise Error.new("#{file.path} holds no tokeniser")
@@ -239,9 +247,9 @@ module Tensomite
         id
       end
       @unlisted = unlisted.keys
-      unless @specials.empty?
-        @special_pattern = Regex.union(@specials.keys.sort_by! { |token| -token.size })
-      end
+      texts = @specials.keys.reject(&.empty?)
+      @special_sizes = texts.map(&.bytesize).uniq!.sort!.reverse!
+      @special_starts = Set(UInt8).new(texts.map(&.byte_at(0)))
     end
 
     # Returns the special tokens, by text.
@@ -257,17 +265,30 @@ module Tensomite
     # Returns the token ids of *text*. With *special* false, special tokens in
     # *text* are encoded as ordinary text, as untrusted input should be.
     def encode(text : String, special : Bool = true) : Array(Int32)
-      pattern = @special_pattern
-      return encode_text(text) unless special && pattern
+      return encode_text(text) if !special || @special_sizes.empty?
       ids = [] of Int32
-      start = 0
-      text.scan(pattern) do |match|
-        ids.concat(encode_text(text.byte_slice(start, match.byte_begin(0) - start))) if match.byte_begin(0) > start
-        ids << @specials[match[0]]
-        start = match.byte_end(0)
+      start = at = 0
+      while at < text.bytesize
+        unless token = special_at(text, at)
+          at += 1
+          next
+        end
+        ids.concat(encode_text(text.byte_slice(start, at - start))) if at > start
+        ids << @specials[token]
+        start = at += token.bytesize
       end
       ids.concat(encode_text(text.byte_slice(start))) if start < text.bytesize
       ids
+    end
+
+    # Returns the longest special token at byte *at* of *text*, or `nil`.
+    private def special_at(text : String, at : Int32) : String?
+      return unless @special_starts.includes?(text.byte_at(at))
+      @special_sizes.each do |size|
+        next if at + size > text.bytesize
+        token = text.byte_slice(at, size)
+        return token if @specials.has_key?(token)
+      end
     end
 
     # Pre-tokenises *text*, which holds no special tokens, and encodes each word.

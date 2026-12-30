@@ -91,6 +91,8 @@ module Tensomite
   # - `Q4_1`: `d` and a minimum `m` (both `F16`), then nibbles as in `Q4_0`;
   #   `x = q · d + m`.
   #
+  # `#q4_k_to_q4_1` turns ggml's `Q4_K` into `Q4_1`, which kernels run.
+  #
   # It also multiplies by them: `#matmul_reference`, the oracle, and `#matmul`,
   # which gives its bits faster, on `.threads` threads.
   module Quant
@@ -133,6 +135,53 @@ module Tensomite
         else             raise DTypeError.new("#{dtype} is not a block format")
         end
       end
+    end
+
+    # The values in one super-block of ggml's `Q4_K`, and its bytes.
+    Q4_K_VALUES = 256
+    Q4_K_BYTES  = 144
+
+    # Writes *source*, `Q4_K` super-blocks, into *target* as `Q4_1` blocks,
+    # eight to each. Every value keeps its 4 bits; its scale and minimum are
+    # rounded to `F16`.
+    #
+    # A super-block holds `d` and `dm` (both `F16`), 6-bit codes `s` and `t` for
+    # each group of 32 values, then 4 bits `q` per value: `x = q · (d · s) - dm · t`.
+    #
+    # 1. Unpacks the group's codes: 6 bits of the first eight bytes for groups 0
+    #    to 3; for 4 to 7, a nibble of the last four bytes and the 2 bits left
+    #    over in the first eight.
+    # 2. Writes `d · s` and `-dm · t`, each rounded once.
+    # 3. Repacks the values: `Q4_K` interleaves two groups in 32 bytes, one in
+    #    the low nibbles and one in the high, where `Q4_1` pairs value `j` with
+    #    `j + 16` of the same group.
+    def q4_k_to_q4_1(source : Memory, target : Memory) : Nil
+      count = source.size // Q4_K_BYTES
+      bytes = DType::Q4_1.block_bytes
+      unless source.size % Q4_K_BYTES == 0 && target.size == count * 8 * bytes
+        raise ArgumentError.new("#{source.size} bytes of Q4_K do not fill #{target.size} of Q4_1")
+      end
+      Quant.in_parallel(count.to_i32, source.size) do |first, stop|
+        (first...stop).each do |i|
+          from = source[i.to_i64 * Q4_K_BYTES, Q4_K_BYTES].bytes
+          to = target[i.to_i64 * 8 * bytes, 8 * bytes].bytes
+          d, dm = read_half(from, 0), read_half(from, 2)
+          8.times do |group|
+            block = to[group * bytes, bytes]
+            write_half(block, 0, d * q4_k_code(from, 4, group, 0))
+            write_half(block, 2, -(dm * q4_k_code(from, 8, group, 4)))
+            packed, shift = from[16 + group // 2 * 32, 32], group % 2 * 4
+            16.times { |j| block[4 + j] = (packed[j] >> shift & 0x0f) | (packed[j + 16] >> shift & 0x0f) << 4 }
+          end
+        end
+      end
+    end
+
+    # Returns the 6-bit code of *group* in the super-block *block*: *at* is where
+    # its kind's first four begin, and *shift* its nibble's place in the others.
+    private def q4_k_code(block : Bytes, at : Int32, group : Int32, shift : Int32) : Float32
+      code = group < 4 ? block[at + group] & 0x3f : (block[8 + group] >> shift & 0x0f) | (block[at + group - 4] >> 6) << 4
+      code.to_f32
     end
 
     # Writes `x · wᵀ` into *dst*, `[rows, n]`, for *x*, `rows` rows of *k*
