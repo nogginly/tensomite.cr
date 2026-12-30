@@ -340,6 +340,8 @@ Recorded in full, with their reasoning and measurements, in [`DECISIONS.md`](DEC
 - [FA](DECISIONS.md#decision-fa): `Q4_K` is read as `Q4_1` (decided).
 - [FB](DECISIONS.md#decision-fb): Muse Glimmer beside Gemma, from GGUF only (decided).
 - [FC](DECISIONS.md#decision-fc): Muse Glimmer's thoughts are shown as Qwen3's (decided).
+- [FD](DECISIONS.md#decision-fd): `Q4_K` gets kernels of its own (proposed).
+- [FE](DECISIONS.md#decision-fe): attention fuses 16 queries a head (decided).
 
 ## Risks
 
