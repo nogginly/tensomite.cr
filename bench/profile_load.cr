@@ -8,7 +8,7 @@ module ProfileBench
   PREFILLS =  4
 
   USAGE = "usage: PATH [HEADS] [--prefill N | --prompt N] [--quantize TYPE | --dtype BF16|F16]: a GPT-2 model.safetensors (with its heads, " \
-          "12 by default), or a Llama-family or Gemma 4 directory or GGUF file"
+          "12 by default), a Llama-family or Gemma 4 directory or GGUF file, or a Muse Glimmer GGUF file"
 
   # Returns the model path, GPT-2's heads, the prefill length, if any, and the
   # block format to quantise to, if any.
@@ -40,6 +40,7 @@ module ProfileBench
     case ProfileBench.family({{ path }})
     {% for family, load in {"gpt2"   => "GPT2.load(#{path}, #{heads}, #{device}, ProfileBench.dtype)",
                             "gemma4" => "Gemma.load(#{path}, #{device}, ProfileBench.dtype)",
+                            "muse"   => "MuseGlimmer.load(#{path}, #{device}, ProfileBench.dtype)",
                             "llama"  => "Llama.load(#{path}, #{device}, ProfileBench.dtype)"} %}
     when {{ family }}
       %model = Tensomite::{{ load.id }}
@@ -50,7 +51,7 @@ module ProfileBench
   end
 
   # Returns the family of the model at *path*, from its GGUF metadata or its
-  # directory's config.json: `gemma4`, `llama` for any other it names, or `gpt2`
+  # directory's config.json: `gemma4`, `muse`, `llama` for any other it names, or `gpt2`
   # when neither says.
   def self.family(path : String) : String
     config = File.join(path, "config.json")
@@ -60,7 +61,7 @@ module ProfileBench
              JSON.parse(File.read(config))["model_type"]?.try(&.as_s?)
            end
     return "gpt2" if name.nil? || name == "gpt2"
-    name.starts_with?("gemma4") ? "gemma4" : "llama"
+    {"gemma4", "muse"}.find { |family| name.starts_with?(family) } || "llama"
   end
 
   # Runs the workload on *model* and returns its wall seconds, calling *watch*

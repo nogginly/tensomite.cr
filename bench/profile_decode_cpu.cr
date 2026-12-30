@@ -1,5 +1,5 @@
 # Breaks down where a model's time goes on a host device, per decoded token:
-# GPT-2, a Llama-family model or Gemma 4, quantised or not.
+# GPT-2, a Llama-family model, Gemma 4 or Muse Glimmer, quantised or not.
 #
 #     crystal run --release bench/profile_decode_cpu.cr -- models/smollm2-1.7b-instruct --quantize Q4_0
 #     crystal run --release bench/profile_decode_cpu.cr -- models/smollm2-1.7b-instruct --quantize Q4_0 --device cpu

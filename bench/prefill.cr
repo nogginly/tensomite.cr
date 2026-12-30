@@ -1,6 +1,6 @@
 # Times a long prompt's prefill (`Generative#forward_last`) in pieces of several
 # sizes (`#prefill_rows`), with each one's peak of live memory beyond the model
-# and its cache, then 32 tokens decoded after it, on a Llama-family or Gemma 4
+# and its cache, then 32 tokens decoded after it, on a Llama-family, Gemma 4 or Muse Glimmer
 # GGUF file, or a Llama-family directory. `whole` has every layer's cache hold
 # every position, where a layer with a window otherwise holds only the latest:
 #
@@ -67,9 +67,8 @@ def bench(model, name : String, tokens : Int32, whole : Bool, device : Device) :
 end
 
 name = File.basename(path)
-gemma = path.ends_with?(".gguf") && GGUF.open(path).metadata["general.architecture"]?.try(&.as_s) == "gemma4"
-if gemma
-  bench(Gemma.load(path, device), name, tokens, whole, device)
-else
-  bench(Llama.load(path, device), name, tokens, whole, device)
+case path.ends_with?(".gguf") && GGUF.open(path).metadata["general.architecture"]?.try(&.as_s)
+when "gemma4"       then bench(Gemma.load(path, device), name, tokens, whole, device)
+when "muse-glimmer" then bench(MuseGlimmer.load(path, device), name, tokens, whole, device)
+else                     bench(Llama.load(path, device), name, tokens, whole, device)
 end
