@@ -636,7 +636,18 @@ It answers at once unless told to think, the reverse of Qwen3: leave out `thinki
 
 In 40 of its 48 layers each position sees only the latest 1,024, itself among them. So `new_cache` has those layers hold little more than their window: a cache of 8,192 positions takes 1.3 GB rather than 5.6, and one of 32,768 takes 2.1 rather than 22.5. The engine makes a cache of the prompt's length and `max_tokens`. A batch cache still holds every position in every layer, 0.7 MB each.
 
-**Going back in a cache.** `cache.rewind(length)` drops the positions from *length* on, so that a prompt which changes only near its end need not run again from the start. A layer with a window has lost its older positions, so for Gemma ask for `whole: true`, which holds them all, at the larger sizes above:
+**Muse Glimmer 1.5 30B** is another, `MuseGlimmer`, read from its GGUF file only. `scripts/fetch_muse_glimmer_gguf.sh` downloads it at Q4_K (15.7 GB), which takes 17.4 GB in memory as Q4_1. `Serve::Engine` does not load it yet:
+
+```crystal
+file = GGUF.open("models/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+model, bpe = MuseGlimmer.load(file, Metal.default), BPE.from_gguf(file)
+prompt = bpe.encode("<|begin_of_text|><|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant to=user<|message|>")
+bpe.decode(model.generate(prompt, 64, stop: [bpe.specials["<|eot|>"]]))
+```
+
+Three layers in four see only the latest 2,048 positions, and a cache of 8,192 takes 0.4 GB. Always give `new_cache` a capacity: the context is 1,048,576 positions, and by default the cache holds them all.
+
+**Going back in a cache.** `cache.rewind(length)` drops the positions from *length* on, so that a prompt which changes only near its end need not run again from the start. A layer with a window has lost its older positions, so for Gemma and Muse Glimmer ask for `whole: true`, which holds them all, at the larger sizes above:
 
 ```crystal
 cache = model.new_cache(8192, whole: true)

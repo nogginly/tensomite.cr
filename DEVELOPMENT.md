@@ -121,20 +121,23 @@ models/, data/              downloaded weights and datasets (git-ignored)
 
 Model specs compare tensomite against Hugging Face `transformers` and PyTorch on the same files. The fixtures are generated once by `scripts/make_fixtures.py` and committed, so specs and CI need no Python.
 
-Fixture          |Contents                                                                                                                                                         |Needs                                                   
------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------
-`tiny_gpt2/`     |a small trained byte-level BPE vocabulary, a random 2-layer GPT-2 (160 KB), and `expected.json`                                                                  |PyPI packages only                                      
-`gpt2/`          |`expected.json` only; the weights are downloaded, not committed                                                                                                  |GPT-2 small from Hugging Face                           
-`tiktoken/`      |a small tiktoken BPE with the GPT-4-style split pattern, converted to `tokenizer.json`, and the ids tiktoken gives                                               |`tiktoken` and `tokenizers`                             
-`tekken/`        |a small BPE with Mistral's Tekken pre-tokeniser, and the ids Hugging Face's `tokenizers` gives                                                                   |`tokenizers`, 0.23 or earlier                           
-`characters/`    |a small BPE over characters with byte fallback, its merges ranked out of order as Gemma's are, and the ids `tokenizers` gives                                    |`tokenizers`                                            
-`tiny_gemma/`    |a random 4-layer Gemma 4 with a window of 8 positions, as safetensors and GGUF, and its logits past the window                                                   |`torch`, `transformers`, `gguf` and `tokenizers`        
-`gemma4/`        |the ids Gemma 4's own tokeniser gives, its chat template (Apache 2.0) and chats as it renders them, and the 12B model's greedy continuation of one               |its `tokenizer.json` and template, and its files (24 GB)
-`tiny_ministral/`|a random 2-layer Ministral 3 whose prompt passes its original context of 16 twice, its logits, and YaRN's frequencies and query scales for the 3B model          |`torch` and `transformers`                              
-`ministral/`     |the ids Ministral 3's own tokeniser gives, and `chats.json`: its two published chat templates (Apache 2.0) and chats as they render them                         |its `tokenizer.json` and templates, and `transformers`  
-`tiny_qwen3/`    |a random 2-layer Qwen3 in three shards and as GGUF, its logits, and a small BPE with Qwen's pre-tokeniser and NFC, with the ids Hugging Face's `tokenizers` gives|`torch`, `transformers`, `gguf` and `tokenizers`        
-`qwen3/`         |the ids Qwen3's own tokeniser gives, its chat template (Apache 2.0) and chats as it renders them, and the 4B model's greedy continuation of one                  |Qwen3-4B's files (8 GB), `torch` and `transformers`     
-`sampling/`      |the tokens `transformers` leaves to draw from after a temperature, top-k, top-p and min-p                                                                        |`torch` and `transformers`                              
+Fixture             |Contents                                                                                                                                                         |Needs                                                   
+--------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------
+`tiny_gpt2/`        |a small trained byte-level BPE vocabulary, a random 2-layer GPT-2 (160 KB), and `expected.json`                                                                  |PyPI packages only                                      
+`gpt2/`             |`expected.json` only; the weights are downloaded, not committed                                                                                                  |GPT-2 small from Hugging Face                           
+`tiktoken/`         |a small tiktoken BPE with the GPT-4-style split pattern, converted to `tokenizer.json`, and the ids tiktoken gives                                               |`tiktoken` and `tokenizers`                             
+`tekken/`           |a small BPE with Mistral's Tekken pre-tokeniser, and the ids Hugging Face's `tokenizers` gives                                                                   |`tokenizers`, 0.23 or earlier                           
+`characters/`       |a small BPE over characters with byte fallback, its merges ranked out of order as Gemma's are, and the ids `tokenizers` gives                                    |`tokenizers`                                            
+`tiny_gemma/`       |a random 4-layer Gemma 4 with a window of 8 positions, as safetensors and GGUF, and its logits past the window                                                   |`torch`, `transformers`, `gguf` and `tokenizers`        
+`gemma4/`           |the ids Gemma 4's own tokeniser gives, its chat template (Apache 2.0) and chats as it renders them, and the 12B model's greedy continuation of one               |its `tokenizer.json` and template, and its files (24 GB)
+`inkling2/`         |a small BPE with Muse Glimmer's pre-tokeniser, and the ids `tokenizers` gives                                                                                    |`tokenizers`                                            
+`tiny_muse_glimmer/`|a random 4-layer Muse Glimmer with a window of 8 positions, as GGUF, and its logits past the window                                                              |`torch`, `transformers`, `gguf` and `tokenizers`        
+`muse_glimmer/`     |the 30B model's greedy continuation of one chat, in `F32` from its `Q4_K` weights                                                                                |its GGUF file (15.7 GB) and `tokenizer.json`            
+`tiny_ministral/`   |a random 2-layer Ministral 3 whose prompt passes its original context of 16 twice, its logits, and YaRN's frequencies and query scales for the 3B model          |`torch` and `transformers`                              
+`ministral/`        |the ids Ministral 3's own tokeniser gives, and `chats.json`: its two published chat templates (Apache 2.0) and chats as they render them                         |its `tokenizer.json` and templates, and `transformers`  
+`tiny_qwen3/`       |a random 2-layer Qwen3 in three shards and as GGUF, its logits, and a small BPE with Qwen's pre-tokeniser and NFC, with the ids Hugging Face's `tokenizers` gives|`torch`, `transformers`, `gguf` and `tokenizers`        
+`qwen3/`            |the ids Qwen3's own tokeniser gives, its chat template (Apache 2.0) and chats as it renders them, and the 4B model's greedy continuation of one                  |Qwen3-4B's files (8 GB), `torch` and `transformers`     
+`sampling/`         |the tokens `transformers` leaves to draw from after a temperature, top-k, top-p and min-p                                                                        |`torch` and `transformers`                              
 
 `expected.json` holds a Unicode tokeniser corpus and its ids, a prompt and its ids, reference logits, and the greedy continuation. The tiny tokeniser's ids are checked against both Hugging Face's Rust tokeniser and transformers' Python port of GPT-2's original one before they are written.
 
@@ -175,6 +178,13 @@ scripts/fetch_gemma4_gguf.sh
 TENSOMITE_GEMMA4_GGUF=models/gemma-4-12b-it-gguf/gemma-4-12B-it-Q4_0.gguf crystal spec --release spec/gemma_spec.cr spec/chat_template_spec.cr
 mkdir -p models/gemma-4-12b-it && curl -fL -o models/gemma-4-12b-it/tokenizer.json https://huggingface.co/google/gemma-4-12B-it/resolve/main/tokenizer.json
 TENSOMITE_GEMMA4_DIR=models/gemma-4-12b-it crystal spec --release spec/tokenizer_json_spec.cr
+```
+
+Muse Glimmer's spec runs the 30B model from its GGUF file (15.7 GB) against `transformers`' greedy tokens. It needs about 20 GB of memory:
+
+```sh
+scripts/fetch_muse_glimmer_gguf.sh
+TENSOMITE_MUSE_GGUF=models/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf crystal spec --release spec/muse_glimmer_spec.cr
 ```
 
 Benchmarks of model speed depend only on shapes, so `bench/gpt2.cr` can run on any weights with GPT-2 small's shapes, such as a randomly initialised `GPT2LMHeadModel(GPT2Config())` saved with `save_pretrained`.

@@ -1,5 +1,5 @@
 # Breaks down where a model's time goes on CUDA, per decoded token or per
-# prefill: GPT-2, a Llama-family model or Gemma 4, quantised or not.
+# prefill: GPT-2, a Llama-family model, Gemma 4 or Muse Glimmer, quantised or not.
 #
 #     crystal run --release -Dcuda bench/profile_decode_cuda.cr -- path/to/gpt2/model.safetensors [heads] [--prefill N]
 #     crystal run --release -Dcuda bench/profile_decode_cuda.cr -- models/smollm2-135m-instruct-gguf/SmolLM2-135M-Instruct-Q4_0.gguf

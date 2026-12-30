@@ -22,6 +22,7 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
    `scripts/fetch_ministral_gguf.sh`            |Ministral 3 3B Instruct as GGUF at Q8_0 (3.7 GB)
    `scripts/fetch_qwen3_gguf.sh`                |Qwen3 4B as GGUF at Q8_0 (4.3 GB)
    `scripts/fetch_gemma4_gguf.sh`               |Gemma 4 12B as GGUF at Q4_0 (7.2 GB), for `Gemma.load`
+   `scripts/fetch_muse_glimmer_gguf.sh`         |Muse Glimmer 1.5 30B as GGUF at Q4_K (15.7 GB), for `MuseGlimmer.load`; `Serve::Engine` does not load it yet
 
 3. **Load the model and its tokeniser.**
 

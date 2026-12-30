@@ -85,6 +85,8 @@ Type            |File                      |Role
 `GPT2`          |`models/gpt2.cr`          |The GPT-2 decoder with a KV cache.                                                                                                                                                     
 `Llama`         |`models/llama.cr`         |Llama-family decoders, Ministral 3 and Qwen3 among them (RoPE, RMSNorm, SwiGLU, grouped-query attention), from safetensors or GGUF.                                                    
 `Gemma`         |`models/gemma.cr`         |Gemma 4's text decoder: windowed and global layers, each kind with its own heads and rotary embeddings.                                                                                
+`MuseGlimmer`   |`models/muse_glimmer.cr`  |Muse Glimmer's text decoder, from GGUF: gated attention, and global layers without rotary embeddings.                                                                                  
+`Windowed`      |`models/windowed.cr`      |What `Gemma` and `MuseGlimmer` share: passes over windowed and global layers, with their masks and caches.                                                                             
 
 ```mermaid
 classDiagram

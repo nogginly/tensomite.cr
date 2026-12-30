@@ -910,3 +910,14 @@ A GGUF's `Q4_K` tensors become `Q4_1` as they load, rather than a block format w
 - **What it costs.** 5 bits a value instead of 4.5, so 11% more memory to hold and to read for each token. Kernels for `Q4_K` could win that back; whether they are worth it waits for the model's profile on both GPUs.
 - **Who else does it.** [llama.cpp](https://github.com/ggml-org/llama.cpp)'s OpenVINO backend loads `Q4_K` as 4-bit values with an `F16` scale and minimum for each 32. Its CPU, CUDA and Metal backends run it as it is.
 - **What it opens.** Any tensor in `Q4_K` loads. The common `Q4_K_M` files also hold `Q6_K`, which tensomite does not read.
+
+<a id="decision-fb"></a>
+## FB: Muse Glimmer beside Gemma, from GGUF only
+
+`MuseGlimmer` is a class of its own (decided). What it shares with `Gemma`, layers that see a window beside layers that see everything, moved to a module of both, `Windowed`: the masks, the caches, and the passes over one sequence and over many. What is its own is small: attention's gate, norms of queries and keys without weights, no rotary embeddings in the global layers, normalised embeddings, and scaled logits.
+
+- **GGUF only.** Hugging Face's directory holds the same model in `BF16`, 61 GB, and chatting needs only the 15.7 GB file.
+- **The queries' scale joins the scores'.** The model multiplies normalised queries by 3.87 and the scores by 1/√128. Rotation does not care about the first, so one factor does both, with no op of its own.
+- **Its file reorders query and key rows,** as Llama's do, for llama.cpp's rotary embeddings. The first version of the loader missed that, and the tiny reference model did not show it, because its file had been written without the reordering. Running the published file's first four layers here and in `transformers` did: logits that should differ by about 1% differed by 34%.
+
+With that fixed, all 52 layers of the published weights, run one at a time on the CPU, choose the same 24 tokens as `transformers`, by margins within about 0.1 of its own.

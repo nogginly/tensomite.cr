@@ -621,33 +621,45 @@ module Tensomite
   # values are the keys' projection, before its norm, and there is no `v_proj`.
   # Gemma 4 uses all three.
   #
+  # Without *qk_norm_weights*, the queries' and keys' norms have no weights. With
+  # *gated*, the heads' joined outputs are multiplied, before `o_proj`, by the
+  # sigmoid of another projection of the input, `gate_proj`. Muse Glimmer uses both.
+  #
   # Its parts are named as in Hugging Face's Llama (`q_proj`, `k_proj`,
-  # `v_proj`, `o_proj`) and Qwen3 (`q_norm`, `k_norm`). The keys and values held in a
-  # `CausalSelfAttention::Cache` have *kv_heads* heads.
+  # `v_proj`, `o_proj`), Qwen3 (`q_norm`, `k_norm`) and Muse Glimmer
+  # (`gate_proj`). The keys and values held in a `CausalSelfAttention::Cache` have
+  # *kv_heads* heads.
   class GroupedQueryAttention < Module
     getter heads : Int32
     getter kv_heads : Int32
     getter q_proj : Linear
     getter k_proj : Linear
     @v_proj : Linear?
+    getter gate_proj : Linear?
     getter o_proj : Linear
     getter q_norm : RMSNorm?
     getter k_norm : RMSNorm?
+    @head_width : Int32
+    @qk_eps : Float64?
     @v_norm_eps : Float64?
     @scale : Float64
-    @qkv : Tensor? = nil
+    @joined : Tensor? = nil
 
     def initialize(width : Int32, @heads : Int32, @kv_heads : Int32, head_width : Int32 = width // heads,
                    bias : Bool = false, init : Init = Init.normal(0.02),
                    rng : Random = Tensomite.rng, device : Device = CPU.default, qk_norm_eps : Float64? = nil,
-                   @v_norm_eps : Float64? = nil, scale : Float64? = nil, shared_values : Bool = false)
+                   @v_norm_eps : Float64? = nil, scale : Float64? = nil, shared_values : Bool = false,
+                   qk_norm_weights : Bool = true, gated : Bool = false)
+      @head_width = head_width
       @scale = scale || 1 / Math.sqrt(head_width)
       raise ShapeError.new("#{heads} query heads do not group into #{kv_heads} key and value heads") unless kv_heads > 0 && heads % kv_heads == 0
       @q_proj = Linear.new(width, heads * head_width, bias: bias, init: init, rng: rng, device: device)
       @k_proj = Linear.new(width, kv_heads * head_width, bias: bias, init: init, rng: rng, device: device)
       @v_proj = Linear.new(width, kv_heads * head_width, bias: bias, init: init, rng: rng, device: device) unless shared_values
+      @gate_proj = Linear.new(width, heads * head_width, bias: false, init: init, rng: rng, device: device) if gated
       @o_proj = Linear.new(heads * head_width, width, bias: bias, init: init, rng: rng, device: device)
-      if qk_norm_eps
+      @qk_eps = qk_norm_eps unless qk_norm_weights
+      if qk_norm_eps && qk_norm_weights
         @q_norm = RMSNorm.new(head_width, qk_norm_eps, device: device)
         @k_norm = RMSNorm.new(head_width, qk_norm_eps, device: device)
       end
@@ -660,8 +672,8 @@ module Tensomite
 
     # Returns the attention of *x*, `[batch * length, width]`, under *mask*,
     # `[length, positions]`, or a band (see `CausalSelfAttention#forward`),
-    # with *rope* rotating queries and keys from the first position not yet in
-    # *cache*.
+    # with *rope*, if any, rotating queries and keys from the first position not
+    # yet in *cache*.
     #
     # 1. Projects *x* to queries `[batch, heads, length, head width]`, and keys
     #    and values `[batch, kv_heads, length, head width]`, and normalises
@@ -674,11 +686,11 @@ module Tensomite
     #    against their shared keys, with *mask* repeated for each head, or the
     #    band placing each head's rows at the same positions.
     # 5. Normalises the scores with softmax and averages the values, as one
-    #    op on a GPU while decoding (see `Tensor.attention`), and projects the
-    #    heads' joined outputs back to the width.
-    def forward(x : Tensor, mask : Tensor | AttentionBand, rope : RotaryEmbedding, cache : CausalSelfAttention::Cache? = nil) : Tensor
-      q, k, v = project(x)
-      o_proj.call(attend(q, k, v, mask.is_a?(Tensor) ? mask.shape[0] : mask.length, mask, rope, cache))
+    #    op on a GPU while decoding (see `Tensor.attention`), gates the heads'
+    #    joined outputs if it has a gate, and projects them back to the width.
+    def forward(x : Tensor, mask : Tensor | AttentionBand, rope : RotaryEmbedding?, cache : CausalSelfAttention::Cache? = nil) : Tensor
+      q, k, v, gate = project(x)
+      output(attend(q, k, v, mask.is_a?(Tensor) ? mask.shape[0] : mask.length, mask, rope, cache), gate)
     end
 
     # Returns the attention of *x*, `[total, width]`, the new positions of
@@ -688,39 +700,46 @@ module Tensomite
     #
     # *angles* are each packed position's rotation (see
     # `RotaryEmbedding#angles`), so that queries and keys are rotated in one op
-    # each for every segment.
-    def forward(x : Tensor, pack : CausalSelfAttention::Pack, rope : RotaryEmbedding, angles : RotaryEmbedding::Angles,
+    # each for every segment. Both are nil for a layer that rotates nothing.
+    def forward(x : Tensor, pack : CausalSelfAttention::Pack, rope : RotaryEmbedding?, angles : RotaryEmbedding::Angles?,
                 cache : CausalSelfAttention::SharedCache) : Tensor
-      q, k, v = project(x)
-      total, head_width = x.shape[0], rope.width
-      q = rope.scale_queries(rope.call(q.reshape([total, heads, head_width]), angles), angles).reshape([total, heads * head_width])
-      keys, values = cache.append(rope.call(k.reshape([total, kv_heads, head_width]), angles),
-        v.reshape([total, kv_heads, head_width]), pack.slots)
+      q, k, v, gate = project(x)
+      total, head_width = x.shape[0], @head_width
+      q, k = q.reshape([total, heads, head_width]), k.reshape([total, kv_heads, head_width])
+      q, k = rope.scale_queries(rope.call(q, angles), angles), rope.call(k, angles) if rope && angles
+      keys, values = cache.append(k, v.reshape([total, kv_heads, head_width]), pack.slots)
       if !pack.table.empty? && Tensor.ragged_attention?(x.device, pack.table, head_width)
-        attended = Tensor.ragged_attention(q.reshape([total, heads, head_width]), keys, values, pack.table, scale: @scale)
-        return o_proj.call(attended.reshape([total, heads * head_width]))
+        attended = Tensor.ragged_attention(q, keys, values, pack.table, scale: @scale)
+        return output(attended.reshape([total, heads * head_width]), gate)
       end
+      q, k = q.reshape([total, heads * head_width]), k.reshape([total, kv_heads * head_width])
       parts = pack.segments.map do |segment|
         rows = {segment.start, segment.start + segment.count}
-        attend(q.slice(0, *rows), k.slice(0, *rows), v.slice(0, *rows), segment.count, segment.mask, rope, nil,
-          rotated: true, held: {segment.held(keys), segment.held(values)})
+        attend(q.slice(0, *rows), k.slice(0, *rows), v.slice(0, *rows), segment.count, segment.mask, nil, nil,
+          held: {segment.held(keys), segment.held(values)})
       end
-      o_proj.call(parts.size == 1 ? parts.first : Tensor.cat(parts, 0))
+      output(parts.size == 1 ? parts.first : Tensor.cat(parts, 0), gate)
+    end
+
+    # Returns the heads' joined attention, multiplied by the sigmoid of *gate* if
+    # there is one, projected back to the width.
+    private def output(attended : Tensor, gate : Tensor?) : Tensor
+      o_proj.call(gate ? attended * gate.sigmoid : attended)
     end
 
     # Returns the heads' joined attention, `[batch * length, heads * head
     # width]`, of projected queries, keys and values, steps 2 to 5 of `#forward`.
-    # With *rotated*, the queries and keys are rotated already; with *held*,
-    # the keys and values to attend to, the new ones among them.
-    private def attend(q : Tensor, k : Tensor, v : Tensor, length : Int32, mask : Tensor | AttentionBand, rope : RotaryEmbedding,
-                       cache : CausalSelfAttention::Cache?, rotated : Bool = false, held : {Tensor, Tensor}? = nil) : Tensor
+    # Without *rope*, the queries and keys are used as they are; *held* are the
+    # keys and values to attend to, the new ones among them, if not *k* and *v*.
+    private def attend(q : Tensor, k : Tensor, v : Tensor, length : Int32, mask : Tensor | AttentionBand, rope : RotaryEmbedding?,
+                       cache : CausalSelfAttention::Cache?, held : {Tensor, Tensor}? = nil) : Tensor
       rows = q.shape[0]
-      batch, head_width, group = rows // length, rope.width, heads // kv_heads
+      batch, head_width, group = rows // length, @head_width, heads // kv_heads
       start = cache ? cache.length : 0
       q = split(q, batch, length, heads, head_width)
       k = split(k, batch, length, kv_heads, head_width)
       v = split(v, batch, length, kv_heads, head_width)
-      q, k = rope.scale_queries(rope.call(q, start), start), rope.call(k, start) unless rotated
+      q, k = rope.scale_queries(rope.call(q, start), start), rope.call(k, start) if rope
       k, v = held if held
       k, v = cache.append(k, v) if cache
       grouped = q.reshape([batch, kv_heads, group * length, head_width])
@@ -734,24 +753,25 @@ module Tensomite
       attended.permute([0, 2, 1, 3]).reshape([rows, heads * head_width])
     end
 
-    # Joins the query, key and value projections into one product (see
-    # `Linear.merge`), which `#forward` uses while they hold their shares of it.
+    # Joins the projections of the input into one product (see `Linear.merge`),
+    # which `#forward` uses while they hold their shares of it.
     # Returns true when they could be joined.
     def merge : Bool
-      !(@qkv = Linear.merge(projections)).nil?
+      !(@joined = Linear.merge(projections)).nil?
     end
 
     # Returns the projections of the input, each once.
     private def projections : Array(Linear)
-      [q_proj, k_proj, @v_proj].compact
+      [q_proj, k_proj, @v_proj, gate_proj].compact
     end
 
-    # Returns the queries, keys and values of *x*: from one product of the
-    # joined projections while `#merge`'s join holds, else from one each; they
-    # are normalised head by head when there are norms.
-    private def project(x : Tensor) : {Tensor, Tensor, Tensor}
+    # Returns the queries, keys and values of *x*, and its gate if there is one:
+    # from one product of the joined projections while `#merge`'s join holds,
+    # else from one each. The first three are normalised head by head when there
+    # are norms.
+    private def project(x : Tensor) : {Tensor, Tensor, Tensor, Tensor?}
       parts = projections
-      if (joined = @qkv) && Linear.merged?(parts, joined)
+      if (joined = @joined) && Linear.merged?(parts, joined)
         all = Linear.apply(x, joined)
         sizes = parts.map { |part| part.weight.value.dtype.block? ? part.weight.value.shape[0] : part.weight.value.shape[1] }
         stops = sizes.accumulate
@@ -759,11 +779,15 @@ module Tensomite
       else
         outputs = parts.map(&.call(x))
       end
-      q, k, v = outputs[0], outputs[1], outputs[2]? || outputs[1]
+      q, k, v = outputs[0], outputs[1], @v_proj ? outputs[2] : outputs[1]
+      gate = outputs.last if gate_proj
       q_norm.try { |norm| q = by_head(q, heads) { |rows| norm.call(rows) } }
       k_norm.try { |norm| k = by_head(k, kv_heads) { |rows| norm.call(rows) } }
+      @qk_eps.try do |eps|
+        q, k = by_head(q, heads, &.rmsnorm(eps)), by_head(k, kv_heads, &.rmsnorm(eps))
+      end
       @v_norm_eps.try { |eps| v = by_head(v, kv_heads, &.rmsnorm(eps)) }
-      {q, k, v}
+      {q, k, v, gate}
     end
 
     # Returns *x*, `[rows, count * head width]`, after the block has run on it as

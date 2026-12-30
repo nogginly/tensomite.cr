@@ -402,6 +402,40 @@ def tiny_gemma():
     write_gguf(out, tokenizer_json, "gemma4", "", {"": "F32"})
 
 
+def tiny_muse_glimmer():
+    import tempfile
+    import torch
+    from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+
+    out = FIXTURES / "tiny_muse_glimmer"
+    out.mkdir(parents=True, exist_ok=True)
+    tokenizer_json = FIXTURES / "inkling2" / "tokenizer.json"
+    tok = Tokenizer.from_file(str(tokenizer_json))
+    torch.manual_seed(3)
+    config = MuseGlimmerConfig(
+        text_config=dict(
+            vocab_size=tok.get_vocab_size(), hidden_size=32, intermediate_size=64, num_hidden_layers=4,
+            num_attention_heads=4, num_key_value_heads=1, head_dim=16, sliding_window=8, max_position_embeddings=128,
+            rope_parameters={"rope_type": "default", "rope_theta": 10_000.0}, final_logit_softcapping=4.0,
+            output_multiplier=0.5, initializer_range=0.1, bos_token_id=0, eos_token_id=1,
+        ),
+        vision_config=dict(hidden_size=16, intermediate_size=16, num_hidden_layers=1, num_attention_heads=2, pos_emb_height=2, pos_emb_width=2),
+        out_hidden_size=64, projector_hidden_size=16,
+    )
+    model = MuseGlimmerForConditionalGeneration(config).eval()
+    with torch.no_grad():
+        for name, param in model.model.language_model.named_parameters():
+            if "layernorm" in name:
+                param.uniform_(-0.5, 0.5)
+            elif name == "norm.weight":
+                param.uniform_(0.5, 1.5)
+    write_llama_logits(out, tok, model, INKLING_TEXTS[5], lambda count: list(range(count)), 24, 1)
+    with tempfile.TemporaryDirectory() as saved:
+        model.save_pretrained(saved, safe_serialization=True)
+        write_gguf(pathlib.Path(saved), tokenizer_json, "muse-glimmer", "inkling2", {"": "F32"})
+        (out / "model.gguf").write_bytes((pathlib.Path(saved) / "model.gguf").read_bytes())
+
+
 def gemma4(directory: str):
     tok = Tokenizer.from_file(str(pathlib.Path(directory) / "tokenizer.json"))
     out = FIXTURES / "gemma4"
@@ -473,6 +507,83 @@ def gemma4_greedy(directory: str, guess: str = "", count: int = 24):
             print(len(greedy), greedy[-1], flush=True)
     expected = {"prompt": GEMMA_PROMPT, "prompt_ids": prompt, "greedy": greedy, "gaps": gaps}
     (FIXTURES / "gemma4" / "greedy.json").write_text(json.dumps(expected, ensure_ascii=False))
+
+
+MUSE_PROMPT = (
+    "<|begin_of_text|><|start|>user<|message|>What is the capital of France, and what is it known for?<|eot|>"
+    "<|start|>assistant to=user<|message|>"
+)
+
+
+def muse_glimmer_greedy(path: str, tokenizer_json: str, guess: str = "", count: int = 24):
+    """Records the tokens `transformers` chooses from the published `Q4_K` weights,
+    in `F32`, a layer at a time, since they do not fit in memory. *guess* is the
+    start of the answer, if known: each pass over the layers then settles as many
+    tokens as it guesses right, and one more."""
+    import gguf
+    import numpy as np
+    import torch
+    from transformers import MuseGlimmerTextConfig
+    from transformers.models.muse_glimmer import modeling_muse_glimmer as muse
+
+    tensors = {tensor.name: tensor for tensor in gguf.GGUFReader(path).tensors}
+
+    def weight(name, rows=slice(None)):
+        tensor = tensors[name]
+        return torch.from_numpy(np.ascontiguousarray(gguf.quants.dequantize(tensor.data[rows], tensor.tensor_type)))
+
+    config = MuseGlimmerTextConfig(rope_parameters={"rope_type": "default", "rope_theta": 500_000.0})
+    config._attn_implementation = "eager"
+    names = {
+        "input_layernorm": "attn_norm", "post_attention_layernorm": "post_attention_norm",
+        "pre_feedforward_layernorm": "ffn_norm", "post_feedforward_layernorm": "post_ffw_norm",
+        "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k", "self_attn.v_proj": "attn_v",
+        "self_attn.gate_proj": "attn_gate", "self_attn.o_proj": "attn_output",
+        "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up", "mlp.down_proj": "ffn_down",
+    }
+    tok = Tokenizer.from_file(tokenizer_json)
+    prompt = tok.encode(MUSE_PROMPT, add_special_tokens=False).ids
+    rope = muse.MuseGlimmerTextRotaryEmbedding(config)
+    unit = muse.MuseGlimmerRMSNorm(eps=config.rms_norm_eps, with_scale=False)
+
+    def logits(ids):
+        assert len(ids) <= config.sliding_window
+        x = unit(weight("token_embd.weight", ids))[None]
+        positions = torch.arange(len(ids))[None]
+        mask = torch.full((len(ids), len(ids)), torch.finfo(x.dtype).min).triu(1)[None, None]
+        for index in range(config.num_hidden_layers):
+            with torch.device("meta"):
+                layer = muse.MuseGlimmerTextDecoderLayer(config, index).eval()
+            state = {}
+            for name in layer.state_dict():
+                value = weight(f"blk.{index}.{names[name.removesuffix('.weight')]}.weight")
+                if name in ("self_attn.q_proj.weight", "self_attn.k_proj.weight"):
+                    value = value.reshape(-1, config.head_dim // 2, 2, config.hidden_size).transpose(1, 2).reshape(value.shape)
+                state[name] = value - 1 if "layernorm" in name else value
+            layer.load_state_dict(state, assign=True)
+            x = layer(x, attention_mask=mask, position_embeddings=rope(x, positions) if config.layer_rope_theta[index] else None)
+            print(end=".", flush=True)
+        x = unit(x[0, len(prompt) - 1:]) * weight("output_norm.weight")
+        parts = [x @ weight("output.weight", slice(first, first + 32768)).T for first in range(0, config.vocab_size, 32768)]
+        cap = config.final_logit_softcapping
+        return torch.tanh(torch.cat(parts, 1) * config.output_multiplier / cap) * cap
+
+    guessed = tok.encode(guess, add_special_tokens=False).ids[:count]
+    greedy, gaps = [], []
+    with torch.no_grad():
+        while len(greedy) < count:
+            tail = greedy + guessed[len(greedy):]
+            for row in logits(prompt + tail)[len(greedy):]:
+                best = row.topk(2)
+                greedy.append(best.indices[0].item())
+                gaps.append(round((best.values[0] - best.values[1]).item(), 4))
+                if len(greedy) == count or len(greedy) > len(tail) or greedy[-1] != tail[len(greedy) - 1]:
+                    break
+            print(len(greedy), repr(tok.decode(greedy, skip_special_tokens=False)), flush=True)
+    out = FIXTURES / "muse_glimmer"
+    out.mkdir(parents=True, exist_ok=True)
+    expected = {"prompt": MUSE_PROMPT, "prompt_ids": prompt, "greedy": greedy, "gaps": gaps}
+    (out / "greedy.json").write_text(json.dumps(expected, ensure_ascii=False))
 
 
 def ministral(directory: str):
@@ -800,6 +911,9 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
     weights = {}
     for shard in sorted(source.glob("model*.safetensors")):
         weights.update(load_file(str(shard)))
+    if arch == "muse-glimmer":
+        config = config["text_config"]
+        weights = {name.replace("model.language_model.", "model."): tensor for name, tensor in weights.items() if "vision" not in name}
     tok = json.loads(tokenizer_json.read_text())
     vocab = sorted(tok["model"]["vocab"].items(), key=lambda item: item[1])
     added = {token["id"] for token in tok["added_tokens"]}
@@ -809,10 +923,10 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
         "self_attn.o_proj": "attn_output", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
         "mlp.down_proj": "ffn_down", "self_attn.q_norm": "attn_q_norm", "self_attn.k_norm": "attn_k_norm",
     }
-    if arch == "gemma4":
+    if arch in ("gemma4", "muse-glimmer"):
         names.update({
             "post_attention_layernorm": "post_attention_norm", "pre_feedforward_layernorm": "ffn_norm",
-            "post_feedforward_layernorm": "post_ffw_norm",
+            "post_feedforward_layernorm": "post_ffw_norm", "self_attn.gate_proj": "attn_gate",
         })
     for suffix, kind in kinds.items():
         writer = gguf.GGUFWriter(str(source / f"model{suffix}.gguf"), arch)
@@ -827,6 +941,8 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
         else:
             writer.add_head_count_kv(config["num_key_value_heads"])
             writer.add_rope_freq_base(config["rope_parameters"]["rope_theta"])
+        if arch == "muse-glimmer":
+            write_muse_glimmer_layers(writer, config)
         writer.add_layer_norm_rms_eps(config["rms_norm_eps"])
         writer.add_vocab_size(config["vocab_size"])
         if arch == "llama":
@@ -849,13 +965,15 @@ def write_gguf(source: pathlib.Path, tokenizer_json: pathlib.Path, arch: str, pr
                 _, _, layer, rest = name.split(".", 3)
                 part, last = rest.rsplit(".", 1) if "." in rest else (rest, "")
                 key = f"blk.{layer}." + ("layer_output_scale.weight" if part == "layer_scalar" else f"{names[part]}.{last}")
-                if arch == "llama" and part == "self_attn.q_proj":
+                if arch in ("llama", "muse-glimmer") and part == "self_attn.q_proj":
                     tensor = gguf_permute(tensor, config["num_attention_heads"])
-                elif arch == "llama" and part == "self_attn.k_proj":
+                elif arch in ("llama", "muse-glimmer") and part == "self_attn.k_proj":
                     tensor = gguf_permute(tensor, config["num_key_value_heads"])
             else:
                 key = {"model.embed_tokens.weight": "token_embd.weight", "model.norm.weight": "output_norm.weight",
                        "lm_head.weight": "output.weight"}[name]
+            if arch == "muse-glimmer" and "layernorm" in name:
+                tensor = tensor + 1
             if tensor.ndim == 1:
                 writer.add_tensor(key, tensor.astype(np.float32))
             elif kind in ("Q8_0", "Q4_0"):
@@ -885,6 +1003,21 @@ def write_gemma_layers(writer, config: dict):
     writer.add_float32("gemma4.final_logit_softcapping", config["final_logit_softcapping"])
     turning = int(ropes["full_attention"]["partial_rotary_factor"] * wide // 2)
     writer.add_tensor("rope_freqs.weight", np.array([1.0] * turning + [1e30] * (wide // 2 - turning), dtype=np.float32))
+
+
+def write_muse_glimmer_layers(writer, config: dict):
+    """Writes Muse Glimmer's windows and scales, as llama.cpp's converter does: the
+    queries' scale as the weight of a norm."""
+    import numpy as np
+
+    writer.add_sliding_window(config["sliding_window"])
+    writer.add_array("muse-glimmer.attention.sliding_window_pattern", [kind == "sliding_attention" for kind in config["layer_types"]])
+    writer.add_float32("muse-glimmer.rope.freq_base_swa", config["rope_parameters"]["rope_theta"])
+    writer.add_float32("muse-glimmer.final_logit_softcapping", config["final_logit_softcapping"])
+    writer.add_float32("muse-glimmer.logit_scale", config["output_multiplier"])
+    for layer in range(config["num_hidden_layers"]):
+        for part, scale in ("q", config["qk_scale_factor"]), ("k", 1.0):
+            writer.add_tensor(f"blk.{layer}.attn_{part}_norm.weight", np.full(config["head_dim"], scale, dtype=np.float32))
 
 
 def quant():
@@ -1024,10 +1157,14 @@ if __name__ == "__main__":
         characters()
     elif sys.argv[1:2] == ["tiny_gemma"]:
         tiny_gemma()
+    elif sys.argv[1:2] == ["tiny_muse_glimmer"]:
+        tiny_muse_glimmer()
     elif sys.argv[1:2] == ["gemma4"] and len(sys.argv) == 3:
         gemma4(sys.argv[2])
     elif sys.argv[1:2] == ["gemma4_greedy"] and len(sys.argv) in (3, 4):
         gemma4_greedy(*sys.argv[2:])
+    elif sys.argv[1:2] == ["muse_glimmer_greedy"] and len(sys.argv) in (4, 5):
+        muse_glimmer_greedy(*sys.argv[2:])
     elif sys.argv[1:2] == ["sampling"]:
         sampling()
     elif sys.argv[1:2] == ["ministral"] and len(sys.argv) == 3:
