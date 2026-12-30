@@ -935,7 +935,7 @@ Muse Glimmer writes several messages in one answer, each addressed: thoughts `to
 <a id="decision-fd"></a>
 ## FD: `Q4_K` gets kernels of its own
 
-Muse Glimmer's speed decides what Decision FA left open: `Q4_K` should become a block format, read as it is stored (proposed). Milliseconds a decoded token, by `bench/decode_steps.cr` and `llama-bench`:
+Muse Glimmer's speed decides what Decision FA left open: `Q4_K` becomes a block format, read as it is stored (decided). Milliseconds a decoded token, by `bench/decode_steps.cr` and `llama-bench`:
 
 After       |M5 Pro|M5 Pro, llama.cpp|GB10
 ------------|------|-----------------|----
@@ -946,7 +946,7 @@ llama.cpp runs `Q4_K` natively. On the M5 Pro, tensomite's matrix products take 
 
 Reading 512 tokens takes 1.81 s against llama.cpp's 1.29. There arithmetic is the limit, not memory, so the format will not close that gap.
 
-On the M5 Pro the first token after a prompt of 4,096 takes 0.7 to 0.9 s, where the GB10's takes under 0.1. Emptying the buffer pool first does not help. The cause is not known yet.
+On the M5 Pro the first token after a prompt of 4,096 takes 0.7 to 0.9 s, and took 4.4 the first time, where the GB10's takes under 0.1. Emptying the buffer pool first does not help. The cause is not known yet.
 
 <a id="decision-fe"></a>
 ## FE: attention fuses 16 queries a head
