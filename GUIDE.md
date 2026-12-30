@@ -636,14 +636,16 @@ It answers at once unless told to think, the reverse of Qwen3: leave out `thinki
 
 In 40 of its 48 layers each position sees only the latest 1,024, itself among them. So `new_cache` has those layers hold little more than their window: a cache of 8,192 positions takes 1.3 GB rather than 5.6, and one of 32,768 takes 2.1 rather than 22.5. The engine makes a cache of the prompt's length and `max_tokens`. A batch cache still holds every position in every layer, 0.7 MB each.
 
-**Muse Glimmer 1.5 30B** is another, `MuseGlimmer`, read from its GGUF file only. `scripts/fetch_muse_glimmer_gguf.sh` downloads it at Q4_K (15.7 GB), which takes 17.4 GB in memory as Q4_1. `Serve::Engine` does not load it yet:
+**Muse Glimmer 1.5 30B** is another, `MuseGlimmer`, read from its GGUF file only. `scripts/fetch_muse_glimmer_gguf.sh` downloads it at Q4_K (15.7 GB), which takes 17.4 GB in memory as Q4_1. `Serve::Engine` loads it:
 
 ```crystal
-file = GGUF.open("models/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
-model, bpe = MuseGlimmer.load(file, Metal.default), BPE.from_gguf(file)
-prompt = bpe.encode("<|begin_of_text|><|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant to=user<|message|>")
-bpe.decode(model.generate(prompt, 64, stop: [bpe.specials["<|eot|>"]]))
+engine = Serve::Engine.load("models/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", device: Metal.default)
+question = [Serve::Message.new("user", "What is 12 + 345?")]
+engine.complete(Serve::Request.new("", max_tokens: 4096, top_k: 64, top_p: 0.95, messages: question)) { |text| print text }
+engine.complete(Serve::Request.new("", max_tokens: 512, top_k: 64, top_p: 0.95, messages: question, thinking: false))
 ```
+
+It thinks before it answers, at its highest strength unless told otherwise, so leave it room in `max_tokens`. `thinking: false` asks for its lowest strength, since it has no way not to think, though it may choose not to. A system message that says `Reasoning strength: 32.` or `256.` picks a level between. The text holds the thoughts between `<think>` and `</think>`, then the answer. Pass replies back whole: unlike the other models, it is given its earlier thoughts again (Decision FC). The sampling settings are those Meta recommends.
 
 Three layers in four see only the latest 2,048 positions, and a cache of 8,192 takes 0.4 GB. Always give `new_cache` a capacity: the context is 1,048,576 positions, and by default the cache holds them all.
 
@@ -660,7 +662,7 @@ model.forward_last(second[same..], cache)
 
 Without `whole:`, `cache.rewinds?(length)` says whether the cache can still go back that far. Models without windows, such as Llama and GPT-2, always can.
 
-**Chat templates.** `engine.template` is a `Serve::ChatTemplate`: `ChatML` for models such as SmolLM2, `Qwen3`, `Gemma` or `Mistral`. Each turns messages into token ids in Crystal, checked against the published Jinja template. A model whose template is of no kind here is refused for chats rather than sent a wrong prompt. To run the model yourself, `engine.chat_ids(messages)` gives the prompt, and `engine.template.not_nil!.end_tokens` where to stop.
+**Chat templates.** `engine.template` is a `Serve::ChatTemplate`: `ChatML` for models such as SmolLM2, `Qwen3`, `Gemma`, `MuseGlimmer` or `Mistral`. Each turns messages into token ids in Crystal, checked against the published Jinja template. A model whose template is of no kind here is refused for chats rather than sent a wrong prompt. To run the model yourself, `engine.chat_ids(messages)` gives the prompt, and `engine.template.not_nil!.end_tokens` where to stop. A template with a `reader`, as Muse Glimmer's has, turns the tokens of an answer into the text to show; the engine does so itself.
 
 It reaches 262,144 positions from an original 16,384 through YaRN, which slows the rotary pairs that turn slowest, and by scaling queries past the original context (`RotaryEmbedding::Yarn`). Give `new_cache` the capacity a chat needs, since by default it holds the whole context.
 

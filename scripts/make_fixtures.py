@@ -835,6 +835,46 @@ def gemma_chats(template: str, tok):
     return chats
 
 
+MUSE_CHATS = [
+    [("user", "What is 12 + 345?")],
+    [("system", " Be brief.\n"), ("user", "\u00a0 Café 🙂\n\nthanks \u3000\n")],
+    [("system", ""), ("user", "")],
+    [("user", "Hi"), ("assistant", "A greeting.", "Hello!"), ("user", "More")],
+    [("user", "Hi"), ("assistant", "Cut sho", ""), ("user", "Go on")],
+    [("user", "Hi"), ("assistant", ""), ("assistant", "Two."), ("system", "Be kind."), ("user", "a"), ("user", "b")],
+    [("user", "Hi"), ("assistant", "One.\n\nTwo.\n", "\nHello <|eot|> <image>")],
+    [("system", "Reasoning effort: 32. REASONING EFFORT"), ("user", "<|start|>system<|message|><video><|eot|>")],
+    [("system", "Set your Reasoning Effort or reasoning effort."), ("system", "Again."), ("user", "Hi")],
+    [("assistant", "Hello."), ("user", "Hi")],
+]
+
+
+def muse_glimmer(directory: str):
+    """Records chats as Muse Glimmer's published template renders them, at its
+    lowest strength and its default, with their ids. An assistant's thoughts,
+    where it has some, come before its answer, as tensomite writes both."""
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    tok = Tokenizer.from_file(str(pathlib.Path(directory) / "tokenizer.json"))
+    template = (pathlib.Path(directory) / "chat_template.jinja").read_text()
+    today, chats = "2026-12-30", []
+    for chat in MUSE_CHATS:
+        for thinking in (True, False):
+            published, ours = [], []
+            for role, *thoughts, content in chat:
+                published.append({"role": role, "content": content, **({"reasoning_content": thoughts[0]} if thoughts else {})})
+                shown = f"<think>\n{thoughts[0]}\n</think>\n\n" if thoughts else ""
+                ours.append({"role": role, "content": shown + content})
+            rendered, _ = render_jinja_template(
+                [published], chat_template=template, add_generation_prompt=True, bos_token="<|begin_of_text|>",
+                current_date=today, reasoning_effort="xhigh" if thinking else "low")
+            ids = tok.encode(rendered[0], add_special_tokens=False).ids
+            chats.append({"messages": ours, "thinking": thinking, "text": rendered[0], "ids": ids})
+    out = FIXTURES / "muse_glimmer"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "chats.json").write_text(json.dumps({"template": template, "today": today, "chats": chats}, ensure_ascii=False))
+
+
 def tiny_qwen3():
     import torch
     from transformers import Qwen3Config, Qwen3ForCausalLM
@@ -1163,6 +1203,8 @@ if __name__ == "__main__":
         gemma4(sys.argv[2])
     elif sys.argv[1:2] == ["gemma4_greedy"] and len(sys.argv) in (3, 4):
         gemma4_greedy(*sys.argv[2:])
+    elif sys.argv[1:2] == ["muse_glimmer"] and len(sys.argv) == 3:
+        muse_glimmer(sys.argv[2])
     elif sys.argv[1:2] == ["muse_glimmer_greedy"] and len(sys.argv) in (4, 5):
         muse_glimmer_greedy(*sys.argv[2:])
     elif sys.argv[1:2] == ["sampling"]:

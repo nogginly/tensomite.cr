@@ -132,7 +132,7 @@ Fixture             |Contents                                                   
 `gemma4/`           |the ids Gemma 4's own tokeniser gives, its chat template (Apache 2.0) and chats as it renders them, and the 12B model's greedy continuation of one               |its `tokenizer.json` and template, and its files (24 GB)
 `inkling2/`         |a small BPE with Muse Glimmer's pre-tokeniser, and the ids `tokenizers` gives                                                                                    |`tokenizers`                                            
 `tiny_muse_glimmer/`|a random 4-layer Muse Glimmer with a window of 8 positions, as GGUF, and its logits past the window                                                              |`torch`, `transformers`, `gguf` and `tokenizers`        
-`muse_glimmer/`     |the 30B model's greedy continuation of one chat, in `F32` from its `Q4_K` weights                                                                                |its GGUF file (15.7 GB) and `tokenizer.json`            
+`muse_glimmer/`     |Muse Glimmer's chat template (Apache 2.0) and chats as it renders them, and the 30B model's greedy continuation of one chat, in `F32` from its `Q4_K` weights    |its GGUF file (15.7 GB) and `tokenizer.json`            
 `tiny_ministral/`   |a random 2-layer Ministral 3 whose prompt passes its original context of 16 twice, its logits, and YaRN's frequencies and query scales for the 3B model          |`torch` and `transformers`                              
 `ministral/`        |the ids Ministral 3's own tokeniser gives, and `chats.json`: its two published chat templates (Apache 2.0) and chats as they render them                         |its `tokenizer.json` and templates, and `transformers`  
 `tiny_qwen3/`       |a random 2-layer Qwen3 in three shards and as GGUF, its logits, and a small BPE with Qwen's pre-tokeniser and NFC, with the ids Hugging Face's `tokenizers` gives|`torch`, `transformers`, `gguf` and `tokenizers`        
@@ -184,7 +184,7 @@ Muse Glimmer's spec runs the 30B model from its GGUF file (15.7 GB) against `tra
 
 ```sh
 scripts/fetch_muse_glimmer_gguf.sh
-TENSOMITE_MUSE_GGUF=models/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf crystal spec --release spec/muse_glimmer_spec.cr
+TENSOMITE_MUSE_GGUF=models/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf crystal spec --release spec/muse_glimmer_spec.cr spec/chat_template_spec.cr
 ```
 
 Benchmarks of model speed depend only on shapes, so `bench/gpt2.cr` can run on any weights with GPT-2 small's shapes, such as a randomly initialised `GPT2LMHeadModel(GPT2Config())` saved with `save_pretrained`.

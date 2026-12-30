@@ -62,7 +62,7 @@ module Tensomite
     end
 
     # A `Decoder` for a model with `config.context`, `new_cache(capacity)` and
-    # `forward_last(ids, cache)`, as `GPT2`, `Llama` and `Gemma` have (`Generative`).
+    # `forward_last(ids, cache)`, as every `Generative` one has.
     class ModelDecoder(M) < Decoder
       def initialize(@model : M)
       end
@@ -77,8 +77,8 @@ module Tensomite
       end
     end
 
-    # Runs completions on one GPT-2, Llama-family or Gemma 4 model, one request at a time,
-    # and chats with a model whose template is of a family `ChatTemplate` has.
+    # Runs completions on one GPT-2, Llama-family, Gemma 4 or Muse Glimmer model, one
+    # request at a time, and chats with a model whose template is of a family `ChatTemplate` has.
     #
     # ```
     # engine = Serve::Engine.load("models/gpt2", heads: 12)
@@ -132,6 +132,7 @@ module Tensomite
         type = Serve.model_type(dir)
         return published(Llama.load(dir, device), dir, name) if type.in?("llama", "qwen3")
         return published(Gemma.load(dir, device), dir, name, begins: "<bos>") if type.try(&.starts_with?("gemma4"))
+        raise Error.new("#{dir}: Muse Glimmer loads from a GGUF file only") if type.try(&.starts_with?("muse_glimmer"))
         heads ||= Serve.configured_heads(dir) || 12
         weights = %w[model.gguf model.safetensors].map { |file| File.join(dir, file) }.find { |path| File.exists?(path) }
         model = GPT2.load(weights || File.join(dir, "model.safetensors"), heads: heads, device: device)
@@ -150,11 +151,20 @@ module Tensomite
           begin_token: begins.try { |token| tokenizer.id?(token) }, suppressed: Serve.configured_suppressed(dir))
       end
 
-      # Returns an engine for the Llama-family or Gemma 4 model in the GGUF file at
-      # *path*, named after the file, with the tokeniser, the begin and end tokens,
+      # Returns an engine for the Llama-family, Gemma 4 or Muse Glimmer model in the
+      # GGUF file at *path*, named after the file, with the tokeniser, the begin and end tokens,
       # those never to write, and the chat template its metadata holds.
       def self.load_gguf(path : String, device : Device = CPU.default) : Engine
         file = GGUF.open(path)
+        case file.metadata["general.architecture"]?.try(&.as_s)
+        when "gemma4"       then described(Gemma.load(file, device), file)
+        when "muse-glimmer" then described(MuseGlimmer.load(file, device), file)
+        else                     described(Llama.load(file, device), file)
+        end
+      end
+
+      # Returns an engine for *model*, with what the metadata of its *file* says.
+      private def self.described(model, file : GGUF) : Engine
         tokenizer = BPE.from_gguf(file)
         ends = ["<|endoftext|>", "<|im_end|>"].compact_map { |token| tokenizer.id?(token) }
         file.metadata["tokenizer.ggml.eos_token_id"]?.try { |eos| ends |= [eos.as_i] }
@@ -162,11 +172,7 @@ module Tensomite
         starts = file.metadata["tokenizer.ggml.add_bos_token"]?.try(&.raw) == true
         start = file.metadata["tokenizer.ggml.bos_token_id"]?.try(&.as_i) if starts
         suppressed = file.metadata["tokenizer.ggml.suppress_tokens"]?.try(&.as_a.map(&.as_i)) || [] of Int32
-        name = File.basename(path, ".gguf")
-        if file.metadata["general.architecture"]?.try(&.as_s) == "gemma4"
-          return new(Gemma.load(file, device), tokenizer, name, ends, template: template, begin_token: start, suppressed: suppressed)
-        end
-        new(Llama.load(file, device), tokenizer, name, ends, template: template, begin_token: start, suppressed: suppressed)
+        new(model, tokenizer, File.basename(file.path, ".gguf"), ends, template: template, begin_token: start, suppressed: suppressed)
       end
 
       # Returns true when the model has a chat template the engine knows.
@@ -185,10 +191,20 @@ module Tensomite
         system = @system.try do |text|
           text.gsub("{today}", now.to_s("%F")).gsub("{yesterday}", now.shift(days: -1).to_s("%F"))
         end
-        template.ids(messages, system, thinking)
+        template.ids(messages, system, thinking, now)
       end
 
-      private def prompt_ids(text : String) : Array(Int32)
+      # Returns the token ids *request* starts from, its chat's or its prompt's.
+      # Raises `RequestError` when there are none, or no room after them.
+      private def prompt_ids(request : Request) : Array(Int32)
+        ids = request.messages.try { |messages| chat_ids(messages, thinking: request.thinking) } || completion_ids(request.prompt)
+        raise RequestError.new("the prompt is empty") if ids.empty?
+        context = @decoder.context
+        raise RequestError.new("the prompt's #{ids.size} tokens leave no room in the context of #{context}") if ids.size >= context
+        ids
+      end
+
+      private def completion_ids(text : String) : Array(Int32)
         ids = @tokenizer.encode(text)
         start = @begin_token
         start.nil? || ids.empty? || ids.first == start ? ids : [start] + ids
@@ -212,23 +228,20 @@ module Tensomite
 
       # 1. Prefills the prompt, then decodes a token at a time, up to the token limit
       #    or the end of the context.
-      # 2. Keeps the bytes written so far, of which the text is the longest whole
+      # 2. Keeps the bytes written so far, as the template's reader has them in a
+      #    chat, of which the text is the longest whole
       #    UTF-8 prefix, and ends at the first stop string in it.
       # 3. Yields the text not yet yielded, less the tail that could begin a stop
       #    string.
       private def run(request : Request, & : String ->) : Completion
-        prompt = request.messages.try { |messages| chat_ids(messages, thinking: request.thinking) } || prompt_ids(request.prompt)
-        raise RequestError.new("the prompt is empty") if prompt.empty?
-        context = @decoder.context
-        if prompt.size >= context
-          raise RequestError.new("the prompt's #{prompt.size} tokens leave no room in the context of #{context}")
-        end
-        limit = Math.min(request.max_tokens, context - prompt.size)
+        prompt = prompt_ids(request)
+        limit = Math.min(request.max_tokens, @decoder.context - prompt.size)
         sampler = Sampler.new(temperature: request.temperature, top_k: request.top_k, seed: request.seed,
           top_p: request.top_p, min_p: request.min_p)
         held = request.stop.max_of?(&.size).try { |size| size - 1 } || 0
         forward = @decoder.session(prompt.size + limit)
         logits = forward.call(prompt)
+        reader = @template.try(&.reader) if request.messages
         bytes = IO::Memory.new
         text, sent, count, reason, cut_at_stop = "", 0, 0, "length", false
         while count < limit
@@ -240,7 +253,7 @@ module Tensomite
             break
           end
           count += 1
-          bytes.write(@tokenizer.decode_bytes({token}))
+          bytes.write(reader ? reader.read(token) : @tokenizer.decode_bytes({token}))
           text = Serve.whole_characters(bytes.to_slice)
           if cut = Serve.first_stop(text, request.stop)
             text, reason, cut_at_stop = text[0, cut], "stop", true

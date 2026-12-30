@@ -1,6 +1,6 @@
 ---
 name: run-a-model
-description: Use when asked to load and run a pretrained GPT-2 or Llama-family model (such as SmolLM2, Ministral 3 or Qwen3), or Gemma 4, with the tensomite shard in Crystal, from safetensors or GGUF files, to generate or stream text, chat with an instruct model, decode many sequences at once, quantise weights to Q8_0, Q4_0 or Q4_1, or serve a model over HTTP with apps/server. Not for training (use train-a-model) or fine-tuning GPT-2 (use finetune-a-model).
+description: Use when asked to load and run a pretrained GPT-2 or Llama-family model (such as SmolLM2, Ministral 3 or Qwen3), Gemma 4, or Muse Glimmer, with the tensomite shard in Crystal, from safetensors or GGUF files, to generate or stream text, chat with an instruct model, decode many sequences at once, quantise weights to Q8_0, Q4_0 or Q4_1, or serve a model over HTTP with apps/server. Not for training (use train-a-model) or fine-tuning GPT-2 (use finetune-a-model).
 ---
 
 # Run a pretrained model with tensomite
@@ -22,7 +22,7 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
    `scripts/fetch_ministral_gguf.sh`            |Ministral 3 3B Instruct as GGUF at Q8_0 (3.7 GB)
    `scripts/fetch_qwen3_gguf.sh`                |Qwen3 4B as GGUF at Q8_0 (4.3 GB)
    `scripts/fetch_gemma4_gguf.sh`               |Gemma 4 12B as GGUF at Q4_0 (7.2 GB), for `Gemma.load`
-   `scripts/fetch_muse_glimmer_gguf.sh`         |Muse Glimmer 1.5 30B as GGUF at Q4_K (15.7 GB), for `MuseGlimmer.load`; `Serve::Engine` does not load it yet
+   `scripts/fetch_muse_glimmer_gguf.sh`         |Muse Glimmer 1.5 30B as GGUF at Q4_K (15.7 GB), for `MuseGlimmer.load`
 
 3. **Load the model and its tokeniser.**
 
@@ -80,7 +80,7 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
    bin/server chat --model models/smollm2-135m-instruct --temperature 0
    ```
 
-   To serve a model in an app of your own, `require "tensomite/serve"` and call `Serve::Engine.load(path, device: device)`, then `engine.complete(Serve::Request.new(prompt, max_tokens: 64)) { |text| print text }`; `messages:` with `Serve::Message`s makes it a chat, in ChatML, Qwen3's, Gemma 4's or Mistral's template as the model publishes it; `thinking: false` has Qwen3 answer without thinking first, and `thinking: true` has Gemma 4 think; `temperature:`, `top_k:`, `top_p:` and `min_p:` set the sampling.
+   To serve a model in an app of your own, `require "tensomite/serve"` and call `Serve::Engine.load(path, device: device)`, then `engine.complete(Serve::Request.new(prompt, max_tokens: 64)) { |text| print text }`; `messages:` with `Serve::Message`s makes it a chat, in ChatML, Qwen3's, Gemma 4's, Muse Glimmer's or Mistral's template as the model publishes it; `thinking: false` has Qwen3 answer without thinking first, and `thinking: true` has Gemma 4 think; `temperature:`, `top_k:`, `top_p:` and `min_p:` set the sampling.
 
 10. **Build with `--release`.** Debug builds of tensor code are far slower.
 
@@ -93,7 +93,8 @@ Tensomite loads GPT-2 and Llama-family models from Hugging Face's files or from 
 - Byte-level BPE tokenisers (GPT-2's kind, with or without SmolLM2's digit rule, and GPT-4-style `Split` tokenisers) and Gemma's, over characters; any other raises rather than encoding wrongly. A `tiktoken` tokeniser converts with `scripts/tiktoken_to_json.py`.
 - Weights load in `F32` by default. `GPT2.load(path, dtype: DType::BF16)`, `Llama.load(dir, dtype: DType::BF16)` or `model.to(DType::BF16)` keep them, the activations and the KV cache in half the memory, with `F32` logits; on the CPU such a model decodes several times slower, on CUDA and Metal it reads half the bytes. Quantised weights stay in their block formats, and a quantised model computes in `F32`.
 - The server runs one request at a time.
-- A Gemma 4 cache from `new_cache(capacity)` keeps only the latest positions in the layers that see no further back; `new_cache(capacity, whole: true)` keeps them all, for `cache.rewind(length)`, at about four times the memory for 8,192 positions. Other models' caches always rewind.
+- Muse Glimmer thinks first at full strength, between `<think>` and `</think>`: give it thousands of `max_tokens`, or `thinking: false` for its lowest strength. Give its `new_cache` a capacity, since its context is 1,048,576 positions.
+- A Gemma 4 or Muse Glimmer cache from `new_cache(capacity)` keeps only the latest positions in the layers that see no further back; `new_cache(capacity, whole: true)` keeps them all, for `cache.rewind(length)`, at about four times the memory for 8,192 positions. Other models' caches always rewind.
 - Results repeat exactly run to run on each device; different devices can differ in the last bits of the logits, which can change a greedy choice between two near-equal tokens.
 
 ## Where to read more

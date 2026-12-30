@@ -15,7 +15,7 @@ module Tensomite::Serve
   # ```
   abstract class ChatTemplate
     # The families `.for` can return, for messages to people.
-    KNOWN = "ChatML, Qwen3's, Gemma 4's or Mistral's"
+    KNOWN = "ChatML, Qwen3's, Gemma 4's, Muse Glimmer's or Mistral's"
 
     # The system message the published template adds to a chat without one, if any.
     getter default_system : String?
@@ -31,6 +31,8 @@ module Tensomite::Serve
         Qwen3.new(tokenizer) if Qwen3.tokens?(tokenizer)
       elsif Gemma.template?(source)
         Gemma.new(tokenizer) if Gemma.tokens?(tokenizer)
+      elsif MuseGlimmer.template?(source)
+        MuseGlimmer.new(tokenizer, source) if MuseGlimmer.tokens?(tokenizer)
       elsif Mistral.template?(source)
         Mistral.new(tokenizer, source) if Mistral.tokens?(tokenizer)
       end
@@ -40,12 +42,24 @@ module Tensomite::Serve
     # begins. *system* comes first when they do not start with a system message
     # of their own. *thinking* says whether a model that can think before it
     # answers should, and nil leaves it to the family's default; families that
-    # cannot ignore it. Raises `RequestError` for a chat the family does not
-    # allow.
-    abstract def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
+    # cannot ignore it. *now* gives the date to a family that tells its model.
+    # Raises `RequestError` for a chat the family does not allow.
+    abstract def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil, now : Time = Time.local) : Array(Int32)
 
     # Returns the tokens that end an answer.
     abstract def end_tokens : Array(Int32)
+
+    # Returns a new reader of one answer, for a family whose model writes more
+    # than text to show, or nil when its tokens' text is the answer.
+    def reader : Reader?
+      nil
+    end
+
+    # Turns the tokens of one answer, given in order, into the text to show.
+    abstract class Reader
+      # Returns the bytes that *token* adds to the text, perhaps none.
+      abstract def read(token : Int32) : Bytes
+    end
 
     private def with_system(messages : Array(Message), system : String?) : Array(Message)
       raise RequestError.new("`messages` is empty") if messages.empty?
@@ -77,7 +91,7 @@ module Tensomite::Serve
         @default_system = source.try(&.match(/'<\|im_start\|>system\n(.*?)<\|im_end\|>/m)).try(&.[1])
       end
 
-      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil, now : Time = Time.local) : Array(Int32)
         with_system(messages, system).flat_map { |message| message_ids(message) } + answer_ids
       end
 
@@ -131,7 +145,7 @@ module Tensomite::Serve
         @thought = tokenizer.specials["</think>"]
       end
 
-      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil, now : Time = Time.local) : Array(Int32)
         messages = with_system(messages, system)
         asked = messages.rindex { |message| message.role == "user" && !tool_response?(message.content) } || messages.size - 1
         ids = messages.each_with_index.flat_map do |message, index|
@@ -197,7 +211,7 @@ module Tensomite::Serve
       # 2. Writes each message as a turn, an assistant's consecutive ones as one.
       # 3. Opens the model's turn, past an empty pair of thoughts unless it is to
       #    think.
-      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil, now : Time = Time.local) : Array(Int32)
         messages = with_system(messages, system)
         first = messages.first.role == "system" ? messages.first.content.strip : nil
         messages = messages.skip(1) if first
@@ -236,6 +250,164 @@ module Tensomite::Serve
 
       private def plain(text : String) : Array(Int32)
         @tokenizer.encode(text, special: false)
+      end
+    end
+
+    # Muse Glimmer's template: each message is
+    # `<|start|>role<|message|>content<|eot|>`, and an assistant's names whom it
+    # is for, as in `assistant to=user`. Thoughts are messages `to=self`, which end
+    # in `<|eom|>`. The answer follows `<|start|>assistant`, and the model writes
+    # the recipient itself.
+    #
+    # Its system message always comes first, with the date, the chat's own system
+    # message, if any, and how hard to think, on a scale where the published
+    # levels are 8, 32, 256 and 512. It thinks at 512, or at 8 when *thinking* is
+    # false, since it has no level at which it does not; a system message that
+    # says `Reasoning strength:` itself decides instead.
+    #
+    # In the text of an answer, and in an assistant's message, thoughts stand
+    # before the answer between `<think>` and `</think>`, as Qwen3 writes them.
+    # Those of earlier turns are kept, as in the published template.
+    class MuseGlimmer < ChatTemplate
+      @specials : Hash(String, Int32)
+      @cutoff : String
+
+      private TOKENS = {"<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"}
+      private CUTOFF = /cutoff_date \| default\('([^']*)'\)/
+
+      private OPEN  = "<think>\n"
+      private CLOSE = "\n</think>"
+
+      private INTRODUCTION = "You are an open source large language model trained by Meta Superintelligence Labs"
+      private RECIPIENTS   = <<-TEXT
+        Use the appropriate recipient for each message:
+
+        - "self": private reasoning and tool planning.
+        - "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+        - "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+        # Valid recipients: "self", "commentary", "user".
+        TEXT
+
+      # Returns true when *source* is Muse Glimmer 1.5's template, with its
+      # levels of thinking.
+      def self.template?(source : String) : Bool
+        source.includes?("'<|start|>assistant to=self<|message|>'") && source.includes?(INTRODUCTION) &&
+          source.includes?("{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}") && source.matches?(CUTOFF)
+      end
+
+      # Returns true when *tokenizer* has the template's special tokens.
+      def self.tokens?(tokenizer : BPE) : Bool
+        TOKENS.all? { |token| tokenizer.id?(token) }
+      end
+
+      # Returns the template with the date *source* says the model's knowledge
+      # ends.
+      def initialize(@tokenizer : BPE, source : String)
+        @specials = @tokenizer.specials
+        @cutoff = source.match!(CUTOFF)[1]
+      end
+
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil, now : Time = Time.local) : Array(Int32)
+        messages = with_system(messages, system)
+        first = messages.first.role == "system" ? messages.first.content : nil
+        messages = messages.skip(1) if first
+        ids = [@specials["<|begin_of_text|>"]] + message("system", system_text(first, thinking, now))
+        messages.each do |message|
+          case role = message.role
+          when "assistant"      then ids.concat(assistant_ids(message.content))
+          when "system", "user" then ids.concat(message(role, escape(message.content)))
+          else                       raise RequestError.new("a message's role must be system, user or assistant, not #{role}")
+          end
+        end
+        ids << @specials["<|start|>"]
+        ids.concat(plain("assistant"))
+      end
+
+      def end_tokens : Array(Int32)
+        {"<|eot|>", "<|end_of_text|>"}.compact_map { |token| @specials[token]? }.to_a
+      end
+
+      def reader : Reader?
+        AnswerReader.new(@tokenizer)
+      end
+
+      private def system_text(own : String?, thinking : Bool?, now : Time) : String
+        parts = [INTRODUCTION, "Knowledge cutoff: #{@cutoff}.", "Current date: #{now.to_s("%F")}."]
+        if own && !own.empty?
+          own = escape(own).gsub("Reasoning effort", "Reasoning strength").gsub("Reasoning Effort", "Reasoning Strength")
+            .gsub("reasoning effort", "reasoning strength").gsub("REASONING EFFORT", "REASONING STRENGTH")
+          parts << own
+        end
+        parts << "Reasoning strength: #{thinking == false ? 8 : 512}." unless own.try(&.downcase.includes?("reasoning strength:"))
+        parts << RECIPIENTS
+        parts.join("\n\n")
+      end
+
+      # Returns the ids of an assistant's message: one to itself for each stretch
+      # of thoughts *content* starts with, then one to the user, unless there is
+      # nothing but thoughts.
+      private def assistant_ids(content : String) : Array(Int32)
+        ids = [] of Int32
+        while content.starts_with?(OPEN)
+          thoughts, _, content = content.lchop(OPEN).partition(CLOSE)
+          content = content.lchop("\n\n")
+          ids.concat(message("assistant to=self", escape(thoughts), "<|eom|>")) unless thoughts.empty?
+        end
+        ids.concat(message("assistant to=user", escape(content))) if ids.empty? || !content.empty?
+        ids
+      end
+
+      private def message(header : String, body : String, ending : String = "<|eot|>") : Array(Int32)
+        [@specials["<|start|>"]] + plain(header) + [@specials["<|message|>"]] + plain(body) + [@specials[ending]]
+      end
+
+      # Breaks what the published template breaks: the start of a special token,
+      # and the names that stand for media.
+      private def escape(text : String) : String
+        text.gsub("<|", "< |").gsub("<image>", "< image>").gsub("<video>", "< video>")
+      end
+
+      private def plain(text : String) : Array(Int32)
+        @tokenizer.encode(text, special: false)
+      end
+
+      # Leaves out the headers of an answer's messages, and puts those to the
+      # model itself between `<think>` and `</think>`.
+      private class AnswerReader < Reader
+        @header : IO::Memory? = IO::Memory.new
+        @thinking = false
+        @start : Int32
+        @message : Int32
+        @end : Int32
+
+        def initialize(@tokenizer : BPE)
+          @start, @message, @end = {"<|start|>", "<|message|>", "<|eom|>"}.map { |token| @tokenizer.specials[token] }
+        end
+
+        # 1. A message's header, which the first token is already in, is kept
+        #    until `<|message|>`, and tells whether it is thoughts.
+        # 2. Its content is passed on.
+        # 3. After `<|eom|>`, `<|start|>` opens the next header.
+        def read(token : Int32) : Bytes
+          case token
+          when @start
+            @header = IO::Memory.new
+            Bytes.empty
+          when @message
+            @thinking = @header.to_s.includes?("to=self")
+            @header = nil
+            @thinking ? OPEN.to_slice : Bytes.empty
+          when @end
+            @thinking ? "#{CLOSE}\n\n".to_slice : "\n\n".to_slice
+          else
+            bytes = @tokenizer.decode_bytes({token})
+            header = @header
+            return bytes unless header
+            header.write(bytes)
+            Bytes.empty
+          end
+        end
       end
     end
 
@@ -279,7 +451,7 @@ module Tensomite::Serve
         literal.gsub(/\\(.)/m) { $1 == "n" ? "\n" : $1 == "t" ? "\t" : $1 }
       end
 
-      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil) : Array(Int32)
+      def ids(messages : Array(Message), system : String? = default_system, thinking : Bool? = nil, now : Time = Time.local) : Array(Int32)
         raise RequestError.new("a chat must end with a user message") if messages.last?.try(&.role) == "assistant"
         previous = nil
         turns = merge(with_system(messages, system))

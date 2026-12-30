@@ -921,3 +921,13 @@ A GGUF's `Q4_K` tensors become `Q4_1` as they load, rather than a block format w
 - **Its file reorders query and key rows,** as Llama's do, for llama.cpp's rotary embeddings. The first version of the loader missed that, and the tiny reference model did not show it, because its file had been written without the reordering. Running the published file's first four layers here and in `transformers` did: logits that should differ by about 1% differed by 34%.
 
 With that fixed, all 52 layers of the published weights, run one at a time on the CPU, choose the same 24 tokens as `transformers`, by margins within about 0.1 of its own.
+
+<a id="decision-fc"></a>
+## FC: Muse Glimmer's thoughts are shown as Qwen3's
+
+Muse Glimmer writes several messages in one answer, each addressed: thoughts `to=self`, then the answer `to=user`. Qwen3 and Gemma mark their thoughts with tokens inside one message, which the engine passes on as text. Passed on so, Muse Glimmer's answer to "What is the capital of France?" would read ` to=user<|message|>Paris.`
+
+- **The template reads as well as writes** (decided). `ChatTemplate#reader` turns the tokens of an answer into the text to show, and is nil for families whose tokens' text is that already. Muse Glimmer's leaves out the headers and puts thoughts between `<think>` and `</think>`, which many clients know from other models. Stop strings match the text shown.
+- **Replies go back whole,** as for the other families, and are taken apart into the messages the model wrote.
+- **Earlier thoughts stay.** Qwen3's and Gemma's templates drop them; Muse Glimmer's keeps any it is given.
+- **Off means least.** The model has levels of thinking, not a switch. `thinking: false` asks for the lowest, and nil or true for its default, the highest. The levels between, `medium` and `high`, are reached by a system message that says `Reasoning strength: 32.` or `256.`, which the published template lets decide.
