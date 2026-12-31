@@ -961,7 +961,7 @@ One device at a time, each reading it natively once it has kernels and as `Q4_1`
    `Q4_1`                                                  |60.2–62.4
    Only reading the weights                                |50.4
 
-   With whole pairs, a row of 6,656 values fills 81% of the lanes; with halves, 93%. Masking is llama.cpp's way. Adding in order costs 2.2 ms and gives the host's bits, so it stays.
+   With whole pairs, a row of 6,656 values fills 81% of the lanes; with halves, 93%. Masking is llama.cpp's way. Adding in order costs 2.2 ms and gives the host's bits, so it stays. A whole token takes 60.7 ms after 64 tokens, against 66.2 as `Q4_1`, and 66.4 after 4,096, against 71.6.
 3. **CUDA.**
 
 Reading 512 tokens takes 1.81 s against llama.cpp's 1.29. There arithmetic is the limit, not memory, so the format will not close that gap.
