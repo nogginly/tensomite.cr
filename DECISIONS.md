@@ -518,7 +518,7 @@ Fused attention next, before reworking Metal's lanes kernel or starting M11 (dec
 <a id="decision-cz"></a>
 ## CZ: how attention fuses
 
-`Tensor.attention` makes one `Op::Attention` on GPUs for at most 8 query rows per head and 4,096 positions (256 since Decision EZ), as decoding has, and the composite otherwise; host devices always compute the composite, so their bits do not change (decided). The kernel takes one threadgroup per query row of a head: scores into shared memory, their maximum and sum, then the weighted values. It adds in the orders the composite's kernels do: dot products in chunks of 64, as the matmul kernels sum, the exponentials in chunks of 16, as softmax does, and the weighted values in chunks of 64. So on CUDA it has the composite's bits, and decoding one token at a time still gives a prefill's logits bit for bit, as shape invariance (Decision K) requires. Its gradient recomputes the softmax weights from the composite. A first kernel found every key and value with `offset_of`'s divisions and left each output column's sum to one thread: 1.73 ms a token on the GB10 and 1.33 on the M5 Pro, against 0.73 and 0.92 for the three ops. Stepping through each head's keys and values by stride, and sharing each column's sum among threads, gave 0.42 ms and 0.70: SmolLM2-1.7B at Q4_0 then decodes in 5.71 ms a token on the GB10 and 6.60 on the M5 Pro.
+`Tensor.attention` makes one `Op::Attention` on GPUs for at most 8 query rows per head (16 since Decision FE) and 4,096 positions (256 since Decision EZ), as decoding has, and the composite otherwise; host devices always compute the composite, so their bits do not change (decided). The kernel takes one threadgroup per query row of a head: scores into shared memory, their maximum and sum, then the weighted values. It adds in the orders the composite's kernels do: dot products in chunks of 64, as the matmul kernels sum, the exponentials in chunks of 16, as softmax does, and the weighted values in chunks of 64. So on CUDA it has the composite's bits, and decoding one token at a time still gives a prefill's logits bit for bit, as shape invariance (Decision K) requires. Its gradient recomputes the softmax weights from the composite. A first kernel found every key and value with `offset_of`'s divisions and left each output column's sum to one thread: 1.73 ms a token on the GB10 and 1.33 on the M5 Pro, against 0.73 and 0.92 for the three ops. Stepping through each head's keys and values by stride, and sharing each column's sum among threads, gave 0.42 ms and 0.70: SmolLM2-1.7B at Q4_0 then decodes in 5.71 ms a token on the GB10 and 6.60 on the M5 Pro.
 
 <a id="decision-da"></a>
 ## DA: after fused attention
@@ -931,3 +931,33 @@ Muse Glimmer writes several messages in one answer, each addressed: thoughts `to
 - **Replies go back whole,** as for the other families, and are taken apart into the messages the model wrote.
 - **Earlier thoughts stay.** Qwen3's and Gemma's templates drop them; Muse Glimmer's keeps any it is given.
 - **Off means least.** The model has levels of thinking, not a switch. `thinking: false` asks for the lowest, at which the real model still opened with thoughts when asked for the capital of France, and nil or true for its default, the highest. The levels between, `medium` and `high`, are reached by a system message that says `Reasoning strength: 32.` or `256.`, which the published template lets decide.
+
+<a id="decision-fd"></a>
+## FD: `Q4_K` gets kernels of its own
+
+Muse Glimmer's speed decides what Decision FA left open: `Q4_K` becomes a block format, read as it is stored (decided). Milliseconds a decoded token, by `bench/decode_steps.cr` and `llama-bench`:
+
+After       |M5 Pro|M5 Pro, llama.cpp|GB10
+------------|------|-----------------|----
+64 tokens   |67.3  |54.6             |73.7
+4,096 tokens|72.3  |56.3             |75.6
+
+llama.cpp runs `Q4_K` natively. On the M5 Pro, tensomite's matrix products take 60.6 of the 67 ms and read weights at 273 GB/s, 89% of what the memory gives, so the kernels leave little to gain: the format does. As `Q4_1` a token reads 16.6 GB, as `Q4_K` 14.9, which at the same rate saves 6 ms, and 1.7 GB of memory. The rest of llama.cpp's lead lies elsewhere.
+
+Reading 512 tokens takes 1.81 s against llama.cpp's 1.29. There arithmetic is the limit, not memory, so the format will not close that gap.
+
+On the M5 Pro the first token after a prompt of 4,096 takes 0.7 to 0.9 s, and took 4.4 the first time, where the GB10's takes under 0.1. Emptying the buffer pool first does not help. The cause is not known yet.
+
+<a id="decision-fe"></a>
+## FE: attention fuses 16 queries a head
+
+`Tensor.attention` fuses up to 16 query rows a head, not 8 (decided). Muse Glimmer has 32 query heads on 2 key heads, so decoding one token has 16 rows for each and never fused. `bench/fused_attention.cr`, µs per layer for three ops and fused:
+
+Positions|GB10   |M5 Pro  
+---------|-------|--------
+64       |35, 13 |48, 26  
+256      |34, 23 |50, 27  
+384      |34, 46 |54, 39  
+4,096    |85, 528|165, 340
+
+The limit of 256 positions stands (Decision EZ): at 384 the GB10 loses. Below it, fusing saves about 1.1 ms a token over the 52 layers.

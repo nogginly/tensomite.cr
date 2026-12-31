@@ -179,7 +179,7 @@ module Tensomite
     # The most query rows per head, cached positions, and value columns that
     # `.attention` fuses. Over more positions the composite's three ops are
     # faster, as they spread the work over more threads.
-    ATTENTION_ROWS      =   8
+    ATTENTION_ROWS      =  16
     ATTENTION_POSITIONS = 256
     ATTENTION_COLUMNS   = 128
 
