@@ -1029,4 +1029,20 @@ The same, reading the next groups ahead           |4.89 |2.64
 - **Neighbouring blocks share columns,** and so weights. In an earlier run, sharing rows took 8.76 ms for the first product, not 6.12.
 - **Memory is not the limit:** the last row but one reads the same few weights throughout, from the cache, and gains little. **Scaling is:** six operations an output for each group, against the two that convert and add, take over half the time. Fewer would change the bits, on every device.
 
-Up to 128 rows, a block of threads has only the warps its rows fill. The kernels are a file of their own, `cuda/matrix_units.cu`, compiled for one format on its first such product: with the others, all four would add 1.9 s to the start of every program on a Xeon, where one takes 0.3.
+In the library, a prompt of 512 takes 823 ms, not 1,731: 621.8 tokens/s, half of llama.cpp's. The products take 573 ms of it, with the pass that quantises their activations.
+
+Few rows are another matter. `bench/block_matmul.cr`, µs a product with `__dp4a`'s 64 x 64 tiles and on the tensor cores, by rows:
+
+Product                         |32          |64          |128         |512          
+--------------------------------|------------|------------|------------|-------------
+`Q4_K` `[·,6656]·[39936,6656]ᵀ` |1,880, 2,297|1,962, 1,852|3,973, 1,761|15,693, 5,277
+`Q4_K` `[·,19968]·[6656,19968]ᵀ`|1,532, 1,235|1,514, 1,071|2,507, 1,132|9,057, 3,568 
+`Q4_0` `[·,3072]·[4096,3072]ᵀ`  |148, 253    |154, 173    |238, 154    |810, 545     
+`Q4_0` `[·,3072]·[1024,3072]ᵀ`  |106, 246    |111, 166    |117, 137    |330, 250     
+`Q4_0` `[·,4096]·[3072,4096]ᵀ`  |137, 321    |144, 217    |220, 185    |897, 618     
+`Q4_0` `[·,3072]·[9216,3072]ᵀ`  |203, 264    |217, 194    |402, 224    |1,611, 895   
+`Q4_0` `[·,9216]·[3072,9216]ᵀ`  |322, 718    |341, 500    |484, 570    |1,801, 1,379 
+
+The old tiles take much the same time for any rows up to 64, and need a second row of tiles after that. So `Auto` uses the tensor cores from 65 rows: at 64 the smaller products lose on them, and at 128 a Ministral 3 layer's take 1.63 ms against 1.98. Rows between are not measured. Small products gain less at 512 as well, 1.3 to 1.8 times.
+
+The kernels are a file of their own, `cuda/matrix_units.cu`, compiled for one format on its first such product: with the others, all four would add 1.9 s to the start of every program on a Xeon, where one takes 0.3.

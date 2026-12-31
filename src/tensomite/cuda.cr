@@ -111,6 +111,9 @@ module Tensomite
     private BLOCK_TILE = 64
     # The rows of a tile on the tensor cores, whose columns are `BLOCK_TILE`.
     private BLOCK_UNIT_ROWS = 128
+    # The fewest rows that `Auto` gives the tensor cores: more than one tile of
+    # `BLOCK_TILE`, whose time is much the same for any rows up to that.
+    private BLOCK_UNIT_LEAST_ROWS = BLOCK_TILE + 1
     # The fewest rows and outputs of a quantised matmul that `Auto` gives tiles.
     # A tile takes as long for a few of its outputs as for all, and a small
     # product leaves the GPU idle either way, so its outputs decide.
@@ -976,10 +979,12 @@ module Tensomite
     end
 
     # Queues a product of *rows* rows by *w*, of *n* rows, on tiles, with the
-    # thread kernel's *args*: on the tensor cores where the GPU has them, unless
-    # `#block_mode` is `Tiled`. Few rows get only the warps they fill.
+    # thread kernel's *args*: on the tensor cores where the GPU has them and
+    # `#block_mode` is `Units`, or `Auto` with `BLOCK_UNIT_LEAST_ROWS` rows. Few
+    # rows get only the warps they fill.
     private def launch_block_tiles(kernels : Kernels, w : Tensor, rows : Int32, n : Int32, args : Tuple) : Nil
-      if tensor_cores? && !block_mode.tiled? && (!w.dtype.q4_k? || (args[0] + args[8]) % 16 == 0)
+      units = block_mode.units? || (block_mode.auto? && rows >= BLOCK_UNIT_LEAST_ROWS)
+      if units && tensor_cores? && (!w.dtype.q4_k? || (args[0] + args[8]) % 16 == 0)
         grid = {(rows + BLOCK_UNIT_ROWS - 1) // BLOCK_UNIT_ROWS, (n + BLOCK_TILE - 1) // BLOCK_TILE, 1}
         warps = (Math.min(rows, BLOCK_UNIT_ROWS) + 31) // 32
         context.launch(unit_kernel(w.dtype, args[6]), grid, {warps * 32, 1}, *args)
