@@ -204,6 +204,35 @@ describe "Tensor#linear with block-format weights" do
       end
     end
 
+    if gpu.reads?(DType::Q4_K)
+      # Few rows over more groups than lanes, then more than one tile of each,
+      # the weight viewed from its second row.
+      [{3, 37, 5120}, {70, 131, 512}].each do |(many, cols, long)|
+        it "gives the CPU's sums for Q4_K on #{gpu.class}, #{many} rows of #{long}, in the same bits in every mode, with no host op" do
+          blocks = random_q4_k((cols + 1) * long // 256, 9)
+          xs, offsets = random_values(many * long, 6), random_values(cols, 8)
+          product = ->(dev : Device) do
+            weight = Tensor.from_blocks(blocks, [cols + 1, long], DType::Q4_K, dev).slice(0, 1, cols + 1)
+            Tensor.from(xs, [many, long], dev).linear(weight, Tensor.from(offsets, [cols], dev)).to_a(Float32)
+          end
+          expected = product.call(CPU.default)
+          before = host_ops(gpu)
+          results = (BlockMatMulMode.values - measuring - [BlockMatMulMode::Unordered]).map do |mode|
+            result = [] of Float32
+            with_block_mode(gpu, mode) { result = product.call(gpu) }
+            result
+          end
+          host_ops(gpu).should eq before
+          results.each(&.should(eq(results[0])))
+          if bit_exact?(gpu)
+            results[0].should eq expected
+          else
+            results[0].zip(expected) { |a, e| a.should be_close(e, 1e-2 * Math.max(1f32, e.abs)) }
+          end
+        end
+      end
+    end
+
     {% if flag?(:darwin) && flag?(:aarch64) %}
       if gpu.is_a?(Metal)
         it "builds the matrix units' kernels where the GPU has the units" do

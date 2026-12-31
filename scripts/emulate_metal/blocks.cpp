@@ -85,9 +85,9 @@ static int compare(const char* what, const std::vector<float>& got, const std::v
 int main(int argc, char** argv) {
     in = fopen(argv[1], "rb");
     int failures = 0;
-    const char* names[] = {"Q8_0", "Q4_0", "Q4_1"};
-    const uint bytes[] = {34, 18, 20};
-    for (int f = 0; f < 6; f++) {
+    const char* names[] = {"Q8_0", "Q4_0", "Q4_1", "Q4_K"};
+    const uint bytes[] = {34, 18, 20, 144};
+    for (int f = 0; f < 8; f++) {
         uint kind = read_u32(), rows = read_u32(), n = read_u32(), k = read_u32();
         auto x = read_floats();
         auto w = read_bytes();
@@ -121,7 +121,8 @@ int main(int argc, char** argv) {
         failures += compare(label, got, want);
         std::fill(got.begin(), got.end(), 0.0f);
         run_groups(wide * ((rows + 63) / 64), 128, [&](uint group, uint t) {
-            auto units = kind == 0 ? block_matmul_units<0> : kind == 1 ? block_matmul_units<1> : block_matmul_units<2>;
+            auto units = kind == 0 ? block_matmul_units<0> : kind == 1 ? block_matmul_units<1>
+                                                 : kind == 2 ? block_matmul_units<2> : block_matmul_units<Q4_K>;
             units(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
                   uint2{group % wide, group / wide}, t, t / 32);
         });
@@ -131,7 +132,8 @@ int main(int argc, char** argv) {
         if (count < 1000) {
             std::fill(got.begin(), got.end(), 0.0f);
             run_groups((count + 3) / 4, 128, [&](uint group, uint t) {
-                block_matmul_lanes_f32(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
+                auto lanes = kind == Q4_K ? block_matmul_lanes_q4_k : block_matmul_lanes_f32;
+                lanes(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
                                        group, t / 32, 4, t % 32);
             });
             snprintf(label, sizeof label, "block_matmul_lanes %s", names[kind]);

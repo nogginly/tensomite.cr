@@ -55,7 +55,7 @@ module Tensomite
                            "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" +
                            PRELUDE + {{ read_file("#{__DIR__}/metal/matrix_units.metal") }}
     private UNITS_KERNELS = {DType::Q8_0 => "block_matmul_units_q8_0", DType::Q4_0 => "block_matmul_units_q4_0",
-                             DType::Q4_1 => "block_matmul_units_q4_1"}
+                             DType::Q4_1 => "block_matmul_units_q4_1", DType::Q4_K => "block_matmul_units_q4_k"}
     # `MTLLanguageVersion4_0`, and the GPU families `MTLGPUFamilyMetal4` and
     # `MTLGPUFamilyApple10`, the M5's.
     private METAL_4       = 4_u64 << 16
@@ -666,11 +666,6 @@ module Tensomite
       dispatch("matmul_chunk_sums_#{matmul_kind(node)}", node.size, [scratch.mtl, output.mtl, bias ? mtl(bias) : output.mtl], [sums, u32(node.size)])
     end
 
-    # Returns true for the block formats with kernels here: all but `Q4_K`.
-    def reads?(dtype : DType) : Bool
-      dtype.quantisable?
-    end
-
     # Encodes an op that reads a block-format tensor and returns true, or false
     # for one with no kernel: `BlockMatMul`, as a pass that quantises each block
     # of the activations and then, as `#block_mode` says, one threadgroup per
@@ -709,7 +704,7 @@ module Tensomite
       dims = Slice[n.to_u32, k.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
       buffers = [metal(w.node.buffer!), scratch, scratch, scratch, output, bias ? metal(bias.node.buffer!) : output]
       offsets, constants = [0, 0, blocks * 4, blocks * 8, 0, 0], [blocks_args(w), dims, u32(node.size)]
-      if block_mode.unordered? && w.dtype.bytes_for(w.view.offset).even?
+      if block_mode.unordered? && !w.dtype.q4_k? && w.dtype.bytes_for(w.view.offset).even?
         per = BlockMatMulMode.lane_outputs(node.size >= LANE_GROUPED_FROM ? 4 : 1)
         groups = (node.size + BLOCK_GROUPS * per - 1) // (BLOCK_GROUPS * per)
         dispatch_groups_at("block_matmul_unordered_f32", groups, 32 * BLOCK_GROUPS, buffers, offsets, constants + [u32(per)])
@@ -764,12 +759,14 @@ module Tensomite
 
     # Returns the lanes kernel `#block_mode` names for a product by *w*, whose
     # rows hold *k* values: `Stream` and `StreamActivations` fall back to
-    # `Loads` unless each row and its offset are whole 16-byte words.
+    # `Loads` unless each row and its offset are whole 16-byte words. `Q4_K` has
+    # a lanes kernel of its own, and none for `Loads`.
     private def lanes_kernel(w : Tensor, k : Int32) : String
       mode = block_mode
-      return "block_matmul_lanes_f32" unless mode.loads? || mode.stream? || mode.stream_activations?
+      lanes = w.dtype.q4_k? ? "block_matmul_lanes_q4_k" : "block_matmul_lanes_f32"
+      return lanes unless mode.loads? || mode.stream? || mode.stream_activations?
       words = (w.dtype.bytes_for(k) % 16).zero? && (w.dtype.bytes_for(w.view.offset) % 16).zero?
-      return "block_matmul_loads_f32" if mode.loads? || !words
+      return w.dtype.q4_k? ? lanes : "block_matmul_loads_f32" if mode.loads? || !words
       mode.stream? ? "block_matmul_stream_f32" : "block_matmul_stream_activations_f32"
     end
 
@@ -779,7 +776,8 @@ module Tensomite
       kind = case tensor.dtype
              when .q8_0? then 0_u32
              when .q4_0? then 1_u32
-             else             2_u32
+             when .q4_1? then 2_u32
+             else             3_u32
              end
       Slice[kind, tensor.dtype.block_bytes.to_u32, tensor.dtype.bytes_for(tensor.view.offset).to_u32].to_unsafe_bytes
     end

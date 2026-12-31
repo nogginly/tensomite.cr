@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs tensomite's Metal kernels for block formats on the CPU and checks that
-# they give the host's bits, for Q8_0, Q4_0 and Q4_1. Exits non-zero on a
+# they give the host's bits, for Q8_0, Q4_0, Q4_1 and Q4_K. Exits non-zero on a
 # mismatch.
 #
 #     scripts/emulate_metal/blocks.sh
@@ -22,7 +22,7 @@ prelude = (metal / "prelude.metal").read_text()
 prelude = prelude.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
 source = (metal / "kernels.metal").read_text()
 report = source[source.index("static void report("):source.index("// Output element i is column i % width")]
-start = source.index("// Block formats (Q8_0, Q4_0, Q4_1)")
+start = source.index("// Block formats (Q8_0,")
 end = source.index("#if __METAL_VERSION__ >= 300")
 out.write_text(prelude + "\n" + report + "\n" + source[start:end])
 # The matrix units' kernels, whose casts and types drop the address space.

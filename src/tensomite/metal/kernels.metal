@@ -894,12 +894,21 @@ TILED_KERNELS(bf16, float, bf16_f32)
 TILED_KERNELS(f16, f16, f16)
 TILED_KERNELS(f16, float, f16_f32)
 
-// Block formats (Q8_0, Q4_0, Q4_1), as ggml stores them: per block of 32, an
-// F16 scale d (and for Q4_1 an F16 minimum m), then the quantised values. Each
-// kernel computes what the host's `Quant` computes, operation for operation.
+// Block formats (Q8_0, Q4_0, Q4_1, Q4_K), as ggml stores them: per block of 32,
+// an F16 scale d (and for Q4_1 an F16 minimum m), then the quantised values.
+// Q4_K's blocks of 256 hold eight groups of 32 (see group_scales), whose nibbles
+// lie two groups to 32 bytes, the even one in the low halves. Where a kernel
+// counts blocks of 32, those are Q4_K's groups. Each kernel computes what the
+// host's `Quant` computes, operation for operation.
 
 // Returns element j of a row of blocks starting at p.
 static float block_value(device const uchar* p, constant Blocks& b, uint j) {
+    if (b.kind == Q4_K) {
+        device const uchar* block = p + (j / 256) * b.bytes;
+        uint g = j / 32 % 8, packed = block[16 + g / 2 * 32 + j % 32];
+        Scales by = group_scales(block, g);
+        return by.scale * float(packed >> g % 2 * 4 & 0x0f) + by.minimum;
+    }
     device const uchar* block = p + (j / 32) * b.bytes;
     uint at = j % 32;
     if (b.kind == 0) return float(as_type<char>(block[2 + at])) * block_half(block);
@@ -928,7 +937,7 @@ kernel void gather_blocks_f32(device const uchar* table [[buffer(0)]],
         dst[i] = 0.0f;
         return;
     }
-    device const uchar* row = table + b.offset + uint(id) * (width / 32) * b.bytes;
+    device const uchar* row = table + b.offset + uint(id) * row_bytes(b, width);
     dst[i] = block_value(row, b, i % width);
 }
 
@@ -984,6 +993,15 @@ static float block_contribution(device const uchar* p, device const char* qb, fl
     return (block_half(p) * sx) * float(low + high) + block_half(p + 2) * mx;
 }
 
+// Returns block_contribution's value for group g of the Q4_K block at p.
+static float group_contribution(device const uchar* p, uint g, device const char* qb, float sx, float mx) {
+    device const uchar* packed = p + 16 + g / 2 * 32;
+    int total = 0;
+    for (uint j = 0; j < 32; j++) total += int(packed[j] >> g % 2 * 4 & 0x0f) * int(qb[j]);
+    Scales by = group_scales(p, g);
+    return (by.scale * sx) * float(total) + by.minimum * mx;
+}
+
 // x · wᵀ for a block-format weight: one thread per output, adding its blocks'
 // contributions in order. For products with outputs enough to fill the GPU.
 // dims is (n, k, biased).
@@ -1000,11 +1018,14 @@ kernel void block_matmul_f32(device const uchar* w [[buffer(0)]],
     if (i >= count) return;
     uint n = dims.x, k = dims.y, blocks = k / 32;
     uint row = i / n, col = i % n;
-    device const uchar* weights = w + b.offset + col * blocks * b.bytes;
+    device const uchar* weights = w + b.offset + col * row_bytes(b, k);
     float sum = 0.0f;
-    for (uint block = 0; block < blocks; block++)
-        sum += block_contribution(weights + block * b.bytes, qs + row * k + block * 32, scales[row * blocks + block],
-                                  sums[row * blocks + block], b.kind);
+    for (uint block = 0; block < blocks; block++) {
+        device const char* qb = qs + row * k + block * 32;
+        float sx = scales[row * blocks + block], mx = sums[row * blocks + block];
+        sum += b.kind == Q4_K ? group_contribution(weights + block / 8 * b.bytes, block % 8, qb, sx, mx)
+                              : block_contribution(weights + block * b.bytes, qb, sx, mx, b.kind);
+    }
     dst[i] = with_bias(sum, bias, col, dims.z);
 }
 
@@ -1053,8 +1074,10 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
     uint row0 = group.y * TILE_ROWS, col0 = group.x * TILE_COLS;
     uint rows = min(TILE_ROWS, m - row0), cols = min(TILE_COLS, n - col0);
     uint t = tid.y * TX + tid.x;
-    // A stored block's words of quantised values, and the bytes before them.
-    uint words = b.kind == 0 ? 8 : 4, head = b.kind == 2 ? 4 : 2;
+    // A stored block's words of quantised values, and the bytes before them. A
+    // pair of Q4_K's groups shares eight words, four for each.
+    bool paired = b.kind == Q4_K;
+    uint words = b.kind == 0 ? 8 : 4, head = b.kind == 2 ? 4 : 2, stride = row_bytes(b, k);
     float total[TILE_SIDE][TILE_SIDE];
     for (uint i = 0; i < TILE_SIDE; i++)
         for (uint j = 0; j < TILE_SIDE; j++) total[i][j] = 0.0f;
@@ -1073,23 +1096,38 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
         }
         for (uint e = t; e < cols * TILE_BLOCKS * words; e += THREADS) {
             uint col = e / (TILE_BLOCKS * words), c = e / words % TILE_BLOCKS, s = e % words;
+            device const uchar* row = w + b.offset + (col0 + col) * stride;
+            if (paired) {
+                s = e % 8;
+                c = c / 2 * 2;
+            }
             if (c >= run) continue;
-            device const ushort* h =
-                (device const ushort*)(w + b.offset + ((col0 + col) * blocks + first + c) * b.bytes + head + 4 * s);
+            uint block = first + c;
+            device const ushort* h = (device const ushort*)(
+                paired ? row + block / 8 * b.bytes + 16 + block % 8 * 16 + 4 * s : row + block * b.bytes + head + 4 * s);
             uint word = uint(h[0]) | uint(h[1]) << 16, to = (c * 8 + s) * (TILE_COLS + 1) + col;
             if (b.kind == 0) {
                 bs[to] = word;
             } else {
                 bs[to] = word & 0x0f0f0f0fu;
-                bs[to + 4 * (TILE_COLS + 1)] = (word >> 4) & 0x0f0f0f0fu;
+                bs[to + (paired ? 8 : 4) * (TILE_COLS + 1)] = (word >> 4) & 0x0f0f0f0fu;
             }
         }
         for (uint e = t; e < cols * TILE_BLOCKS; e += THREADS) {
             uint col = e / TILE_BLOCKS, c = e % TILE_BLOCKS;
             if (c >= run) continue;
-            device const uchar* p = w + b.offset + ((col0 + col) * blocks + first + c) * b.bytes;
-            b_scales[c * (TILE_COLS + 1) + col] = block_half(p);
-            b_minimums[c * (TILE_COLS + 1) + col] = b.kind == 2 ? block_half(p + 2) : 0.0f;
+            uint block = first + c;
+            device const uchar* row = w + b.offset + (col0 + col) * stride;
+            Scales by;
+            if (paired) {
+                by = group_scales(row + block / 8 * b.bytes, block % 8);
+            } else {
+                device const uchar* p = row + block * b.bytes;
+                by.scale = block_half(p);
+                by.minimum = b.kind == 2 ? block_half(p + 2) : 0.0f;
+            }
+            b_scales[c * (TILE_COLS + 1) + col] = by.scale;
+            b_minimums[c * (TILE_COLS + 1) + col] = by.minimum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint c = 0; c < run; c++) {
@@ -1226,6 +1264,59 @@ kernel void block_matmul_lanes_f32(device const uchar* w [[buffer(0)]],
     if (output < count && lane == 0) dst[output] = with_bias(sum, bias, col, dims.z);
 }
 
+// block_matmul_lanes_f32 for Q4_K: lane l takes the pairs of groups l, l + 32
+// and so on, each pair 32 bytes that hold one group's values in their low halves
+// and the next one's in their high, and computes both groups' contributions.
+// The weights must start at a multiple of 4 bytes.
+kernel void block_matmul_lanes_q4_k(device const uchar* w [[buffer(0)]],
+                                    device const float* scales [[buffer(1)]],
+                                    device const float* sums [[buffer(2)]],
+                                    device const char* qs [[buffer(3)]],
+                                    device float* dst [[buffer(4)]],
+                                    device const float* bias [[buffer(5)]],
+                                    constant Blocks& b [[buffer(6)]],
+                                    constant uint3& dims [[buffer(7)]],
+                                    constant uint& count [[buffer(8)]],
+                                    uint group [[threadgroup_position_in_grid]],
+                                    uint simd [[simdgroup_index_in_threadgroup]],
+                                    uint groups [[simdgroups_per_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint output = group * groups + simd;
+    uint i = output < count ? output : count - 1;
+    uint n = dims.x, k = dims.y, pairs = k / 64;
+    uint row = i / n, col = i % n;
+    device const uchar* weights = w + b.offset + col * row_bytes(b, k);
+    float sum = 0.0f;
+    for (uint start = 0; start < pairs; start += 32) {
+        uint pair = start + lane;
+        float even = 0.0f, odd = 0.0f;
+        if (pair < pairs) {
+            device const uchar* p = weights + pair / 4 * b.bytes;
+            device const uchar* packed = p + 16 + pair % 4 * 32;
+            device const char* qb = qs + row * k + pair * 64;
+            int low = 0, high = 0;
+            for (uint j = 0; j < 32; j++) {
+                uint both = packed[j];
+                low += int(both & 0x0f) * int(qb[j]);
+                high += int(both >> 4) * int(qb[j + 32]);
+            }
+            uint g = pair % 4 * 2, at = row * (k / 32) + pair * 2;
+            Scales x = group_scales(p, g), y = group_scales(p, g + 1);
+            even = (x.scale * scales[at]) * float(low) + x.minimum * sums[at];
+            odd = (y.scale * scales[at + 1]) * float(high) + y.minimum * sums[at + 1];
+        }
+        uint run = min(pairs - start, 32u);
+        for (uint j = 0; j < 32; j++) {
+            float first = simd_shuffle(even, ushort(j)), second = simd_shuffle(odd, ushort(j));
+            if (j < run) {
+                sum += first;
+                sum += second;
+            }
+        }
+    }
+    if (output < count && lane == 0) dst[output] = with_bias(sum, bias, col, dims.z);
+}
+
 // Returns the sum of the BYTES bytes at p, a count fixed at compile time, as
 // block_contribution's are, so that the loads compile alike.
 template <uint BYTES>
@@ -1285,10 +1376,10 @@ kernel void block_matmul_loads_f32(device const uchar* w [[buffer(0)]],
 // as 4-byte words, and their scales and d·Σq, as the lanes kernel reads them.
 static float stream_row(device const uchar* w, device const float* scales, device const float* sums,
                         device const char* qs, Blocks b, uint3 dims, uint i, uint lane, bool acts) {
-    uint n = dims.x, k = dims.y, blocks = k / 32, row_bytes = blocks * b.bytes;
-    device const uint4* words = (device const uint4*)(w + b.offset + (i % n) * row_bytes);
+    uint n = dims.x, k = dims.y, blocks = k / 32, bytes = row_bytes(b, k);
+    device const uint4* words = (device const uint4*)(w + b.offset + (i % n) * bytes);
     uint acc = 0;
-    for (uint j = lane; j < row_bytes / 16; j += 32) {
+    for (uint j = lane; j < bytes / 16; j += 32) {
         uint4 v = words[j];
         acc += v.x ^ v.y ^ v.z ^ v.w;
     }

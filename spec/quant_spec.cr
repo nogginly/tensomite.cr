@@ -5,23 +5,6 @@ private def hex_bytes(hex : String) : Bytes
   Bytes.new(hex.size // 2) { |i| hex[2 * i, 2].to_u8(16) }
 end
 
-# Returns *count* `Q4_K` blocks of random bytes, their two scales within a
-# weight's range.
-private def random_q4_k(count : Int32, seed : Int32) : Memory
-  rng = Random.new(seed)
-  size = DType::Q4_K.block_bytes
-  Memory.allocate(DType::Q4_K.bytes_for(count * DType::Q4_K.block_values)).tap do |blocks|
-    blocks.size.times { |i| blocks.pointer[i] = rng.rand(UInt8) }
-    count.times do |block|
-      2.times do |i|
-        bits = F16.new(rng.rand(1e-4..2e-2).to_f32).bits
-        blocks.pointer[block * size + 2 * i] = (bits & 0xff).to_u8
-        blocks.pointer[block * size + 2 * i + 1] = (bits >> 8).to_u8
-      end
-    end
-  end
-end
-
 describe Quant do
   expected = JSON.parse(File.read("#{__DIR__}/fixtures/quant/expected.json"))
   rows = expected["rows"].as_a.map(&.as_a.map(&.as_f.to_f32))
@@ -95,9 +78,9 @@ describe Quant do
     n.times do |col|
       row = values[col * k, k]
       total = (0...k).sum { |j| kept[j].to_f64 * row[j] }
-      # A group's minimum is at most 63 of its block's steps of 0.02, and the
+      # A group's minimum is at most 63 of its block's steps of 0.001, and the
       # activations' sum it multiplies is rounded to `F16`.
-      bound = (0...k // 32).sum { |group| 63 * 2e-2 * kept[group * 32, 32].sum.abs / 1024 }
+      bound = (0...k // 32).sum { |group| 63 * 1e-3 * kept[group * 32, 32].sum.abs / 1024 }
       got[col].should be_close(total, bound + 1e-4)
     end
   end
@@ -227,13 +210,15 @@ describe "Block-format tensors" do
   (DEVICES + GPUS).each do |device|
     it "multiply and gather in Q4_K on #{device.class} as on the CPU" do
       blocks = random_q4_k(7 * 2, 18)
-      results = [CPU.default, device].map do |dev|
+      host, got = {CPU.default, device}.map do |dev|
         weight = Tensor.from_blocks(blocks, [7, 512], DType::Q4_K, dev).slice(0, 1, 7)
         x = Tensor.from(random_values(3 * 512, 19), [3, 512], dev)
         product = x.linear(weight, Tensor.from(random_values(6, 20), [6], dev))
         {product.to_a(Float32), weight.gather(Tensor.from([4, 0], [2], dev)).to_a(Float32)}
       end
-      results[1].should eq results[0]
+      got[1].should eq host[1]
+      # Metal's division may move an activation by a step of its block's scale.
+      got[0].zip(host[0]) { |a, e| a.should be_close(e, 1e-2 * Math.max(1f32, e.abs)) }
     end
   end
 
