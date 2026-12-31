@@ -4,7 +4,7 @@
 # tiles, on Metal's matrix units, and as `Auto` chooses.
 #
 #     crystal run --release bench/block_matmul.cr -- metal [q8_0|q4_0|q4_1|q4_k]
-#     crystal run --release -Dcuda bench/block_matmul.cr -- cuda [q8_0|q4_0|q4_1]
+#     crystal run --release -Dcuda bench/block_matmul.cr -- cuda [q8_0|q4_0|q4_1|q4_k]
 #
 # With `q4_k`, the shapes are Muse Glimmer's instead.
 #

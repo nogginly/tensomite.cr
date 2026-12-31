@@ -1101,8 +1101,7 @@ def quant():
 
 
 def q4_k():
-    """Writes random `Q4_K` super-blocks, with the values `gguf` reads from them
-    and those left once each group's scale and minimum are rounded to `F16`."""
+    """Writes random `Q4_K` super-blocks, with the values `gguf` reads from them."""
     import gguf
     import numpy as np
 
@@ -1125,15 +1124,13 @@ def q4_k():
     values = gguf.quants.dequantize(blocks, kind)
     scales, mins = (halves[:, [i]].astype(np.float32) * codes[:, i] for i in (0, 1))
     assert np.allclose(values.reshape(count, 8, 32), scales[..., None] * q - mins[..., None], atol=1e-6)
-    scales, mins = (part.astype(np.float16).astype(np.float32)[..., None] for part in (scales, mins))
-    rounded = scales * q.astype(np.float32) - mins
     writer = gguf.GGUFWriter(str(out / "q4_k.gguf"), "llama")
     writer.add_tensor("q4_k", blocks, raw_dtype=kind)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    (out / "q4_k.json").write_text(json.dumps({"values": values.reshape(-1).tolist(), "rounded": rounded.reshape(-1).tolist()}))
+    (out / "q4_k.json").write_text(json.dumps({"values": values.reshape(-1).tolist()}))
 
 
 def rounding():

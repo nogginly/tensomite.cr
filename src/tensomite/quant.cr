@@ -94,7 +94,6 @@ module Tensomite
   # `Q4_K` blocks hold 256, in eight groups of 32: a scale `d` and a minimum
   # `dm` (both `F16`), a 6-bit code of each for every group, `s` and `t`, then
   # 4 bits `q` per value; `x = q · (d · s) - dm · t`. They are read, not made.
-  # `#q4_k_to_q4_1` turns them into `Q4_1` for CUDA, which has no kernels for them.
   #
   # It also multiplies by them: `#matmul_reference`, the oracle, and `#matmul`,
   # which gives its bits faster, on `.threads` threads.
@@ -138,40 +137,6 @@ module Tensomite
         when .q4_1? then dequantize_q4_1(source, target)
         when .q4_k? then dequantize_q4_k(source, target)
         else             raise DTypeError.new("#{dtype} is not a block format")
-        end
-      end
-    end
-
-    # Writes *source*, `Q4_K` blocks, into *target* as `Q4_1` blocks,
-    # eight to each. Every value keeps its 4 bits; its scale and minimum are
-    # rounded to `F16`.
-    #
-    # 1. Unpacks the group's codes: 6 bits of the first eight bytes for groups 0
-    #    to 3; for 4 to 7, a nibble of the last four bytes and the 2 bits left
-    #    over in the first eight.
-    # 2. Writes `d · s` and `-dm · t`, each rounded once.
-    # 3. Repacks the values: `Q4_K` interleaves two groups in 32 bytes, one in
-    #    the low nibbles and one in the high, where `Q4_1` pairs value `j` with
-    #    `j + 16` of the same group.
-    def q4_k_to_q4_1(source : Memory, target : Memory) : Nil
-      size, bytes = DType::Q4_K.block_bytes, DType::Q4_1.block_bytes
-      count = source.size // size
-      unless source.size % size == 0 && target.size == count * 8 * bytes
-        raise ArgumentError.new("#{source.size} bytes of Q4_K do not fill #{target.size} of Q4_1")
-      end
-      Quant.in_parallel(count.to_i32, source.size) do |first, stop|
-        (first...stop).each do |i|
-          from = source[i.to_i64 * size, size].bytes
-          to = target[i.to_i64 * 8 * bytes, 8 * bytes].bytes
-          d, dm = read_half(from, 0), read_half(from, 2)
-          8.times do |group|
-            block = to[group * bytes, bytes]
-            s, t = q4_k_codes(from.to_unsafe, group)
-            write_half(block, 0, d * s)
-            write_half(block, 2, -(dm * t))
-            packed, shift = from[16 + group // 2 * 32, 32], group % 2 * 4
-            16.times { |j| block[4 + j] = (packed[j] >> shift & 0x0f) | (packed[j + 16] >> shift & 0x0f) << 4 }
-          end
         end
       end
     end

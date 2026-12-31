@@ -175,36 +175,16 @@ describe "Block-format tensors" do
   end
 
   (DEVICES + GPUS).each do |device|
-    it "read Q4_K from GGUF on #{device.class}, as Q4_1 where its kernels do not read it" do
+    it "read Q4_K from GGUF on #{device.class}" do
       want = JSON.parse(File.read("#{__DIR__}/fixtures/quant/q4_k.json"))
-      values, rounded = {"values", "rounded"}.map { |key| want[key].as_a.map(&.as_f.to_f32) }
+      values = want["values"].as_a.map(&.as_f.to_f32)
       file = GGUF.open("#{__DIR__}/fixtures/quant/q4_k.gguf")
       file.entries["q4_k"].kind.should eq GGUF::Kind::Q4_K
       q = file["q4_k", device]
-      native = device.reads?(DType::Q4_K)
-      q.dtype.should eq(native ? DType::Q4_K : DType::Q4_1)
+      q.dtype.should eq DType::Q4_K
       q.shape.should eq [2, 768]
-      got = q.dequantize.to_a(Float32)
-      got.should eq(native ? values : rounded)
-      values.each_slice(32).with_index do |group, index|
-        bound = group.max_of(&.abs) / 600
-        group.each_with_index { |value, j| got[index * 32 + j].should be_close(value, bound) }
-      end
+      q.dequantize.to_a(Float32).should eq values
     end
-  end
-
-  it "convert Q4_K alike on any number of threads" do
-    source = random_q4_k(3000, 7)
-    threads = Quant.threads
-    results = {1, 4}.map do |count|
-      Quant.threads = count
-      target = Memory.allocate(DType::Q4_1.bytes_for(3000 * DType::Q4_K.block_values))
-      Quant.q4_k_to_q4_1(source, target)
-      target.bytes
-    end
-    results[0].should eq results[1]
-  ensure
-    Quant.threads = threads if threads
   end
 
   (DEVICES + GPUS).each do |device|

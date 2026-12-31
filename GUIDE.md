@@ -636,7 +636,7 @@ It answers at once unless told to think, the reverse of Qwen3: leave out `thinki
 
 In 40 of its 48 layers each position sees only the latest 1,024, itself among them. So `new_cache` has those layers hold little more than their window: a cache of 8,192 positions takes 1.3 GB rather than 5.6, and one of 32,768 takes 2.1 rather than 22.5. The engine makes a cache of the prompt's length and `max_tokens`. A batch cache still holds every position in every layer, 0.7 MB each.
 
-**Muse Glimmer 1.5 30B** is another, `MuseGlimmer`, read from its GGUF file only. `scripts/fetch_muse_glimmer_gguf.sh` downloads it at Q4_K (15.7 GB), which takes 17.4 GB in memory on CUDA, as Q4_1, and about the size of the file elsewhere. `Serve::Engine` loads it:
+**Muse Glimmer 1.5 30B** is another, `MuseGlimmer`, read from its GGUF file only. `scripts/fetch_muse_glimmer_gguf.sh` downloads it at Q4_K (15.7 GB), which takes about as much in memory. `Serve::Engine` loads it:
 
 ```crystal
 engine = Serve::Engine.load("models/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", device: Metal.default)
@@ -666,7 +666,7 @@ Without `whole:`, `cache.rewinds?(length)` says whether the cache can still go b
 
 It reaches 262,144 positions from an original 16,384 through YaRN, which slows the rotary pairs that turn slowest, and by scaling queries past the original context (`RotaryEmbedding::Yarn`). Give `new_cache` the capacity a chat needs, since by default it holds the whole context.
 
-**Quantised tensors.** `DType::Q8_0`, `Q4_0`, `Q4_1` and `Q4_K` are ggml's block formats. Each run of 32 values along a row is stored as small integers sharing one `F16` scale; `Q4_1` also has an `F16` minimum. That costs 8.5, 4.5 and 5 bits a value, against 32 for `F32`. `Q4_K` packs eight such runs in a block of 256 values, their scales and minimums as 6-bit multiples of the block's own, for 4.5 bits a value. It is only read, from GGUF files: `quantize` does not make it. On CUDA a file's `Q4_K` tensors load as `Q4_1`: they keep their 4-bit values, and their scales and minimums are rounded to `F16`.
+**Quantised tensors.** `DType::Q8_0`, `Q4_0`, `Q4_1` and `Q4_K` are ggml's block formats. Each run of 32 values along a row is stored as small integers sharing one `F16` scale; `Q4_1` also has an `F16` minimum. That costs 8.5, 4.5 and 5 bits a value, against 32 for `F32`. `Q4_K` packs eight such runs in a block of 256 values, their scales and minimums as 6-bit multiples of the block's own, for 4.5 bits a value. It is only read, from GGUF files: `quantize` does not make it.
 
 ```crystal
 w = Tensor.from(values, [576, 1536])   # rows of whole blocks of 32

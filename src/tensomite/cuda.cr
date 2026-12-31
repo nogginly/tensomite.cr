@@ -528,7 +528,7 @@ module Tensomite
     # dimensions, or a view `Unview` cannot invert.
     private def launch(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
       return launch_float16(kernels, node, output) if node.float16?
-      return reads_all?(node) && launch_blocks(kernels, node, output) if node.reads_blocks?
+      return launch_blocks(kernels, node, output) if node.reads_blocks?
       return false unless node.gpu_eligible?(MAX_DIMS)
       launch_native(kernels, node, output)
     end
@@ -922,20 +922,12 @@ module Tensomite
       run(kernels["matmul_chunk_sums_#{matmul_kind(node)}"], node.size, scratch, output.pointer, bias_pointer(node), m.to_u32, k.to_u32, n.to_u32, node.size.to_u32)
     end
 
-    # Returns true for the block formats with kernels here: all but `Q4_K`.
-    def reads?(dtype : DType) : Bool
-      dtype.quantisable?
-    end
-
     # Queues the kernels of an op that reads a block-format tensor and returns
     # true, or returns false for one with none: `BlockMatMul`, as a pass that
     # quantises each block of the activations into scratch memory and then, as
     # `#block_mode` says, one block per `BLOCK_TILE` x `BLOCK_TILE` outputs, one
     # warp per output, `BLOCK_WARPS` to a block, or one thread per output; and
     # `Gather`, one thread per output element.
-    # A warp computes one output unless `TENSOMITE_LANE_OUTPUTS` says more:
-    # on the GB10, two or four outputs a warp, sharing their activations, were
-    # no faster than one, which leaves more warps to hide memory's latency.
     private def launch_blocks(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
       return false unless node.dtype.f32? && node.srcs.all? { |src| src.ndim <= MAX_DIMS }
       case node.op
@@ -956,10 +948,7 @@ module Tensomite
           side = BLOCK_TILE // TILE_PATCH
           context.launch(kernels["block_matmul_tiled_f32"], grid, {side, side}, *args)
         elsif !block_mode.thread? && offset.even?
-          per = BlockMatMulMode.lane_outputs(1)
-          groups = (node.size + BLOCK_WARPS * per - 1) // (BLOCK_WARPS * per)
-          name = block_mode.unordered? ? "block_matmul_unordered_f32" : "block_matmul_lanes_f32"
-          context.launch(kernels[name], groups, 32 * BLOCK_WARPS, *args, per.to_u32)
+          launch_lanes(kernels, w.dtype, node.size, args)
         else
           run(kernels["block_matmul_f32"], node.size, *args)
         end
@@ -976,14 +965,31 @@ module Tensomite
       true
     end
 
+    # Queues the lanes kernel for *count* outputs by a weight in *format*, with
+    # the thread kernel's *args*. A warp computes one output unless
+    # `TENSOMITE_LANE_OUTPUTS` says more: on the GB10, two or four outputs a
+    # warp, sharing their activations, were no faster than one, which leaves
+    # more warps to hide memory's latency. `Q4_K` has a kernel of its own, always
+    # of one output a warp and in order.
+    private def launch_lanes(kernels : Kernels, format : DType, count : Int32, args : Tuple) : Nil
+      if format.q4_k?
+        return context.launch(kernels["block_matmul_lanes_q4_k"], (count + BLOCK_WARPS - 1) // BLOCK_WARPS, 32 * BLOCK_WARPS, *args)
+      end
+      per = BlockMatMulMode.lane_outputs(1)
+      blocks = (count + BLOCK_WARPS * per - 1) // (BLOCK_WARPS * per)
+      name = block_mode.unordered? ? "block_matmul_unordered_f32" : "block_matmul_lanes_f32"
+      context.launch(kernels[name], blocks, 32 * BLOCK_WARPS, *args, per.to_u32)
+    end
+
     # Returns the kernels' description of a block-format tensor: its kind (0
-    # Q8_0, 1 Q4_0, 2 Q4_1), the bytes of a block, and the byte offset of the
+    # Q8_0, 1 Q4_0, 2 Q4_1, 3 Q4_K), the bytes of a block, and the byte offset of the
     # first row it views.
     private def block_args(tensor : Tensor) : {UInt32, UInt32, UInt32}
       kind = case tensor.dtype
              when .q8_0? then 0_u32
              when .q4_0? then 1_u32
-             else             2_u32
+             when .q4_1? then 2_u32
+             else             3_u32
              end
       {kind, tensor.dtype.block_bytes.to_u32, tensor.dtype.bytes_for(tensor.view.offset).to_u32}
     end

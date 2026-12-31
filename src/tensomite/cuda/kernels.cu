@@ -2039,20 +2039,59 @@ extern "C" __global__ void band_key_value_grad_f32(const float* q, const float* 
     }
 }
 
-// Block formats (Q8_0, Q4_0, Q4_1), as ggml stores them: per block of 32, an
-// F16 scale d (and for Q4_1 an F16 minimum m), then the quantised values. Each
-// kernel computes what the host's `Quant` computes, operation for operation.
+// Block formats, as ggml stores them. In Q8_0, Q4_0 and Q4_1, per block of 32
+// values, an F16 scale d (and for Q4_1 an F16 minimum m), then the quantised
+// values. In Q4_K, per block of 256, eight groups of 32 (q4_k_scales): 16 bytes
+// of scales, then 32 for each two groups, the even one's values in the low
+// halves of the bytes and the odd one's in the high. Each kernel computes what the host's `Quant` computes, operation for operation.
 // Halves are converted by the helpers under "16-bit floats".
 
 __device__ float block_half(const unsigned char* p) {
     return half_to_float(unsigned(p[0]) | unsigned(p[1]) << 8);
 }
 
-// Returns element j of a row of blocks of `kind` (0 Q8_0, 1 Q4_0, 2 Q4_1)
+// The groups of 32 values in a Q4_K block.
+#define Q4_K 3
+#define Q4_K_GROUPS 8
+
+// Returns the bytes of a row of k values in blocks of `kind` and `bytes`.
+__device__ unsigned int row_bytes(unsigned int kind, unsigned int bytes, unsigned int k) {
+    return k / (kind == Q4_K ? 32 * Q4_K_GROUPS : 32) * bytes;
+}
+
+struct Scales {
+    float scale;
+    float minimum;
+};
+
+// Returns those of group g of the Q4_K block at p: the block's own two, F16s in
+// its first word, times the group's 6-bit codes. The codes of groups 0 to 3 are
+// the low bits of bytes 4 to 7 and 8 to 11; those of 4 to 7 are two bits from
+// the top of those bytes above a nibble of bytes 12 to 15.
+__device__ Scales q4_k_scales(const unsigned char* p, unsigned int g) {
+    unsigned int at = g % 4, s = p[4 + at], t = p[8 + at];
+    if (g < 4) {
+        s &= 0x3fu;
+        t &= 0x3fu;
+    } else {
+        unsigned int low = p[12 + at];
+        s = (low & 0x0fu) | (s >> 6) << 4;
+        t = low >> 4 | (t >> 6) << 4;
+    }
+    return Scales{block_half(p) * float(s), -(block_half(p + 2) * float(t))};
+}
+
+// Returns element j of a row of blocks of `kind` (0 Q8_0, 1 Q4_0, 2 Q4_1, 3 Q4_K)
 // and `bytes` bytes each, starting at p.
 __device__ float block_value(const unsigned char* p, unsigned int kind, unsigned int bytes, unsigned int j) {
-    const unsigned char* block = p + (j / 32) * bytes;
     unsigned int at = j % 32;
+    if (kind == Q4_K) {
+        const unsigned char* block = p + j / 256 * bytes;
+        unsigned int g = j % 256 / 32, both = block[16 + g / 2 * 32 + at];
+        Scales by = q4_k_scales(block, g);
+        return by.scale * float(g % 2 == 0 ? both & 0x0fu : both >> 4) + by.minimum;
+    }
+    const unsigned char* block = p + (j / 32) * bytes;
     if (kind == 0) return float((signed char)block[2 + at]) * block_half(block);
     unsigned int packed = block[(kind == 1 ? 2 : 4) + at % 16];
     unsigned int q = at < 16 ? (packed & 0x0fu) : (packed >> 4);
@@ -2073,7 +2112,7 @@ extern "C" __global__ void gather_blocks_f32(const unsigned char* table, const i
         dst[i] = 0.0f;
         return;
     }
-    const unsigned char* row = table + offset + (unsigned int)id * (width / 32) * bytes;
+    const unsigned char* row = table + offset + (unsigned int)id * row_bytes(kind, bytes, width);
     dst[i] = block_value(row, kind, bytes, i % width);
 }
 
@@ -2121,6 +2160,19 @@ __device__ float block_contribution(const unsigned char* p, const signed char* q
     return (block_half(p) * sx) * float(low + high) + block_half(p + 2) * mx;
 }
 
+// Returns block_contribution's value for the 32 values from 32 * group of the
+// weight row at p, a block or, in Q4_K, a group of one.
+__device__ float group_contribution(const unsigned char* p, const signed char* qb, float sx, float mx,
+                                    unsigned int kind, unsigned int bytes, unsigned int group) {
+    if (kind != Q4_K) return block_contribution(p + group * bytes, qb, sx, mx, kind);
+    const unsigned char* block = p + group / Q4_K_GROUPS * bytes;
+    unsigned int g = group % Q4_K_GROUPS, shift = g % 2 * 4;
+    int total = 0;
+    for (unsigned int j = 0; j < 32; j++) total += int(block[16 + g / 2 * 32 + j] >> shift & 0x0f) * int(qb[j]);
+    Scales by = q4_k_scales(block, g);
+    return (by.scale * sx) * float(total) + by.minimum * mx;
+}
+
 // x · wᵀ for a block-format weight: one thread per output, adding its blocks'
 // contributions in order. For products with outputs enough to fill the GPU.
 extern "C" __global__ void block_matmul_f32(const unsigned char* w, const float* scales, const float* sums,
@@ -2130,11 +2182,11 @@ extern "C" __global__ void block_matmul_f32(const unsigned char* w, const float*
     unsigned int i = thread_index();
     if (i >= count) return;
     unsigned int blocks = k / 32, row = i / n, col = i % n;
-    const unsigned char* weights = w + offset + col * blocks * bytes;
+    const unsigned char* weights = w + offset + col * row_bytes(kind, bytes, k);
     float sum = 0.0f;
     for (unsigned int block = 0; block < blocks; block++)
-        sum += block_contribution(weights + block * bytes, qs + row * k + block * 32, scales[row * blocks + block],
-                                  sums[row * blocks + block], kind);
+        sum += group_contribution(weights, qs + row * k + block * 32, scales[row * blocks + block],
+                                  sums[row * blocks + block], kind, bytes, block);
     dst[i] = with_bias(sum, bias, col);
 }
 
@@ -2220,6 +2272,58 @@ extern "C" __global__ void block_matmul_lanes_f32(const unsigned char* w, const 
     if (lane < per && output < count) dst[output] = with_bias(sum, bias, output % n);
 }
 
+// block_matmul_lanes_f32 for Q4_K, one output a warp. Lane l takes the
+// half-pairs l, l + 32 and so on: 16 bytes that hold half the values of each of
+// two groups.
+//
+// 1. It takes each word's low and high nibbles apart, and multiplies each four
+//    by their group's activations, four products an instruction.
+// 2. Neighbouring lanes hold a pair's two halves: they swap sums, so that the
+//    even lane has the even group's whole sum and the odd lane the odd one's.
+// 3. The lanes put their groups' contributions in shared memory, and lane 0
+//    adds them in order.
+//
+// The weights must start at a multiple of 4 bytes.
+extern "C" __global__ void block_matmul_lanes_q4_k(const unsigned char* w, const float* scales, const float* sums,
+                                                   const signed char* qs, float* dst, const float* bias,
+                                                   unsigned int kind, unsigned int bytes, unsigned int offset,
+                                                   unsigned int n, unsigned int k, unsigned int count) {
+    __shared__ float parts[BLOCK_WARPS * LANE_STRIDE];
+    unsigned int lane = threadIdx.x % 32, warp = threadIdx.x / 32, part = lane % 2;
+    unsigned int output = blockIdx.x * (blockDim.x / 32) + warp, i = min(output, count - 1);
+    unsigned int row = i / n, col = i % n, groups = k / 32;
+    const unsigned char* weights = w + offset + col * row_bytes(kind, bytes, k);
+    float* mine = parts + warp * LANE_STRIDE;
+    float sum = 0.0f;
+    for (unsigned int start = 0; start < groups; start += 32) {
+        unsigned int group = start + lane;
+        const unsigned char* p = weights + group / Q4_K_GROUPS * bytes;
+        int even = 0, odd = 0;
+        if (group < groups) {
+            const int* words = (const int*)(p + 16 + group % Q4_K_GROUPS * 16);
+            const int* a = (const int*)(qs + row * k + group / 2 * 64 + part * 16);
+            for (unsigned int j = 0; j < 4; j++) {
+                int word = words[j];
+                even = __dp4a(word & 0x0f0f0f0f, a[j], even);
+                odd = __dp4a((word >> 4) & 0x0f0f0f0f, a[8 + j], odd);
+            }
+        }
+        int other = __shfl_xor_sync(0xffffffffu, part == 0 ? odd : even, 1);
+        if (group < groups) {
+            unsigned int at = row * groups + group;
+            Scales by = q4_k_scales(p, group % Q4_K_GROUPS);
+            mine[lane] = (by.scale * scales[at]) * float((part == 0 ? even : odd) + other) + by.minimum * sums[at];
+        }
+        __syncwarp();
+        if (lane == 0) {
+            unsigned int run = min(groups - start, 32u);
+            for (unsigned int j = 0; j < run; j++) sum += mine[j];
+        }
+        __syncwarp();
+    }
+    if (lane == 0 && output < count) dst[output] = with_bias(sum, bias, col);
+}
+
 // For measurement only: block_matmul_lanes_f32's work, but each lane keeps one
 // running sum per output over its blocks, and the lanes' sums are added in a
 // tree of shuffles, so the bits can differ from the host's. The loops over
@@ -2280,6 +2384,7 @@ extern "C" __global__ void block_matmul_unordered_f32(const unsigned char* w, co
 //
 // 1. The threads copy those blocks of the tile's activations and weights into
 //    shared memory, each word once, nibbles widened to bytes, with their scales.
+//    Q4_K's groups count as blocks here, two of which share each word.
 // 2. Each thread adds each block's contribution to each of its outputs.
 //
 // A block's integer dot product is exact, and contributions are added in block
@@ -2301,7 +2406,7 @@ extern "C" __global__ void block_matmul_tiled_f32(const unsigned char* w, const 
     unsigned int rows = min(TILE_ROWS, m - row0), cols = min(TILE_COLS, n - col0);
     unsigned int t = threadIdx.y * TX + threadIdx.x;
     // A stored block's words of quantised values, and the bytes before them.
-    unsigned int words = kind == 0 ? 8 : 4, head = kind == 2 ? 4 : 2;
+    unsigned int words = kind == 0 ? 8 : 4, head = kind == 2 ? 4 : 2, stride = row_bytes(kind, bytes, k);
     float total[TILE_SIDE][TILE_SIDE];
 #pragma unroll
     for (unsigned int i = 0; i < TILE_SIDE; i++)
@@ -2323,6 +2428,15 @@ extern "C" __global__ void block_matmul_tiled_f32(const unsigned char* w, const 
         for (unsigned int e = t; e < cols * TILE_BLOCKS * words; e += THREADS) {
             unsigned int c = e / (TILE_BLOCKS * words), b = e / words % TILE_BLOCKS, s = e % words;
             if (b >= run) continue;
+            if (kind == Q4_K) {
+                unsigned int group = first + b, half = b % 2 * 4 + s;
+                int both = word_at(w + offset + (col0 + c) * stride + group / Q4_K_GROUPS * bytes + 16 +
+                                   group % Q4_K_GROUPS / 2 * 32 + 4 * half);
+                int* pair = bs + (b / 2 * 16 + half) * (TILE_COLS + 1) + c;
+                pair[0] = both & 0x0f0f0f0f;
+                pair[8 * (TILE_COLS + 1)] = (both >> 4) & 0x0f0f0f0f;
+                continue;
+            }
             int word = word_at(w + offset + ((col0 + c) * blocks + first + b) * bytes + head + 4 * s);
             int* to = bs + (b * 8 + s) * (TILE_COLS + 1) + c;
             if (kind == 0) {
@@ -2335,6 +2449,13 @@ extern "C" __global__ void block_matmul_tiled_f32(const unsigned char* w, const 
         for (unsigned int e = t; e < cols * TILE_BLOCKS; e += THREADS) {
             unsigned int c = e / TILE_BLOCKS, b = e % TILE_BLOCKS;
             if (b >= run) continue;
+            if (kind == Q4_K) {
+                Scales by = q4_k_scales(w + offset + (col0 + c) * stride + (first + b) / Q4_K_GROUPS * bytes,
+                                        (first + b) % Q4_K_GROUPS);
+                b_scales[b * (TILE_COLS + 1) + c] = by.scale;
+                b_minimums[b * (TILE_COLS + 1) + c] = by.minimum;
+                continue;
+            }
             const unsigned char* p = w + offset + ((col0 + c) * blocks + first + b) * bytes;
             b_scales[b * (TILE_COLS + 1) + c] = block_half(p);
             b_minimums[b * (TILE_COLS + 1) + c] = kind == 2 ? block_half(p + 2) : 0.0f;
