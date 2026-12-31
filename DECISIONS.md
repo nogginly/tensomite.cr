@@ -904,7 +904,7 @@ With it, Qwen3 4B at `Q8_0` decodes after a prompt of 1,024 tokens in 21.1 ms a 
 <a id="decision-fa"></a>
 ## FA: `Q4_K` is read as `Q4_1`
 
-[Decision FD](#decision-fd) replaces this, one device at a time.
+[Decision FD](#decision-fd) replaces this.
 
 A GGUF's `Q4_K` tensors become `Q4_1` as they load, rather than a block format with kernels of its own (decided). Muse Glimmer 1.5 30B's published file, 15.7 GB, holds every matrix in `Q4_K`. That format groups 256 values, with a 6-bit scale and minimum for each 32 of them. `Q4_1` keeps the same 4-bit values with an `F16` scale and minimum for each 32, and runs on every device already, on the M5's matrix units too.
 
@@ -946,7 +946,7 @@ After       |M5 Pro|M5 Pro, llama.cpp|GB10
 
 llama.cpp runs `Q4_K` natively. On the M5 Pro, tensomite's matrix products take 60.6 of the 67 ms and read weights at 273 GB/s, 89% of what the memory gives, so the kernels leave little to gain: the format does. As `Q4_1` a token reads 16.6 GB, as `Q4_K` 14.9, which at the same rate saves 6 ms, and 1.7 GB of memory. The rest of llama.cpp's lead lies elsewhere.
 
-One device at a time, each reading it natively once it has kernels and as `Q4_1` until then:
+Each device reads it natively:
 
 1. **The host** is the oracle. A `Q4_K` block is computed as eight of `Q4_1`'s, over the same quantised activations, one scale to 32 values, so that GPUs keep the pass that makes them. ggml's CPU code shares one scale among 256 there, which is coarser. A product of 6,656 rows of 19,968 values takes 23.1 ms on one thread of a Xeon against `Q4_1`'s 29.3, and about 8 against 9 on four.
 2. **Metal,** on every path: threads, lanes, tiles and the matrix units. The format stores two groups to 32 bytes, one in the low half of each byte and one in the high, so tiles and matrix units stage such pairs, and llama.cpp's kernels read them together too. The lanes kernel is `Q4_K`'s own, so that the other formats' keeps its code, and how it splits a pair decides its speed. These are milliseconds a token for all of Muse Glimmer's products on the M5 Pro, timed kernel by kernel:
@@ -962,7 +962,19 @@ One device at a time, each reading it natively once it has kernels and as `Q4_1`
    Only reading the weights                                |50.4
 
    With whole pairs, a row of 6,656 values fills 81% of the lanes; with halves, 93%. Masking is llama.cpp's way. Adding in order costs 2.2 ms and gives the host's bits, so it stays. A whole token takes 60.7 ms after 64 tokens, against 66.2 as `Q4_1`, and 66.4 after 4,096, against 71.6.
-3. **CUDA.**
+3. **CUDA,** on threads, lanes and tiles. As on Metal, the lanes kernel is `Q4_K`'s own, and a lane takes half a pair and swaps sums with its neighbour; it multiplies four byte pairs an instruction. Milliseconds a token for all of Muse Glimmer's products on the GB10:
+
+   Kernel                                                     |ms
+   -----------------------------------------------------------|----
+   Half a pair a lane (kept)                                  |65.6
+   The same, its groups added in no fixed order               |65.6
+   A group a lane, neighbours reading the same 32 bytes       |70.4
+   A pair a lane                                              |75.7
+   `Q4_1`                                                     |67.2
+
+   Order costs nothing here. A whole token takes 69.3 ms after 64 tokens, against 73.2 as `Q4_1`, and 72.3 after 4,096, against 76.1.
+
+   Loading more at a time does not help. In a second run, where the kernel kept took 60.9 ms and `Q4_1` 65.6, loading each lane's 16 bytes at once took 60.8, and two warps a block 60.7. Loading a block's scales whole too took 74.7, and with two half-pairs loaded ahead 68.6. Runs differ by up to 7%, so only figures of one run compare.
 
 Reading 512 tokens takes 1.81 s against llama.cpp's 1.29. There arithmetic is the limit, not memory, so the format will not close that gap.
 

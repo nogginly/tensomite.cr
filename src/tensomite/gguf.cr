@@ -8,8 +8,7 @@ module Tensomite
   # The file is memory-mapped once. Its metadata is read whole, each value as
   # `JSON::Any`. Tensors are read when asked for, in their own dtype: `F32`,
   # `F16`, `BF16` and the block formats (`Q8_0`, `Q4_0`, `Q4_1`,
-  # `Q4_K`), on a `HostDevice` as realised leaves over the mapping. A device
-  # without kernels for `Q4_K` takes it as `Q4_1`: see `Quant#q4_k_to_q4_1`.
+  # `Q4_K`), on a `HostDevice` as realised leaves over the mapping.
   #
   # ```
   # file = GGUF.open("model.gguf")
@@ -107,15 +106,13 @@ module Tensomite
     end
 
     # Returns tensor *name* as a realised leaf on *device*, in its kind's
-    # `Kind#dtype`, or `Q4_1` for a `Q4_K` one on a device whose kernels do not
-    # read that; raises `KeyError` if absent.
+    # `Kind#dtype`; raises `KeyError` if absent.
     def [](name : String, device : Device = CPU.default) : Tensor
       entry = entries[name]
       count = entry.shape.product(1_i64)
       raise Error.new("#{name}: #{count} elements is over the limit of #{Int32::MAX} for one tensor") if count > Int32::MAX
       bytes = @mapping.memory(entry.offset, entry.bytesize)
       dtype = entry.kind.dtype
-      return converted(bytes, entry.shape, device) if dtype.q4_k? && !device.reads?(dtype)
       aligned = dtype.block? || bytes.pointer.address % dtype.bytes_for(1) == 0
       buffer =
         if device.is_a?(HostDevice) && aligned
@@ -124,21 +121,6 @@ module Tensomite
           device.alloc(bytes.size).tap { |buf| device.upload(buf, @mapping.touch(bytes)) }
         end
       Tensor.new(Node.new(buffer, entry.shape, dtype, device), View.contiguous(entry.shape))
-    end
-
-    # Returns a leaf on *device* of *shape*, the `Q4_K` blocks *bytes* as
-    # `Q4_1`, written in place when the host can see the device's memory.
-    private def converted(bytes : Memory, shape : Array(Int32), device : Device) : Tensor
-      size = DType::Q4_1.bytes_for(shape.product(1_i64))
-      buffer = device.alloc(size)
-      if target = device.map(buffer)
-        Quant.q4_k_to_q4_1(bytes, target[0, size])
-      else
-        target = Memory.allocate(size)
-        Quant.q4_k_to_q4_1(bytes, target)
-        device.upload(buffer, target)
-      end
-      Tensor.new(Node.new(buffer, shape, DType::Q4_1, device), View.contiguous(shape))
     end
 
     # Returns the raw bytes of tensor *name*, without copying.

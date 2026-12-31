@@ -442,7 +442,7 @@ module Tensomite
     # `Unview` cannot invert.
     private def encode(node : Node, output : MetalBuffer) : Bool
       return encode_float16(node, output) if node.float16?
-      return reads_all?(node) && encode_blocks(node, output) if node.reads_blocks?
+      return encode_blocks(node, output) if node.reads_blocks?
       return false unless node.gpu_eligible?(MAX_DIMS)
       encode_f32(node, output)
     end
