@@ -76,6 +76,31 @@ static int __dp4a(int a, int b, int c) {
     return c;
 }
 
+struct alignas(16) int4 {
+    int x, y, z, w;
+};
+struct alignas(16) float4 {
+    float x, y, z, w;
+};
+
+// The tensor cores' product, as matrix_units.cu describes it: each thread posts its
+// words, all meet, each computes its four sums, and all meet again.
+static int tile_a[1024][4], tile_b[1024][2];
+static void multiply_tile(int* c, const int* a, const int* b) {
+    unsigned int t = threadIdx.y * blockDim.x + threadIdx.x, warp = t / 32 * 32, r = t % 32 / 4, s = t % 4;
+    std::memcpy(tile_a[t], a, 16);
+    std::memcpy(tile_b[t], b, 8);
+    block_barrier->arrive_and_wait();
+    for (unsigned int i = 0; i < 4; i++) {
+        c[i] = 0;
+        for (unsigned int word = 0; word < 8; word++) {
+            int x = tile_a[warp + r * 4 + word % 4][word / 4 * 2 + i / 2];
+            c[i] = __dp4a(x, tile_b[warp + (2 * s + i % 2) * 4 + word % 4][word / 4], c[i]);
+        }
+    }
+    block_barrier->arrive_and_wait();
+}
+
 struct Kernel {
     void (*call)(void**);
     bool sync;

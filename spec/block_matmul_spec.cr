@@ -169,7 +169,7 @@ describe "Tensor#linear with block-format weights" do
       end
     end
 
-    {BlockMatMulMode::Tiled => 70, BlockMatMulMode::Units => 70, BlockMatMulMode::Auto => 260}.each do |mode, many|
+    {BlockMatMulMode::Tiled => 70, BlockMatMulMode::Units => 140, BlockMatMulMode::Auto => 260}.each do |mode, many|
       it "gives the CPU's sums on #{gpu.class} in #{mode} mode for #{many} rows, over more than one tile" do
         cols, long = 131, 224
         xs, ws, offsets = random_values(many * long, 6), random_values((cols + 1) * long, 7), random_values(cols, 8)
@@ -237,6 +237,28 @@ describe "Tensor#linear with block-format weights" do
           built = gpu.matrix_units?
           gpu.matrix_units_error.should be_nil
           built.should eq gpu.has_matrix_units?
+        end
+      end
+    {% end %}
+
+    {% if flag?(:cuda) %}
+      if gpu.is_a?(CUDA)
+        [1, 32, 33, 128, 129].each do |many|
+          it "gives the CPU's bits on the tensor cores for #{many} rows, in every format" do
+            # An odd number of groups, but for Q4_K, whose blocks hold eight.
+            {DType::Q8_0, DType::Q4_0, DType::Q4_1, DType::Q4_K}.each do |dtype|
+              long = dtype.q4_k? ? 512 : 224
+              xs, ws = random_values(many * long, 6), random_values(67 * long, 7)
+              expected, got = {CPU.default, gpu}.map do |dev|
+                weight = dtype.q4_k? ? Tensor.from_blocks(random_q4_k(67 * long // 256, 9), [67, long], dtype, dev) : Tensor.from(ws, [67, long], dev).quantize(dtype)
+                input = Tensor.from(xs, [many, long], dev)
+                result = [] of Float32
+                with_block_mode(dev, BlockMatMulMode::Units) { result = input.linear(weight).to_a(Float32) }
+                result
+              end
+              got.should eq expected
+            end
+          end
         end
       end
     {% end %}

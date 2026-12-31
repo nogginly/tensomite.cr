@@ -993,3 +993,56 @@ Positions|GB10   |M5 Pro
 4,096    |85, 528|165, 340
 
 The limit of 256 positions stands (Decision EZ): at 384 the GB10 loses. Below it, fusing saves 1.1 ms a token over the 52 layers: on the M5 Pro, after a prompt of 64, a token takes 66.2 ms, from 67.3.
+
+<a id="decision-ff"></a>
+## FF: quantised prompts on CUDA's tensor cores
+
+Products of many rows by block-format weights run on the GPU's tensor cores from compute capability 8.0 (decided), as they do on the M5's matrix units (Decision EY). On the GB10, Muse Glimmer reads a prompt of 512 at 295.8 tokens/s and llama.cpp at 1,254, though a decoded token takes 69.3 and 65.7 ms. Of the prompt's 1,731 ms, the products take 1,583:
+
+Product                    |ms   |Runs
+---------------------------|-----|----
+`[512,6656]·[39936,6656]ᵀ` |822.7|52  
+`[512,19968]·[6656,19968]ᵀ`|470.1|52  
+`[512,6656]·[8704,6656]ᵀ`  |195.0|52  
+`[512,4096]·[6656,4096]ᵀ`  |91.7 |52  
+
+The `mma` instruction for signed bytes multiplies 16 rows by 8 columns of 32 values: one group, which has one scale on each side. Its sums are whole numbers, so the kernel can scale and add them in order and keep the host's bits.
+
+A probe timed ways to feed it, on the first two products in `Q4_K`. All gave the bits of the library's kernel. Milliseconds, the median of 7 on the GB10:
+
+Outputs a block of threads                        |First|Second
+--------------------------------------------------|-----|------
+`__dp4a`, 64 x 64                                 |15.17|8.07  
+64 x 64                                           |6.39 |3.85  
+128 x 64                                          |6.20 |3.91  
+64 x 64, weights packed                           |5.54 |2.83  
+The same, 8 groups at a time, not 4               |5.95 |3.28  
+128 x 64, packed                                  |5.55 |2.85  
+128 x 64, packed, 32 rows a warp (kept)           |4.74 |2.58  
+The same, reading the next groups ahead           |4.89 |2.64  
+128 x 128, packed, 32 rows a warp, reading ahead  |5.61 |3.88  
+128 x 64 reading ahead, one tile's weights for all|4.77 |2.46  
+128 x 64 reading ahead, sums not scaled           |2.25 |1.15  
+
+- **Packed** weights stay two values to a byte in shared memory, and are taken apart as they are multiplied. That halves their room there and the reads of them.
+- **32 rows a warp** use each weight and scale a warp reads twice.
+- **Neighbouring blocks share columns,** and so weights. In an earlier run, sharing rows took 8.76 ms for the first product, not 6.12.
+- **Memory is not the limit:** the last row but one reads the same few weights throughout, from the cache, and gains little. **Scaling is:** six operations an output for each group, against the two that convert and add, take over half the time. Fewer would change the bits, on every device.
+
+In the library, a prompt of 512 takes 823 ms, not 1,731: 621.8 tokens/s, half of llama.cpp's. The products take 573 ms of it, with the pass that quantises their activations.
+
+Few rows are another matter. `bench/block_matmul.cr`, µs a product with `__dp4a`'s 64 x 64 tiles and on the tensor cores, by rows:
+
+Product                         |32          |64          |128         |512          
+--------------------------------|------------|------------|------------|-------------
+`Q4_K` `[·,6656]·[39936,6656]ᵀ` |1,880, 2,297|1,962, 1,852|3,973, 1,761|15,693, 5,277
+`Q4_K` `[·,19968]·[6656,19968]ᵀ`|1,532, 1,235|1,514, 1,071|2,507, 1,132|9,057, 3,568 
+`Q4_0` `[·,3072]·[4096,3072]ᵀ`  |148, 253    |154, 173    |238, 154    |810, 545     
+`Q4_0` `[·,3072]·[1024,3072]ᵀ`  |106, 246    |111, 166    |117, 137    |330, 250     
+`Q4_0` `[·,4096]·[3072,4096]ᵀ`  |137, 321    |144, 217    |220, 185    |897, 618     
+`Q4_0` `[·,3072]·[9216,3072]ᵀ`  |203, 264    |217, 194    |402, 224    |1,611, 895   
+`Q4_0` `[·,9216]·[3072,9216]ᵀ`  |322, 718    |341, 500    |484, 570    |1,801, 1,379 
+
+The old tiles take much the same time for any rows up to 64, and need a second row of tiles after that. So `Auto` uses the tensor cores from 65 rows: at 64 the smaller products lose on them, and at 128 a Ministral 3 layer's take 1.63 ms against 1.98. Rows between are not measured. Small products gain less at 512 as well, 1.3 to 1.8 times.
+
+The kernels are a file of their own, `cuda/matrix_units.cu`, compiled for one format on its first such product: with the others, all four would add 1.9 s to the start of every program on a Xeon, where one takes 0.3.

@@ -96,7 +96,7 @@ src/tensomite/f16.cr, bf16.cr   F16 and BF16: half-precision values, converted t
 src/tensomite/quant.cr      Quant: block formats, the oracle and threaded quantised matmul, gathers
 src/tensomite/profile_report.cr  ProfileReport: the GPU profilers' Markdown tables
 src/tensomite/cuda.cr       opt-in CUDA (-Dcuda): versions, GPUs, NVRTC, contexts, the device
-src/tensomite/cuda/         lib.cr (libcuda and libnvrtc), kernels.cu and prelude.cu (CUDA C++ source), report.cr (profiles)
+src/tensomite/cuda/         lib.cr (libcuda and libnvrtc), prelude.cu, blocks.cu, kernels.cu and matrix_units.cu (CUDA C++ source), report.cr (profiles)
 src/tensomite/devices/      host.cr (shared host kernels), then one file per pure-Crystal device
 src/tensomite/blas.cr       opt-in BLAS binding and device; not required by src/tensomite.cr
 src/tensomite/metal.cr      opt-in Metal device (Apple Silicon); not required by src/tensomite.cr
@@ -314,7 +314,7 @@ crystal spec -Dcuda spec/cuda_spec.cr
 **Without a GPU,** `scripts/cuda_stub/setup.sh DIR` prepares `DIR`:
 - NVRTC from PyPI;
 - a stand-in `libcuda` (`libcuda.c`): one "GPU", named `tensomite host stub`, whose memory is host memory;
-- `libkernels.so`: `src/tensomite/cuda/prelude.cu`, `kernels.cu` and the CUDA C++ of every `Tensomite.kernel` (printed by `macro_kernels.cr`, which needs `crystal`), compiled as host C++ behind `emulate.h`, with a registry of the kernels that `register.py` writes.
+- `libkernels.so`: `src/tensomite/cuda/prelude.cu`, `blocks.cu`, `kernels.cu`, `matrix_units.cu` and the CUDA C++ of every `Tensomite.kernel` (printed by `macro_kernels.cr`, which needs `crystal`), compiled as host C++ behind `emulate.h`, with a registry of the kernels that `register.py` writes.
 
 ```sh
 dir=$(scripts/cuda_stub/setup.sh /tmp/tensomite-cuda | tail -1)

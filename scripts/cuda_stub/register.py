@@ -4,7 +4,7 @@ A kernel is a function declared `extern "C" __global__`, or one a
 MATMUL_SERIAL, CHUNK_SUMS, MATMUL_SPLIT, MATMUL_CHUNKS, TILED or TILED_CHUNKS
 macro defines, or one of the _f32, _bf16 and _f16 kernels a BINARY, UNARY or
 FOR_FLOATS line defines. One that uses shared memory, directly or through
-the tiled matmul templates, or warp shuffles, is marked to
+the tiled matmul templates or units_matmul, or warp shuffles, is marked to
 run its threads as OS threads: every kernel that synchronises its threads
 shares memory between them, and may reach __syncthreads or a shuffle through a
 helper or a macro.
@@ -30,4 +30,4 @@ parts = re.split(r'(?=^extern "C" __global__ void )', source, flags=re.M)
 for part in parts:
     match = re.match(r'extern "C" __global__ void (\w+)\(', part)
     if match:
-        print(f"REGISTER({match.group(1)}, {'true' if '__shared__' in part or '__syncthreads' in part or 'matmul_tiled' in part or '__shfl' in part else 'false'})")
+        print(f"REGISTER({match.group(1)}, {'true' if '__shared__' in part or '__syncthreads' in part or 'matmul_tiled' in part or 'units_matmul' in part or '__shfl' in part else 'false'})")
