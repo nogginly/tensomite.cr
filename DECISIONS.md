@@ -949,7 +949,19 @@ llama.cpp runs `Q4_K` natively. On the M5 Pro, tensomite's matrix products take 
 One device at a time, each reading it natively once it has kernels and as `Q4_1` until then:
 
 1. **The host** is the oracle. A `Q4_K` block is computed as eight of `Q4_1`'s, over the same quantised activations, one scale to 32 values, so that GPUs keep the pass that makes them. ggml's CPU code shares one scale among 256 there, which is coarser. A product of 6,656 rows of 19,968 values takes 23.1 ms on one thread of a Xeon against `Q4_1`'s 29.3, and about 8 against 9 on four.
-2. **Metal,** on every path: threads, lanes, tiles and the matrix units. The format stores two groups to 32 bytes, one in the low half of each byte and one in the high, so a lane takes such a pair, and tiles and matrix units stage pairs; llama.cpp's kernels read them together too. The lanes kernel is `Q4_K`'s own, so that the other formats' keeps its code.
+2. **Metal,** on every path: threads, lanes, tiles and the matrix units. The format stores two groups to 32 bytes, one in the low half of each byte and one in the high, so tiles and matrix units stage such pairs, and llama.cpp's kernels read them together too. The lanes kernel is `Q4_K`'s own, so that the other formats' keeps its code, and how it splits a pair decides its speed. These are milliseconds a token for all of Muse Glimmer's products on the M5 Pro, timed kernel by kernel:
+
+   Kernel                                                  |ms
+   --------------------------------------------------------|----
+   A pair a lane, byte by byte                             |62.0
+   Half a pair a lane, byte by byte                        |59.6
+   Half a pair, by 32-bit words                            |56.0
+   Half a pair, by 16-bit words masked in place (kept)     |53.0
+   The same, its groups added in no fixed order            |50.8
+   `Q4_1`                                                  |60.2–62.4
+   Only reading the weights                                |50.4
+
+   With whole pairs, a row of 6,656 values fills 81% of the lanes; with halves, 93%. Masking is llama.cpp's way. Adding in order costs 2.2 ms and gives the host's bits, so it stays.
 3. **CUDA.**
 
 Reading 512 tokens takes 1.81 s against llama.cpp's 1.29. There arithmetic is the limit, not memory, so the format will not close that gap.

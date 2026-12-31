@@ -1264,9 +1264,18 @@ kernel void block_matmul_lanes_f32(device const uchar* w [[buffer(0)]],
     if (output < count && lane == 0) dst[output] = with_bias(sum, bias, col, dims.z);
 }
 
-// block_matmul_lanes_f32 for Q4_K: lane l takes the pairs of groups l, l + 32
-// and so on, each pair 32 bytes that hold one group's values in their low halves
-// and the next one's in their high, and computes both groups' contributions.
+// block_matmul_lanes_f32 for Q4_K, whose pairs of groups share 32 bytes, one
+// group's values in the low halves and the next one's in the high. Lane l takes
+// the half-pairs l, l + 32 and so on, 16 bytes each:
+//
+// 1. It reads them as 16-bit words and masks each word's four values in place,
+//    multiplies them by their activations, and sums by place in the word. A
+//    sum is a multiple of its place's power of two, below 2^24 times it, so it
+//    is exact in F32, and so is taking the power out.
+// 2. Neighbouring lanes hold a pair's two halves: they swap sums, so that the
+//    even lane has the even group's whole sum and the odd lane the odd one's.
+// 3. The groups' contributions are added in order.
+//
 // The weights must start at a multiple of 4 bytes.
 kernel void block_matmul_lanes_q4_k(device const uchar* w [[buffer(0)]],
                                     device const float* scales [[buffer(1)]],
@@ -1283,35 +1292,39 @@ kernel void block_matmul_lanes_q4_k(device const uchar* w [[buffer(0)]],
                                     uint lane [[thread_index_in_simdgroup]]) {
     uint output = group * groups + simd;
     uint i = output < count ? output : count - 1;
-    uint n = dims.x, k = dims.y, pairs = k / 64;
-    uint row = i / n, col = i % n;
+    uint n = dims.x, k = dims.y, blocks = k / 32;
+    uint row = i / n, col = i % n, part = lane % 2;
     device const uchar* weights = w + b.offset + col * row_bytes(b, k);
     float sum = 0.0f;
-    for (uint start = 0; start < pairs; start += 32) {
-        uint pair = start + lane;
+    for (uint start = 0; start < blocks; start += 32) {
+        uint block = start + lane;
+        device const uchar* p = weights + block / 8 * b.bytes;
         float even = 0.0f, odd = 0.0f;
-        if (pair < pairs) {
-            device const uchar* p = weights + pair / 4 * b.bytes;
-            device const uchar* packed = p + 16 + pair % 4 * 32;
-            device const char* qb = qs + row * k + pair * 64;
-            int low = 0, high = 0;
-            for (uint j = 0; j < 32; j++) {
-                uint both = packed[j];
-                low += int(both & 0x0f) * int(qb[j]);
-                high += int(both >> 4) * int(qb[j + 32]);
+        if (block < blocks) {
+            device const ushort* words = (device const ushort*)(p + 16 + block % 8 * 16);
+            device const char* qb = qs + row * k + block / 2 * 64 + part * 16;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (uint j = 0; j < 8; j++) {
+                uint word = words[j];
+                s0 += float(word & 0x000fu) * float(qb[2 * j]);
+                s1 += float(word & 0x00f0u) * float(qb[2 * j + 32]);
+                s2 += float(word & 0x0f00u) * float(qb[2 * j + 1]);
+                s3 += float(word & 0xf000u) * float(qb[2 * j + 33]);
             }
-            uint g = pair % 4 * 2, at = row * (k / 32) + pair * 2;
-            Scales x = group_scales(p, g), y = group_scales(p, g + 1);
-            even = (x.scale * scales[at]) * float(low) + x.minimum * sums[at];
-            odd = (y.scale * scales[at + 1]) * float(high) + y.minimum * sums[at + 1];
+            even = s0 + s2 / 256.0f;
+            odd = s1 / 16.0f + s3 / 4096.0f;
         }
-        uint run = min(pairs - start, 32u);
+        float other = simd_shuffle(part == 0 ? odd : even, ushort(lane ^ 1));
+        float mine = 0.0f;
+        if (block < blocks) {
+            uint at = row * blocks + block;
+            Scales by = group_scales(p, block % 8);
+            mine = (by.scale * scales[at]) * ((part == 0 ? even : odd) + other) + by.minimum * sums[at];
+        }
+        uint run = min(blocks - start, 32u);
         for (uint j = 0; j < 32; j++) {
-            float first = simd_shuffle(even, ushort(j)), second = simd_shuffle(odd, ushort(j));
-            if (j < run) {
-                sum += first;
-                sum += second;
-            }
+            float value = simd_shuffle(mine, ushort(j));
+            if (j < run) sum += value;
         }
     }
     if (output < count && lane == 0) dst[output] = with_bias(sum, bias, col, dims.z);
