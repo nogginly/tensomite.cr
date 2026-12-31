@@ -128,12 +128,178 @@ __device__ __forceinline__ void tensor_tiles(const unsigned char* w, const float
                                                              a_scales, a_sums, b_scales, b_minimums);                 \
     }
 
-VARIANT(tiles_64_64_columns, 4, 64, 4, false, NOTHING)
 VARIANT(tiles_64_64, 4, 64, 4, true, NOTHING)
-VARIANT(tiles_64_64_long, 4, 64, 8, true, NOTHING)
-VARIANT(tiles_64_128, 4, 128, 4, true, NOTHING)
 VARIANT(tiles_128_64, 8, 64, 4, true, NOTHING)
-VARIANT(tiles_128_128, 8, 128, 4, true, NOTHING)
-VARIANT(tiles_128_128_short, 8, 128, 2, true, NOTHING)
-VARIANT(tiles_128_128_unscaled, 8, 128, 4, true, SCALES)
-VARIANT(tiles_128_128_unstaged, 8, 128, 4, true, STAGING)
+
+// What bounds the speed of the packed tiles: nothing left out, sums added
+// without their scales, or every tile given the weights of the first, which stay
+// in the GPU's cache.
+enum Without { NONE, SCALING, MEMORY };
+
+// What a block of threads stages for STAGE groups of a tile's HIGH rows and WIDE
+// columns, 16 bytes at a time. Weights stay packed, two groups to 32 bytes, so
+// they take half the room.
+template <unsigned int THREADS, unsigned int HIGH, unsigned int WIDE, unsigned int STAGE, Without WITHOUT>
+struct Stage {
+    static constexpr unsigned int A_LINES = HIGH * STAGE * 2 / THREADS, B_LINES = WIDE * STAGE / THREADS;
+    static constexpr unsigned int A_SCALES = HIGH * STAGE / THREADS, B_SCALES = WIDE * STAGE / THREADS;
+    static constexpr unsigned int A_STRIDE = STAGE * 8 + 4, B_STRIDE = STAGE * 4 + 4;
+    int4 a[A_LINES], b[B_LINES];
+    float scales[A_SCALES], sums[A_SCALES];
+    Scales by[B_SCALES];
+
+    // Reads this thread's share of the groups from *first* on.
+    __device__ __forceinline__ void fetch(const unsigned char* w, const float* from_scales, const float* from_sums,
+                                          const signed char* qs, unsigned int t, unsigned int first, unsigned int row0,
+                                          unsigned int col0, unsigned int rows, unsigned int cols, unsigned int k,
+                                          unsigned int bytes) {
+        unsigned int stride = row_bytes(Q4_K, bytes, k);
+        const unsigned char* tile = w + (WITHOUT == MEMORY ? 0 : col0) * stride + first / Q4_K_GROUPS * bytes;
+#pragma unroll
+        for (unsigned int i = 0; i < A_LINES; i++) {
+            unsigned int e = t + i * THREADS, at = e / (STAGE * 2);
+            if (at < rows) a[i] = ((const int4*)(qs + (row0 + at) * k + first * 32))[e % (STAGE * 2)];
+        }
+#pragma unroll
+        for (unsigned int i = 0; i < A_SCALES; i++) {
+            unsigned int e = t + i * THREADS, at = e / STAGE, from = (row0 + at) * (k / 32) + first + e % STAGE;
+            if (at < rows) {
+                scales[i] = from_scales[from];
+                sums[i] = from_sums[from];
+            }
+        }
+#pragma unroll
+        for (unsigned int i = 0; i < B_LINES; i++) {
+            unsigned int e = t + i * THREADS, at = e / STAGE;
+            if (at < cols) {
+                b[i] = ((const int4*)(tile + at * stride + 16 + first % Q4_K_GROUPS * 16))[e % STAGE];
+                by[i] = q4_k_scales(tile + at * stride, first % Q4_K_GROUPS + e % STAGE);
+            }
+        }
+    }
+
+    // Writes what fetch read to shared memory.
+    __device__ __forceinline__ void store(unsigned int t, int4* as, int4* bs, float* a_scales, float* a_sums,
+                                          float4* b_scales) const {
+#pragma unroll
+        for (unsigned int i = 0; i < A_LINES; i++) {
+            unsigned int e = t + i * THREADS;
+            as[e / (STAGE * 2) * (A_STRIDE / 4) + e % (STAGE * 2)] = a[i];
+        }
+#pragma unroll
+        for (unsigned int i = 0; i < A_SCALES; i++) {
+            unsigned int e = t + i * THREADS;
+            a_scales[e % STAGE * HIGH + e / STAGE] = scales[i];
+            a_sums[e % STAGE * HIGH + e / STAGE] = sums[i];
+        }
+#pragma unroll
+        for (unsigned int i = 0; i < B_LINES; i++) {
+            unsigned int e = t + i * THREADS;
+            bs[e / STAGE * (B_STRIDE / 4) + e % STAGE] = b[i];
+            float* to = (float*)b_scales + (e % STAGE * WIDE + e / STAGE) * 2;
+            to[0] = by[i].scale;
+            to[1] = by[i].minimum;
+        }
+    }
+};
+
+// tensor_tiles with packed weights: each of WARPS warps computes TILES times 16
+// rows, reading a column's weights and scales once for all of them. AHEAD reads
+// the next groups before it multiplies the present ones, so that the wait for
+// memory overlaps the arithmetic.
+template <unsigned int WARPS, unsigned int TILES, unsigned int WIDE, unsigned int STAGE, bool AHEAD, Without WITHOUT>
+__device__ __forceinline__ void packed_tiles(const unsigned char* w, const float* scales, const float* sums,
+                                             const signed char* qs, float* dst, unsigned int bytes, unsigned int n,
+                                             unsigned int k, unsigned int count, int4* as, int4* bs, float* a_scales,
+                                             float* a_sums, float4* b_scales) {
+    constexpr unsigned int HIGH = 16 * WARPS * TILES, THREADS = 32 * WARPS, ACROSS = WIDE / 8;
+    typedef Stage<THREADS, HIGH, WIDE, STAGE, WITHOUT> Staged;
+    unsigned int t = threadIdx.x, r = t % 32 / 4, s = t % 4, row = t / 32 * 16 * TILES + r;
+    unsigned int m = count / n, groups = k / 32, row0 = blockIdx.x * HIGH, col0 = blockIdx.y * WIDE;
+    unsigned int rows = min(HIGH, m - row0), cols = min(WIDE, n - col0);
+    float total[TILES][ACROSS][4];
+#pragma unroll
+    for (unsigned int i = 0; i < TILES * ACROSS * 4; i++) total[i / (ACROSS * 4)][i / 4 % ACROSS][i % 4] = 0.0f;
+    Staged staged;
+    if (AHEAD) staged.fetch(w, scales, sums, qs, t, 0, row0, col0, rows, cols, k, bytes);
+    for (unsigned int first = 0; first < groups; first += STAGE) {
+        if (!AHEAD) staged.fetch(w, scales, sums, qs, t, first, row0, col0, rows, cols, k, bytes);
+        staged.store(t, as, bs, a_scales, a_sums, b_scales);
+        __syncthreads();
+        if (AHEAD && first + STAGE < groups)
+            staged.fetch(w, scales, sums, qs, t, first + STAGE, row0, col0, rows, cols, k, bytes);
+#pragma unroll
+        for (unsigned int pair = 0; pair < STAGE / 2; pair++) {
+            int a[2][TILES][4];
+            float sx[2][TILES][2], mx[2][TILES][2];
+#pragma unroll
+            for (unsigned int i = 0; i < 2 * TILES; i++) {
+                unsigned int half = i % 2, tile = i / 2, at = row + tile * 16, g = pair * 2 + half;
+                const int* mine = (const int*)as + at * Staged::A_STRIDE + g * 8 + s;
+                a[half][tile][0] = mine[0];
+                a[half][tile][1] = mine[8 * Staged::A_STRIDE];
+                a[half][tile][2] = mine[4];
+                a[half][tile][3] = mine[8 * Staged::A_STRIDE + 4];
+                sx[half][tile][0] = a_scales[g * HIGH + at];
+                sx[half][tile][1] = a_scales[g * HIGH + at + 8];
+                mx[half][tile][0] = a_sums[g * HIGH + at];
+                mx[half][tile][1] = a_sums[g * HIGH + at + 8];
+            }
+#pragma unroll
+            for (unsigned int j = 0; j < ACROSS; j++) {
+                const int* theirs = (const int*)bs + (j * 8 + r) * Staged::B_STRIDE + pair * 8 + s;
+                int low = theirs[0], high = theirs[4];
+#pragma unroll
+                for (unsigned int half = 0; half < 2; half++) {
+                    int b[2] = {(low >> (4 * half)) & 0x0f0f0f0f, (high >> (4 * half)) & 0x0f0f0f0f};
+                    float4 both = b_scales[(pair * 2 + half) * (WIDE / 2) + j * 4 + s];
+#pragma unroll
+                    for (unsigned int tile = 0; tile < TILES; tile++) {
+                        int c[4];
+                        multiply_tile(c, a[half][tile], b);
+#pragma unroll
+                        for (unsigned int i = 0; i < 4; i++) {
+                            float scale = i % 2 ? both.z : both.x, minimum = i % 2 ? both.w : both.y;
+                            total[tile][j][i] += WITHOUT == SCALING ? float(c[i])
+                                                                   : (scale * sx[half][tile][i / 2]) * float(c[i]) +
+                                                                         minimum * mx[half][tile][i / 2];
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned int tile = 0; tile < TILES; tile++)
+#pragma unroll
+        for (unsigned int j = 0; j < ACROSS; j++)
+#pragma unroll
+            for (unsigned int i = 0; i < 4; i++) {
+                unsigned int at = row + tile * 16 + i / 2 * 8, col = j * 8 + 2 * s + i % 2;
+                if (at < rows && col < cols) dst[(row0 + at) * n + col0 + col] = total[tile][j][i];
+            }
+}
+
+#define PACKED(name, warps, tiles, wide, stage, ahead, without)                                                       \
+    extern "C" __global__ void name(const unsigned char* w, const float* scales, const float* sums,                   \
+                                    const signed char* qs, float* dst, const float* bias, unsigned int kind,          \
+                                    unsigned int bytes, unsigned int offset, unsigned int n, unsigned int k,          \
+                                    unsigned int count) {                                                             \
+        __shared__ int4 as[16 * warps * tiles * (stage * 2 + 1)], bs[wide * (stage + 1)];                             \
+        __shared__ float a_scales[16 * warps * tiles * stage], a_sums[16 * warps * tiles * stage];                    \
+        __shared__ float4 b_scales[wide / 2 * stage];                                                                 \
+        packed_tiles<warps, tiles, wide, stage, ahead, without>(w, scales, sums, qs, dst, bytes, n, k, count, as, bs, \
+                                                                a_scales, a_sums, b_scales);                          \
+    }
+
+PACKED(packed_64_64, 4, 1, 64, 4, false, NONE)
+PACKED(packed_64_64_long, 4, 1, 64, 8, false, NONE)
+PACKED(packed_128_64, 8, 1, 64, 4, false, NONE)
+PACKED(packed_128_64_paired, 4, 2, 64, 4, false, NONE)
+PACKED(packed_64_64_ahead, 4, 1, 64, 4, true, NONE)
+PACKED(packed_128_64_ahead, 8, 1, 64, 4, true, NONE)
+PACKED(packed_128_64_paired_ahead, 4, 2, 64, 4, true, NONE)
+PACKED(packed_128_128_paired_ahead, 4, 2, 128, 4, true, NONE)
+PACKED(packed_128_64_unscaled, 4, 2, 64, 4, true, SCALING)
+PACKED(packed_128_64_cached, 4, 2, 64, 4, true, MEMORY)

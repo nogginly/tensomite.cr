@@ -21,21 +21,27 @@ module TensorCores
   # The products, as {name, k, n}.
   SHAPES = [{"mlp in", 6656, 39_936}, {"mlp down", 19_968, 6656}]
 
-  # A kernel to time, with the rows and columns of a block of threads' outputs.
-  # With *rows_first*, blocks of threads are numbered along the rows first.
-  record Variant, name : String, kernel : String, rows : Int32, cols : Int32, rows_first : Bool = true
+  # A kernel to time, with the warps of a block of threads, and the rows and
+  # columns of its outputs.
+  record Variant, name : String, kernel : String, warps : Int32, rows : Int32, cols : Int32
 
+  # "Packed" weights are staged two groups to 32 bytes; "32 rows a warp" uses each
+  # weight a warp reads for 32 rows, not 16; "ahead" reads the next groups while
+  # it multiplies the present ones.
   VARIANTS = [
-    Variant.new("the library's, 64 x 64", "block_matmul_tiled_f32", 64, 64, false),
-    Variant.new("64 rows x 64, columns first", "tiles_64_64_columns", 64, 64, false),
-    Variant.new("64 x 64", "tiles_64_64", 64, 64),
-    Variant.new("64 x 64, 8 groups a stage", "tiles_64_64_long", 64, 64),
-    Variant.new("64 x 128", "tiles_64_128", 64, 128),
-    Variant.new("128 x 64", "tiles_128_64", 128, 64),
-    Variant.new("128 x 128", "tiles_128_128", 128, 128),
-    Variant.new("128 x 128, 2 groups a stage", "tiles_128_128_short", 128, 128),
-    Variant.new("128 x 128, sums not scaled", "tiles_128_128_unscaled", 128, 128),
-    Variant.new("128 x 128, staged once", "tiles_128_128_unstaged", 128, 128),
+    Variant.new("the library's, 64 x 64", "block_matmul_tiled_f32", 8, 64, 64),
+    Variant.new("64 x 64", "tiles_64_64", 4, 64, 64),
+    Variant.new("128 x 64", "tiles_128_64", 8, 128, 64),
+    Variant.new("64 x 64, packed", "packed_64_64", 4, 64, 64),
+    Variant.new("64 x 64, packed, 8 groups a stage", "packed_64_64_long", 4, 64, 64),
+    Variant.new("128 x 64, packed", "packed_128_64", 8, 128, 64),
+    Variant.new("128 x 64, packed, 32 rows a warp", "packed_128_64_paired", 4, 128, 64),
+    Variant.new("64 x 64, packed, ahead", "packed_64_64_ahead", 4, 64, 64),
+    Variant.new("128 x 64, packed, ahead", "packed_128_64_ahead", 8, 128, 64),
+    Variant.new("128 x 64, packed, 32 rows a warp, ahead", "packed_128_64_paired_ahead", 4, 128, 64),
+    Variant.new("128 x 128, packed, 32 rows a warp, ahead", "packed_128_128_paired_ahead", 4, 128, 128),
+    Variant.new("128 x 64, 32 rows, ahead, sums not scaled", "packed_128_64_unscaled", 4, 128, 64),
+    Variant.new("128 x 64, 32 rows, ahead, one tile's weights", "packed_128_64_cached", 4, 128, 64),
   ]
 
   # Returns Q4_K blocks for *n* rows of *k* values: 8,191 random bytes repeated,
@@ -66,9 +72,11 @@ module TensorCores
     # Queues *variant* for a product of `ROWS` rows and *n* columns.
     def self.launch(context : CUDA::Context, function : Void*, variant : Variant, n : Int32, args : Tuple) : Nil
       down, across = (ROWS + variant.rows - 1) // variant.rows, (n + variant.cols - 1) // variant.cols
-      grid = variant.rows_first ? {down, across, 1} : {across, down, 1}
-      threads = variant.kernel.starts_with?("tiles") ? {variant.rows * 2, 1} : {16, 16}
-      context.launch(function, grid, threads, *args)
+      if variant.kernel.starts_with?("block")
+        context.launch(function, {across, down, 1}, {16, 16}, *args)
+      else
+        context.launch(function, {down, across, 1}, {variant.warps * 32, 1}, *args)
+      end
     end
 
     # Prints the table's rows for a product of *n* and *k*. The variants take
