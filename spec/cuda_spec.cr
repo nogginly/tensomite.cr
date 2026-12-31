@@ -49,7 +49,7 @@ require "./spec_helper"
     it "compiles the device's kernels without per-thread local memory" do
       # Indexing a kernel argument, such as a view, by a value known only at run
       # time copies the argument to each thread's local memory first.
-      source = {"prelude.cu", "kernels.cu"}.join { |file| File.read("#{__DIR__}/../src/tensomite/cuda/#{file}") }
+      source = {"prelude.cu", "blocks.cu", "kernels.cu"}.join { |file| File.read("#{__DIR__}/../src/tensomite/cuda/#{file}") }
       ptx = CUDA.compile(source, CUDA.supported_archs.min)
       ptx.should contain ".entry unview_f32"
       ptx.should_not contain ".local"

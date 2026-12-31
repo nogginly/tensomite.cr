@@ -1,7 +1,7 @@
 # Times quantised products on a GPU, on the GPU alone: the shapes of Ministral 3
 # 3B's layers, by the number of rows, then its output head for one row and four,
 # as decoding computes it. Each is run one thread per output, on lanes, on
-# tiles, on Metal's matrix units, and as `Auto` chooses.
+# tiles, on the GPU's matrix units, and as `Auto` chooses.
 #
 #     crystal run --release bench/block_matmul.cr -- metal [q8_0|q4_0|q4_1|q4_k]
 #     crystal run --release -Dcuda bench/block_matmul.cr -- cuda [q8_0|q4_0|q4_1|q4_k]
@@ -35,9 +35,10 @@ SHAPES = [
 ]
 
 # Muse Glimmer's products.
+WIDE_ROWS   = [1, 4, 8, 16, 32, 64, 128, 512]
 WIDE_SHAPES = [
-  {"mlp in", 6656, 39_936, [1, 4, 16, 512]},
-  {"mlp down", 19_968, 6656, [1, 4, 16, 512]},
+  {"mlp in", 6656, 39_936, WIDE_ROWS},
+  {"mlp down", 19_968, 6656, WIDE_ROWS},
   {"head", 6656, 131_072, [1]},
 ]
 

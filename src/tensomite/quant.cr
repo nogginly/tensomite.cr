@@ -4,9 +4,9 @@ module Tensomite
   # give the host's bits and differ only in speed; the others are for measurement only.
   enum BlockMatMulMode
     # Whichever is fastest for the product's rows and outputs: tiles for many of
-    # both, from limits each device sets, on the GPU's matrix units if Metal has
-    # them; otherwise lanes on CUDA and, on Metal,
-    # lanes or threads as `#lanes?` says.
+    # both, from limits each device sets, on the GPU's matrix units if it has
+    # them; otherwise lanes on CUDA and, on Metal, lanes or threads as `#lanes?`
+    # says.
     Auto
     # One thread per output, adding its blocks in order.
     Thread
@@ -16,8 +16,9 @@ module Tensomite
     # 64 x 64 outputs per thread block or threadgroup, which share their
     # activations and weights through its memory.
     Tiled
-    # As `Tiled`, but multiplying on the GPU's matrix units, on Metal from the
-    # M5. Elsewhere, as `Tiled`.
+    # As `Tiled`, but multiplying on the GPU's matrix units: on Metal from the
+    # M5, and on CUDA the tensor cores, from compute capability 8.0. Elsewhere,
+    # as `Tiled`.
     Units
     # For measurement only: as `Lanes`, but each lane keeps one running sum
     # over its blocks and the lanes' sums are added in a tree, so the bits can

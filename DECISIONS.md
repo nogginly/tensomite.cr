@@ -993,3 +993,40 @@ Positions|GB10   |M5 Pro
 4,096    |85, 528|165, 340
 
 The limit of 256 positions stands (Decision EZ): at 384 the GB10 loses. Below it, fusing saves 1.1 ms a token over the 52 layers: on the M5 Pro, after a prompt of 64, a token takes 66.2 ms, from 67.3.
+
+<a id="decision-ff"></a>
+## FF: quantised prompts on CUDA's tensor cores
+
+Products of many rows by block-format weights run on the GPU's tensor cores from compute capability 8.0 (decided), as they do on the M5's matrix units (Decision EY). On the GB10, Muse Glimmer reads a prompt of 512 at 295.8 tokens/s and llama.cpp at 1,254, though a decoded token takes 69.3 and 65.7 ms. Of the prompt's 1,731 ms, the products take 1,583:
+
+Product                    |ms   |Runs
+---------------------------|-----|----
+`[512,6656]·[39936,6656]ᵀ` |822.7|52  
+`[512,19968]·[6656,19968]ᵀ`|470.1|52  
+`[512,6656]·[8704,6656]ᵀ`  |195.0|52  
+`[512,4096]·[6656,4096]ᵀ`  |91.7 |52  
+
+The `mma` instruction for signed bytes multiplies 16 rows by 8 columns of 32 values: one group, which has one scale on each side. Its sums are whole numbers, so the kernel can scale and add them in order and keep the host's bits.
+
+A probe timed ways to feed it, on the first two products in `Q4_K`. All gave the bits of the library's kernel. Milliseconds, the median of 7 on the GB10:
+
+Outputs a block of threads                        |First|Second
+--------------------------------------------------|-----|------
+`__dp4a`, 64 x 64                                 |15.17|8.07  
+64 x 64                                           |6.39 |3.85  
+128 x 64                                          |6.20 |3.91  
+64 x 64, weights packed                           |5.54 |2.83  
+The same, 8 groups at a time, not 4               |5.95 |3.28  
+128 x 64, packed                                  |5.55 |2.85  
+128 x 64, packed, 32 rows a warp (kept)           |4.74 |2.58  
+The same, reading the next groups ahead           |4.89 |2.64  
+128 x 128, packed, 32 rows a warp, reading ahead  |5.61 |3.88  
+128 x 64 reading ahead, one tile's weights for all|4.77 |2.46  
+128 x 64 reading ahead, sums not scaled           |2.25 |1.15  
+
+- **Packed** weights stay two values to a byte in shared memory, and are taken apart as they are multiplied. That halves their room there and the reads of them.
+- **32 rows a warp** use each weight and scale a warp reads twice.
+- **Neighbouring blocks share columns,** and so weights. In an earlier run, sharing rows took 8.76 ms for the first product, not 6.12.
+- **Memory is not the limit:** the last row but one reads the same few weights throughout, from the cache, and gains little. **Scaling is:** six operations an output for each group, against the two that convert and add, take over half the time. Fewer would change the bits, on every device.
+
+Up to 128 rows, a block of threads has only the warps its rows fill. The kernels are a file of their own, `cuda/matrix_units.cu`, compiled for one format on its first such product: with the others, all four would add 1.9 s to the start of every program on a Xeon, where one takes 0.3.

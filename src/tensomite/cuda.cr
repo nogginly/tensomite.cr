@@ -91,7 +91,9 @@ module Tensomite
   # the calling thread when it was last used on another.
   class CUDA < HostDevice
     private PRELUDE        = {{ read_file("#{__DIR__}/cuda/prelude.cu") }}
-    private SOURCE         = PRELUDE + {{ read_file("#{__DIR__}/cuda/kernels.cu") }}
+    private BLOCKS         = PRELUDE + {{ read_file("#{__DIR__}/cuda/blocks.cu") }}
+    private SOURCE         = BLOCKS + {{ read_file("#{__DIR__}/cuda/kernels.cu") }}
+    private UNITS_SOURCE   = BLOCKS + {{ read_file("#{__DIR__}/cuda/matrix_units.cu") }}
     private MAX_DIMS       =   8
     private REDUCE_THREADS = 256
     private REDUCE_CHUNK   =  16
@@ -107,6 +109,8 @@ module Tensomite
     # Outputs on each side of a tile of a quantised matmul, as
     # `cuda/kernels.cu` defines them.
     private BLOCK_TILE = 64
+    # The rows of a tile on the tensor cores, whose columns are `BLOCK_TILE`.
+    private BLOCK_UNIT_ROWS = 128
     # The fewest rows and outputs of a quantised matmul that `Auto` gives tiles.
     # A tile takes as long for a few of its outputs as for all, and a small
     # product leaves the GPU idle either way, so its outputs decide.
@@ -261,6 +265,12 @@ module Tensomite
     # How a quantised matmul divides its work; see `BlockMatMulMode`.
     property block_mode = BlockMatMulMode.from_env
 
+    # Returns true when the GPU's tensor cores multiply rows of 32 bytes, which
+    # quantised products of many rows then use: from compute capability 8.0.
+    def tensor_cores? : Bool
+      gpu.compute_capability[0] >= 8
+    end
+
     # Fused attention runs in one kernel per op (see `Tensor.attention`).
     def fuses_attention? : Bool
       true
@@ -284,6 +294,7 @@ module Tensomite
 
     # Kernels defined with `Tensomite.kernel`, each compiled on first use, by name.
     @macro_kernels = {} of String => Kernels
+    @unit_kernels = {} of DType => Kernels
 
     # Where a `CUDA` device's time goes, collected while `CUDA#profile` is set.
     #
@@ -925,8 +936,8 @@ module Tensomite
     # Queues the kernels of an op that reads a block-format tensor and returns
     # true, or returns false for one with none: `BlockMatMul`, as a pass that
     # quantises each block of the activations into scratch memory and then, as
-    # `#block_mode` says, one block per `BLOCK_TILE` x `BLOCK_TILE` outputs, one
-    # warp per output, `BLOCK_WARPS` to a block, or one thread per output; and
+    # `#block_mode` says, on tiles, on tiles on the tensor cores, one warp per
+    # output, `BLOCK_WARPS` to a block, or one thread per output; and
     # `Gather`, one thread per output element.
     private def launch_blocks(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
       return false unless node.dtype.f32? && node.srcs.all? { |src| src.ndim <= MAX_DIMS }
@@ -936,17 +947,16 @@ module Tensomite
         x, w = node.srcs[0], node.srcs[1]
         n, k = w.shape
         blocks = x.size // DType.block_size
-        # The scratch memory holds each block's scale, then its d·Σq, then the
-        # quantised activations.
-        scales = scratch(blocks * 8 + x.size)
-        sums, qs = scales + blocks * 4, scales + blocks * 8
+        # The scratch memory holds each block's scale, then its d·Σq, then, from a
+        # multiple of 16 bytes, the quantised activations.
+        head = (blocks * 8 + 15) // 16 * 16
+        scales = scratch(head + x.size)
+        sums, qs = scales + blocks * 4, scales + head
         run(kernels["quantize_rows_q8_f32"], blocks, pointer(x), scales, sums, qs, view_args(x.view), blocks.to_u32)
         kind, bytes, offset = block_args(w)
         args = {pointer(w), scales, sums, qs, output.pointer, bias_pointer(node), kind, bytes, offset, n.to_u32, k.to_u32, node.size.to_u32}
         if block_mode.tiles?(node.size // n, node.size, BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS) && offset.even?
-          grid = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (node.size // n + BLOCK_TILE - 1) // BLOCK_TILE, 1}
-          side = BLOCK_TILE // TILE_PATCH
-          context.launch(kernels["block_matmul_tiled_f32"], grid, {side, side}, *args)
+          launch_block_tiles(kernels, w, node.size // n, n, args)
         elsif !block_mode.thread? && offset.even?
           launch_lanes(kernels, w.dtype, node.size, args)
         else
@@ -963,6 +973,28 @@ module Tensomite
         return false
       end
       true
+    end
+
+    # Queues a product of *rows* rows by *w*, of *n* rows, on tiles, with the
+    # thread kernel's *args*: on the tensor cores where the GPU has them, unless
+    # `#block_mode` is `Tiled`. Few rows get only the warps they fill.
+    private def launch_block_tiles(kernels : Kernels, w : Tensor, rows : Int32, n : Int32, args : Tuple) : Nil
+      if tensor_cores? && !block_mode.tiled? && (!w.dtype.q4_k? || (args[0] + args[8]) % 16 == 0)
+        grid = {(rows + BLOCK_UNIT_ROWS - 1) // BLOCK_UNIT_ROWS, (n + BLOCK_TILE - 1) // BLOCK_TILE, 1}
+        warps = (Math.min(rows, BLOCK_UNIT_ROWS) + 31) // 32
+        context.launch(unit_kernel(w.dtype, args[6]), grid, {warps * 32, 1}, *args)
+      else
+        grid = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (rows + BLOCK_TILE - 1) // BLOCK_TILE, 1}
+        side = BLOCK_TILE // TILE_PATCH
+        context.launch(kernels["block_matmul_tiled_f32"], grid, {side, side}, *args)
+      end
+    end
+
+    # Returns the tensor cores' kernel for weights in *format*, which the kernels
+    # know as *kind*, compiled the first time it is used.
+    private def unit_kernel(format : DType, kind : UInt32) : Void*
+      compiled = @unit_kernels[format] ||= context.load(CUDA.compile("#define UNITS_KIND #{kind}\n" + UNITS_SOURCE, CUDA.target_arch(gpu), "matrix_units.cu"))
+      compiled["block_matmul_units_#{format.to_s.downcase}"]
     end
 
     # Queues the lanes kernel for *count* outputs by a weight in *format*, with

@@ -52,11 +52,11 @@ CUresult cuDeviceGetName(char *name, int length, int device) {
 
 CUresult cuDeviceTotalMem_v2(size_t *bytes, int device) { *bytes = (size_t)1 << 30; return SUCCESS; }
 
-/* Compute capability 7.5, multiprocessor count, integrated. */
+/* Compute capability 8.0, multiprocessor count, integrated. */
 CUresult cuDeviceGetAttribute(int *value, int attribute, int device) {
   switch (attribute) {
-  case 75: *value = 7; break;
-  case 76: *value = 5; break;
+  case 75: *value = 8; break;
+  case 76: *value = 0; break;
   case 16: *value = 1; break;
   default: *value = 0;
   }
