@@ -5,6 +5,23 @@ private def hex_bytes(hex : String) : Bytes
   Bytes.new(hex.size // 2) { |i| hex[2 * i, 2].to_u8(16) }
 end
 
+# Returns *count* `Q4_K` blocks of random bytes, their two scales within a
+# weight's range.
+private def random_q4_k(count : Int32, seed : Int32) : Memory
+  rng = Random.new(seed)
+  size = DType::Q4_K.block_bytes
+  Memory.allocate(DType::Q4_K.bytes_for(count * DType::Q4_K.block_values)).tap do |blocks|
+    blocks.size.times { |i| blocks.pointer[i] = rng.rand(UInt8) }
+    count.times do |block|
+      2.times do |i|
+        bits = F16.new(rng.rand(1e-4..2e-2).to_f32).bits
+        blocks.pointer[block * size + 2 * i] = (bits & 0xff).to_u8
+        blocks.pointer[block * size + 2 * i + 1] = (bits >> 8).to_u8
+      end
+    end
+  end
+end
+
 describe Quant do
   expected = JSON.parse(File.read("#{__DIR__}/fixtures/quant/expected.json"))
   rows = expected["rows"].as_a.map(&.as_a.map(&.as_f.to_f32))
@@ -44,6 +61,44 @@ describe Quant do
         Quant.matmul_reference(dtype, xs, weights, count, n, k, reference)
         fast.to_a.map(&.unsafe_as(UInt32)).should eq reference.to_a.map(&.unsafe_as(UInt32))
       end
+    end
+  end
+
+  it "multiplies Q4_K weights as the reference does, bit for bit, on any number of threads" do
+    rng = Random.new(14)
+    saved = Quant.threads
+    [{1, 37, 256}, {3, 5, 1280}, {2, 301, 4096}].each do |(count, n, k)|
+      weights = random_q4_k(n * k // 256, 15)
+      x = Slice(Float32).new(count * k) { rng.rand(-3.0..3.0).to_f32 }
+      reference = Slice(Float32).new(count * n)
+      Quant.matmul_reference(DType::Q4_K, x, weights, count, n, k, reference)
+      {1, 4}.each do |threads|
+        Quant.threads = threads
+        fast = Slice(Float32).new(count * n)
+        Quant.matmul(DType::Q4_K, x, weights, count, n, k, fast)
+        fast.to_a.map(&.unsafe_as(UInt32)).should eq reference.to_a.map(&.unsafe_as(UInt32))
+      end
+    end
+  ensure
+    Quant.threads = saved if saved
+  end
+
+  it "multiplies Q4_K weights as their values in Float64 do, within rounding" do
+    n, k = 9, 1024
+    weights = random_q4_k(n * k // 256, 16)
+    x = random_values(k, 17)
+    got = Slice(Float32).new(n)
+    Quant.matmul(DType::Q4_K, Slice.new(x.to_unsafe, k), weights, 1, n, k, got)
+    values = Slice(Float32).new(n * k)
+    Quant.dequantize(DType::Q4_K, weights, values)
+    kept = Tensor.from(x, [1, k]).quantize(DType::Q8_0).dequantize.to_a(Float32)
+    n.times do |col|
+      row = values[col * k, k]
+      total = (0...k).sum { |j| kept[j].to_f64 * row[j] }
+      # A group's minimum is at most 63 of its block's steps of 0.02, and the
+      # activations' sum it multiplies is rounded to `F16`.
+      bound = (0...k // 32).sum { |group| 63 * 2e-2 * kept[group * 32, 32].sum.abs / 1024 }
+      got[col].should be_close(total, bound + 1e-4)
     end
   end
 
@@ -101,6 +156,8 @@ describe Quant do
     DType::Q8_0.bytes_for(64).should eq 68
     DType::Q4_0.bytes_for(64).should eq 36
     DType::Q4_1.bytes_for(32).should eq 20
+    DType::Q4_K.bytes_for(512).should eq 288
+    expect_raises(ShapeError, /256/) { DType::Q4_K.bytes_for(128) }
     expect_raises(ShapeError) { DType::Q4_0.bytes_for(48) }
     DType::Q4_0.block?.should be_true
     DType::F32.block?.should be_false
@@ -135,16 +192,17 @@ describe "Block-format tensors" do
   end
 
   (DEVICES + GPUS).each do |device|
-    it "read Q4_K from GGUF as Q4_1, its scales and minimums rounded to F16, on #{device.class}" do
+    it "read Q4_K from GGUF on #{device.class}, as Q4_1 where its kernels do not read it" do
       want = JSON.parse(File.read("#{__DIR__}/fixtures/quant/q4_k.json"))
       values, rounded = {"values", "rounded"}.map { |key| want[key].as_a.map(&.as_f.to_f32) }
       file = GGUF.open("#{__DIR__}/fixtures/quant/q4_k.gguf")
       file.entries["q4_k"].kind.should eq GGUF::Kind::Q4_K
       q = file["q4_k", device]
-      q.dtype.should eq DType::Q4_1
+      native = device.reads?(DType::Q4_K)
+      q.dtype.should eq(native ? DType::Q4_K : DType::Q4_1)
       q.shape.should eq [2, 768]
       got = q.dequantize.to_a(Float32)
-      got.should eq rounded
+      got.should eq(native ? values : rounded)
       values.each_slice(32).with_index do |group, index|
         bound = group.max_of(&.abs) / 600
         group.each_with_index { |value, j| got[index * 32 + j].should be_close(value, bound) }
@@ -153,19 +211,40 @@ describe "Block-format tensors" do
   end
 
   it "convert Q4_K alike on any number of threads" do
-    source = Memory.allocate(3000 * Quant::Q4_K_BYTES)
-    random = Random.new(7)
-    source.size.times { |i| source.pointer[i] = random.rand(UInt8) }
+    source = random_q4_k(3000, 7)
     threads = Quant.threads
     results = {1, 4}.map do |count|
       Quant.threads = count
-      target = Memory.allocate(DType::Q4_1.bytes_for(3000 * Quant::Q4_K_VALUES))
+      target = Memory.allocate(DType::Q4_1.bytes_for(3000 * DType::Q4_K.block_values))
       Quant.q4_k_to_q4_1(source, target)
       target.bytes
     end
     results[0].should eq results[1]
   ensure
     Quant.threads = threads if threads
+  end
+
+  (DEVICES + GPUS).each do |device|
+    it "multiply and gather in Q4_K on #{device.class} as on the CPU" do
+      blocks = random_q4_k(7 * 2, 18)
+      results = [CPU.default, device].map do |dev|
+        weight = Tensor.from_blocks(blocks, [7, 512], DType::Q4_K, dev).slice(0, 1, 7)
+        x = Tensor.from(random_values(3 * 512, 19), [3, 512], dev)
+        product = x.linear(weight, Tensor.from(random_values(6, 20), [6], dev))
+        {product.to_a(Float32), weight.gather(Tensor.from([4, 0], [2], dev)).to_a(Float32)}
+      end
+      results[1].should eq results[0]
+    end
+  end
+
+  it "keep Q4_K's bytes through a GGUF file, and are not quantised to it" do
+    q = GGUF.open("#{__DIR__}/fixtures/quant/q4_k.gguf")["q4_k"]
+    path = File.tempname("q4_k", ".gguf")
+    GGUF.write(path, {"w" => q})
+    GGUF.open(path)["w"].bytes.should eq q.bytes
+    expect_raises(DTypeError, /read from files/) { q.dequantize.quantize(DType::Q4_K) }
+  ensure
+    File.delete?(path) if path
   end
 
   it "slice by whole rows, move between devices, and keep their bytes" do

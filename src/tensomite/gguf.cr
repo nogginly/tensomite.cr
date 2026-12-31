@@ -7,9 +7,9 @@ module Tensomite
   #
   # The file is memory-mapped once. Its metadata is read whole, each value as
   # `JSON::Any`. Tensors are read when asked for, in their own dtype: `F32`,
-  # `F16`, `BF16` and the block formats (`Q8_0`, `Q4_0`, `Q4_1`), on a
-  # `HostDevice` as realised leaves over the mapping. `Q4_K` is read as `Q4_1`:
-  # see `Quant#q4_k_to_q4_1`.
+  # `F16`, `BF16` and the block formats (`Q8_0`, `Q4_0`, `Q4_1`,
+  # `Q4_K`), on a `HostDevice` as realised leaves over the mapping. A device
+  # without kernels for `Q4_K` takes it as `Q4_1`: see `Quant#q4_k_to_q4_1`.
   #
   # ```
   # file = GGUF.open("model.gguf")
@@ -38,20 +38,12 @@ module Tensomite
 
       # Returns the bytes that hold *count* elements.
       def bytes_for(count : Int64) : Int64
-        case self
-        in F32       then count * 4
-        in F16, BF16 then count * 2
-        in Q4_0      then count // 32 * 18
-        in Q4_1      then count // 32 * 20
-        in Q8_0      then count // 32 * 34
-        in Q4_K      then count // Quant::Q4_K_VALUES * Quant::Q4_K_BYTES
-        end
+        dtype.bytes_for(count)
       end
 
       # Returns the number of elements in one block of the format.
       def block : Int32
-        return Quant::Q4_K_VALUES if q4_k?
-        quantised? ? DType.block_size : 1
+        quantised? ? dtype.block_values : 1
       end
 
       def quantised? : Bool
@@ -61,12 +53,13 @@ module Tensomite
       # Returns the `DType` a tensor of this kind is read as.
       def dtype : DType
         case self
-        in Q8_0       then DType::Q8_0
-        in Q4_0       then DType::Q4_0
-        in Q4_1, Q4_K then DType::Q4_1
-        in F32        then DType::F32
-        in F16        then DType::F16
-        in BF16       then DType::BF16
+        in Q8_0 then DType::Q8_0
+        in Q4_0 then DType::Q4_0
+        in Q4_1 then DType::Q4_1
+        in Q4_K then DType::Q4_K
+        in F32  then DType::F32
+        in F16  then DType::F16
+        in BF16 then DType::BF16
         end
       end
     end
@@ -114,18 +107,18 @@ module Tensomite
     end
 
     # Returns tensor *name* as a realised leaf on *device*, in its kind's
-    # `Kind#dtype`; raises `KeyError` if absent.
+    # `Kind#dtype`, or `Q4_1` for a `Q4_K` one on a device whose kernels do not
+    # read that; raises `KeyError` if absent.
     def [](name : String, device : Device = CPU.default) : Tensor
       entry = entries[name]
       count = entry.shape.product(1_i64)
       raise Error.new("#{name}: #{count} elements is over the limit of #{Int32::MAX} for one tensor") if count > Int32::MAX
       bytes = @mapping.memory(entry.offset, entry.bytesize)
       dtype = entry.kind.dtype
+      return converted(bytes, entry.shape, device) if dtype.q4_k? && !device.reads?(dtype)
       aligned = dtype.block? || bytes.pointer.address % dtype.bytes_for(1) == 0
       buffer =
-        if entry.kind.q4_k?
-          converted(bytes, dtype.bytes_for(count), device)
-        elsif device.is_a?(HostDevice) && aligned
+        if device.is_a?(HostDevice) && aligned
           device.adopt(bytes, @mapping)
         else
           device.alloc(bytes.size).tap { |buf| device.upload(buf, @mapping.touch(bytes)) }
@@ -133,18 +126,19 @@ module Tensomite
       Tensor.new(Node.new(buffer, entry.shape, dtype, device), View.contiguous(entry.shape))
     end
 
-    # Returns a buffer on *device* of *size* bytes, the `Q4_K` blocks *bytes* as
+    # Returns a leaf on *device* of *shape*, the `Q4_K` blocks *bytes* as
     # `Q4_1`, written in place when the host can see the device's memory.
-    private def converted(bytes : Memory, size : Int64, device : Device) : Buffer
-      device.alloc(size).tap do |buffer|
-        if target = device.map(buffer)
-          Quant.q4_k_to_q4_1(bytes, target[0, size])
-        else
-          target = Memory.allocate(size)
-          Quant.q4_k_to_q4_1(bytes, target)
-          device.upload(buffer, target)
-        end
+    private def converted(bytes : Memory, shape : Array(Int32), device : Device) : Tensor
+      size = DType::Q4_1.bytes_for(shape.product(1_i64))
+      buffer = device.alloc(size)
+      if target = device.map(buffer)
+        Quant.q4_k_to_q4_1(bytes, target[0, size])
+      else
+        target = Memory.allocate(size)
+        Quant.q4_k_to_q4_1(bytes, target)
+        device.upload(buffer, target)
       end
+      Tensor.new(Node.new(buffer, shape, DType::Q4_1, device), View.contiguous(shape))
     end
 
     # Returns the raw bytes of tensor *name*, without copying.
@@ -155,7 +149,7 @@ module Tensomite
 
     # Writes *tensors*, by name and in order, and *metadata* to a GGUF file
     # (version 3) at *path*: `F32` tensors and block formats (`Q8_0`, `Q4_0`,
-    # `Q4_1`) byte for byte, so `.open` reads back the same bits. Metadata
+    # `Q4_1`, `Q4_K`) byte for byte, so `.open` reads back the same bits. Metadata
     # values are strings, integers (written as 32-bit when they fit, else
     # 64-bit), floats (64-bit), booleans, or arrays of one of those. Each
     # tensor's data starts at a multiple of 32 bytes. The file is written
@@ -213,6 +207,7 @@ module Tensomite
       in .q8_0? then Kind::Q8_0
       in .q4_0? then Kind::Q4_0
       in .q4_1? then Kind::Q4_1
+      in .q4_k? then Kind::Q4_K
       in .bf16? then Kind::BF16
       in .f16?  then Kind::F16
       in .i32?  then nil

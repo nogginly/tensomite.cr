@@ -91,7 +91,10 @@ module Tensomite
   # - `Q4_1`: `d` and a minimum `m` (both `F16`), then nibbles as in `Q4_0`;
   #   `x = q · d + m`.
   #
-  # `#q4_k_to_q4_1` turns ggml's `Q4_K` into `Q4_1`, which kernels run.
+  # `Q4_K` blocks hold 256, in eight groups of 32: a scale `d` and a minimum
+  # `dm` (both `F16`), a 6-bit code of each for every group, `s` and `t`, then
+  # 4 bits `q` per value; `x = q · (d · s) - dm · t`. They are read, not made.
+  # `#q4_k_to_q4_1` turns them into `Q4_1` for devices without kernels for them.
   #
   # It also multiplies by them: `#matmul_reference`, the oracle, and `#matmul`,
   # which gives its bits faster, on `.threads` threads.
@@ -125,28 +128,23 @@ module Tensomite
     def dequantize(dtype : DType, bytes : Bytes | Memory, values : Slice(Float32)) : Nil
       bytes = Memory.new(bytes) if bytes.is_a?(Bytes)
       raise ArgumentError.new("#{bytes.size} bytes do not hold #{values.size} #{dtype} values") unless bytes.size == dtype.bytes_for(values.size)
-      (values.size // DType.block_size).times do |block|
+      per = dtype.block_values
+      (values.size // per).times do |block|
         source = bytes[dtype.block_bytes.to_i64 * block, dtype.block_bytes].bytes
-        target = values[block * DType.block_size, DType.block_size]
+        target = values[block * per, per]
         case dtype
         when .q8_0? then dequantize_q8_0(source, target)
         when .q4_0? then dequantize_q4_0(source, target)
         when .q4_1? then dequantize_q4_1(source, target)
+        when .q4_k? then dequantize_q4_k(source, target)
         else             raise DTypeError.new("#{dtype} is not a block format")
         end
       end
     end
 
-    # The values in one super-block of ggml's `Q4_K`, and its bytes.
-    Q4_K_VALUES = 256
-    Q4_K_BYTES  = 144
-
-    # Writes *source*, `Q4_K` super-blocks, into *target* as `Q4_1` blocks,
+    # Writes *source*, `Q4_K` blocks, into *target* as `Q4_1` blocks,
     # eight to each. Every value keeps its 4 bits; its scale and minimum are
     # rounded to `F16`.
-    #
-    # A super-block holds `d` and `dm` (both `F16`), 6-bit codes `s` and `t` for
-    # each group of 32 values, then 4 bits `q` per value: `x = q · (d · s) - dm · t`.
     #
     # 1. Unpacks the group's codes: 6 bits of the first eight bytes for groups 0
     #    to 3; for 4 to 7, a nibble of the last four bytes and the 2 bits left
@@ -156,20 +154,21 @@ module Tensomite
     #    the low nibbles and one in the high, where `Q4_1` pairs value `j` with
     #    `j + 16` of the same group.
     def q4_k_to_q4_1(source : Memory, target : Memory) : Nil
-      count = source.size // Q4_K_BYTES
-      bytes = DType::Q4_1.block_bytes
-      unless source.size % Q4_K_BYTES == 0 && target.size == count * 8 * bytes
+      size, bytes = DType::Q4_K.block_bytes, DType::Q4_1.block_bytes
+      count = source.size // size
+      unless source.size % size == 0 && target.size == count * 8 * bytes
         raise ArgumentError.new("#{source.size} bytes of Q4_K do not fill #{target.size} of Q4_1")
       end
       Quant.in_parallel(count.to_i32, source.size) do |first, stop|
         (first...stop).each do |i|
-          from = source[i.to_i64 * Q4_K_BYTES, Q4_K_BYTES].bytes
+          from = source[i.to_i64 * size, size].bytes
           to = target[i.to_i64 * 8 * bytes, 8 * bytes].bytes
           d, dm = read_half(from, 0), read_half(from, 2)
           8.times do |group|
             block = to[group * bytes, bytes]
-            write_half(block, 0, d * q4_k_code(from, 4, group, 0))
-            write_half(block, 2, -(dm * q4_k_code(from, 8, group, 4)))
+            s, t = q4_k_codes(from.to_unsafe, group)
+            write_half(block, 0, d * s)
+            write_half(block, 2, -(dm * t))
             packed, shift = from[16 + group // 2 * 32, 32], group % 2 * 4
             16.times { |j| block[4 + j] = (packed[j] >> shift & 0x0f) | (packed[j + 16] >> shift & 0x0f) << 4 }
           end
@@ -177,11 +176,15 @@ module Tensomite
       end
     end
 
-    # Returns the 6-bit code of *group* in the super-block *block*: *at* is where
-    # its kind's first four begin, and *shift* its nibble's place in the others.
-    private def q4_k_code(block : Bytes, at : Int32, group : Int32, shift : Int32) : Float32
-      code = group < 4 ? block[at + group] & 0x3f : (block[8 + group] >> shift & 0x0f) | (block[at + group - 4] >> 6) << 4
-      code.to_f32
+    # Returns the 6-bit codes of *group*'s scale and minimum in the `Q4_K` block
+    # at *block*. Those of groups 0 to 3 fill the low bits of bytes 4 to 7 and 8
+    # to 11; those of 4 to 7 are two bits from the top of those bytes above a
+    # nibble of bytes 12 to 15.
+    @[AlwaysInline]
+    private def q4_k_codes(block : UInt8*, group : Int32) : {Float32, Float32}
+      return {(block[4 + group] & 0x3f).to_f32, (block[8 + group] & 0x3f).to_f32} if group < 4
+      low = block[8 + group]
+      {((low & 0x0f) | (block[group] >> 6) << 4).to_f32, ((low >> 4) | (block[4 + group] >> 6) << 4).to_f32}
     end
 
     # Writes `x · wᵀ` into *dst*, `[rows, n]`, for *x*, `rows` rows of *k*
@@ -191,11 +194,14 @@ module Tensomite
     #
     # 1. Quantises each row of *x* once, block by block: to `Q8_0` for `Q8_0`
     #    and `Q4_0` weights, and to `Q8_1` (which also keeps `d · Σq` in `F16`)
-    #    for `Q4_1`.
+    #    for `Q4_1` and `Q4_K`.
     # 2. For each output, sums the blocks in order: the integer dot product of
     #    the block's quantised values, times the weight's and the activation's
     #    scales, plus, for `Q4_1`, the weight's minimum times the activation's
-    #    `d · Σq`.
+    #    `d · Σq`. A `Q4_K` block is eight of `Q4_1`'s, its groups' scales and
+    #    minimums taken in `F32`.
+    #
+    # ggml itself multiplies `Q4_K` by activations that share one scale among 256.
     #
     # Each output depends only on its own row and column, so the bits do not
     # change with the number of rows.
@@ -209,13 +215,14 @@ module Tensomite
       raise ArgumentError.new("#{w.size} bytes do not hold #{n} rows of #{k} #{dtype} values") unless w.size == row_bytes * n
       raise ArgumentError.new("#{x.size} values are not #{rows} rows of #{k}") unless x.size == rows * k && dst.size == rows * n
       rows.times do |row|
-        quantize_activations(x[row * k, k], scales, sums, qs, with_sums: dtype.q4_1?)
+        quantize_activations(x[row * k, k], scales, sums, qs, with_sums: dtype.q4_1? || dtype.q4_k?)
         n.times do |col|
           weight = w[row_bytes * col, row_bytes].bytes
           dst[row * n + col] = case dtype
                                when .q8_0? then dot_q8_0(weight, scales, qs, blocks)
                                when .q4_0? then dot_q4_0(weight, scales, qs, blocks)
                                when .q4_1? then dot_q4_1(weight, scales, sums, qs, blocks)
+                               when .q4_k? then dot_q4_k(weight, scales, sums, qs, blocks)
                                else             raise DTypeError.new("#{dtype} is not a block format")
                                end
         end
@@ -231,7 +238,7 @@ module Tensomite
     #    of the activations. A block's integer dot product is taken in
     #    wrapping arithmetic on signed bytes, which LLVM vectorises, as `sdot`
     #    where the target has it: nibbles are unpacked less 8, so for `Q4_1`
-    #    it is `Σ(q - 8)·y + 8·Σy`, the same integer as the reference's
+    #    and `Q4_K` it is `Σ(q - 8)·y + 8·Σy`, the same integer as the reference's
     #    `Σq·y`. The floating-point expressions after it are the reference's.
     def matmul(dtype : DType, x : Slice(Float32), w : Bytes | Memory, rows : Int32, n : Int32, k : Int32, dst : Slice(Float32)) : Nil
       w = Memory.new(w) if w.is_a?(Bytes)
@@ -244,7 +251,7 @@ module Tensomite
       raise ArgumentError.new("#{w.size} bytes do not hold #{n} rows of #{k} #{dtype} values") unless w.size == row_bytes * n
       raise ArgumentError.new("#{x.size} values are not #{rows} rows of #{k}") unless x.size == rows * k && dst.size == rows * n
       rows.times do |row|
-        fast_quantize(x[row * k, k].to_unsafe, scales, sums, totals, qs, with_sums: dtype.q4_1?)
+        fast_quantize(x[row * k, k].to_unsafe, scales, sums, totals, qs, with_sums: dtype.q4_1? || dtype.q4_k?)
         out = dst[row * n, n]
         Quant.in_parallel(n, row_bytes * n) do |first, stop|
           first.step(to: stop - 1, by: 2) do |col|
@@ -254,6 +261,7 @@ module Tensomite
                    when .q8_0? then fast_q8_0(w0, w1, scales, qs, blocks)
                    when .q4_0? then fast_q4_0(w0, w1, scales, qs, blocks)
                    when .q4_1? then fast_q4_1(w0, w1, scales, sums, totals, qs, blocks)
+                   when .q4_k? then fast_q4_k(w0, w1, scales, sums, totals, qs, blocks)
                    else             raise DTypeError.new("#{dtype} is not a block format")
                    end
             out[col] = a
@@ -494,6 +502,63 @@ module Tensomite
       {sum0, sum1}
     end
 
+    # Returns the integer dot products of two rows' 32 nibbles less 8, the low
+    # or, with *high*, the high ones of the bytes at *p0* and *p1*, with the same
+    # 32 quantised activations. Runs of 16 vectorise as `#nibble_dot`'s do.
+    @[AlwaysInline]
+    private def group_dot(p0 : UInt8*, p1 : UInt8*, qb : Int8*, high : Bool) : {Int32, Int32}
+      total0 = total1 = 0
+      {% for start in {0, 16} %}
+        16.times do |j|
+          y = qb[j &+ {{ start }}].to_i32
+          b0, b1 = p0[j &+ {{ start }}], p1[j &+ {{ start }}]
+          total0 &+= ((high ? b0 >> 4 : b0 & 0x0f).to_i8! &- 8).to_i32 &* y
+          total1 &+= ((high ? b1 >> 4 : b1 & 0x0f).to_i8! &- 8).to_i32 &* y
+        end
+      {% end %}
+      {total0, total1}
+    end
+
+    # Writes the scales and minimums of the eight groups of the `Q4_K` block at
+    # *block* to *scales* and *minimums*, as `#q4_k_codes` reads them.
+    @[AlwaysInline]
+    private def group_scales(block : UInt8*, scales : Float32*, minimums : Float32*) : Nil
+      d, dm = fast_half(block), fast_half(block + 2)
+      s, t, low = (block + 4).as(UInt32*).value, (block + 8).as(UInt32*).value, (block + 12).as(UInt32*).value
+      codes = StaticArray[s & 0x3f3f3f3f, (low & 0x0f0f0f0f) | (s >> 2 & 0x30303030)]
+      others = StaticArray[t & 0x3f3f3f3f, (low >> 4 & 0x0f0f0f0f) | (t >> 2 & 0x30303030)]
+      sp, tp = codes.to_unsafe.as(UInt8*), others.to_unsafe.as(UInt8*)
+      8.times { |i| scales[i] = d * sp[i].to_f32! }
+      8.times { |i| minimums[i] = dm * tp[i].to_f32! }
+    end
+
+    private def fast_q4_k(w0 : UInt8*, w1 : UInt8*, scales : Slice(Float32), sums : Slice(Float32), totals : Slice(Int32), qs : Slice(Int8), blocks : Int32) : {Float32, Float32}
+      sum0 = sum1 = 0.0_f32
+      sp, mp, tp, qp = scales.to_unsafe, sums.to_unsafe, totals.to_unsafe, qs.to_unsafe
+      s0 = uninitialized Float32[8]
+      s1 = uninitialized Float32[8]
+      m0 = uninitialized Float32[8]
+      m1 = uninitialized Float32[8]
+      (blocks // 8).times do |i|
+        base0, base1 = w0 + i &* 144, w1 + i &* 144
+        group_scales(base0, s0.to_unsafe, m0.to_unsafe)
+        group_scales(base1, s1.to_unsafe, m1.to_unsafe)
+        4.times do |pair|
+          at = 16 &+ pair &* 32
+          p0, p1 = base0 + at, base1 + at
+          {% for half in {0, 1} %}
+            group = pair &* 2 &+ {{ half }}
+            block = i &* 8 &+ group
+            dot0, dot1 = group_dot(p0, p1, qp + block &* 32, {{ half == 1 }})
+            shift = 8 &* tp[block]
+            sum0 += (s0.to_unsafe[group] * sp[block]) * (dot0 &+ shift).to_f32 - m0.to_unsafe[group] * mp[block]
+            sum1 += (s1.to_unsafe[group] * sp[block]) * (dot1 &+ shift).to_f32 - m1.to_unsafe[group] * mp[block]
+          {% end %}
+        end
+      end
+      {sum0, sum1}
+    end
+
     # Writes rows *ids* of *table*, rows of *width* values in *dtype*, into
     # *dst* as `F32`.
     def gather(dtype : DType, table : Bytes | Memory, width : Int32, ids : Enumerable(Int32), dst : Slice(Float32)) : Nil
@@ -573,6 +638,19 @@ module Tensomite
       sum
     end
 
+    private def dot_q4_k(w : Bytes, scales : Slice(Float32), sums : Slice(Float32), qs : Slice(Int8), blocks : Int32) : Float32
+      sum = 0.0_f32
+      blocks.times do |block|
+        base, group = w.to_unsafe + block // 8 * 144, block % 8
+        s, t = q4_k_codes(base, group)
+        packed = base + 16 + group // 2 * 32
+        total = 0
+        32.times { |j| total += (packed[j] >> group % 2 * 4 & 0x0f).to_i32 * qs[block * 32 + j] }
+        sum += (half(base) * s * scales[block]) * total.to_f32 - half(base + 2) * t * sums[block]
+      end
+      sum
+    end
+
     private def half(at : UInt8*) : Float32
       F16.from_bits(at[0].to_u16 | at[1].to_u16 << 8).to_f32
     end
@@ -635,6 +713,16 @@ module Tensomite
       16.times do |j|
         x[j] = d * (block[4 + j] & 0x0f).to_f32 + m
         x[j + 16] = d * (block[4 + j] >> 4).to_f32 + m
+      end
+    end
+
+    private def dequantize_q4_k(block : Bytes, x : Slice(Float32)) : Nil
+      d, dm = read_half(block, 0), read_half(block, 2)
+      8.times do |group|
+        s, t = q4_k_codes(block.to_unsafe, group)
+        scale, minimum = d * s, dm * t
+        packed = block[16 + group // 2 * 32, 32]
+        32.times { |j| x[group * 32 + j] = scale * (packed[j] >> group % 2 * 4 & 0x0f).to_f32 - minimum }
       end
     end
 

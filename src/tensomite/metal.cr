@@ -442,7 +442,7 @@ module Tensomite
     # `Unview` cannot invert.
     private def encode(node : Node, output : MetalBuffer) : Bool
       return encode_float16(node, output) if node.float16?
-      return encode_blocks(node, output) if node.reads_blocks?
+      return reads_all?(node) && encode_blocks(node, output) if node.reads_blocks?
       return false unless node.gpu_eligible?(MAX_DIMS)
       encode_f32(node, output)
     end
@@ -664,6 +664,11 @@ module Tensomite
       end
       sums = Slice[m.to_u32, k.to_u32, n.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
       dispatch("matmul_chunk_sums_#{matmul_kind(node)}", node.size, [scratch.mtl, output.mtl, bias ? mtl(bias) : output.mtl], [sums, u32(node.size)])
+    end
+
+    # Returns true for the block formats with kernels here: all but `Q4_K`.
+    def reads?(dtype : DType) : Bool
+      dtype.quantisable?
     end
 
     # Encodes an op that reads a block-format tensor and returns true, or false

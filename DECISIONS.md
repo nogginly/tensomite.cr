@@ -904,6 +904,8 @@ With it, Qwen3 4B at `Q8_0` decodes after a prompt of 1,024 tokens in 21.1 ms a 
 <a id="decision-fa"></a>
 ## FA: `Q4_K` is read as `Q4_1`
 
+[Decision FD](#decision-fd) replaces this, one device at a time.
+
 A GGUF's `Q4_K` tensors become `Q4_1` as they load, rather than a block format with kernels of its own (decided). Muse Glimmer 1.5 30B's published file, 15.7 GB, holds every matrix in `Q4_K`. That format groups 256 values, with a 6-bit scale and minimum for each 32 of them. `Q4_1` keeps the same 4-bit values with an `F16` scale and minimum for each 32, and runs on every device already, on the M5's matrix units too.
 
 - **What it loses.** Only the scales and minimums are rounded, to `F16`; no value gets new bits, as requantising would give it. In 2.8 million of the file's super-blocks, sampled across it, each has one scale, which `F16` holds exactly, and one minimum. In five of its tensors, 256 rows of each compared with the `gguf` package's values, no weight moved by more than 0.006 of a step between two 4-bit values.
@@ -943,6 +945,12 @@ After       |M5 Pro|M5 Pro, llama.cpp|GB10
 4,096 tokens|72.3  |56.3             |75.6
 
 llama.cpp runs `Q4_K` natively. On the M5 Pro, tensomite's matrix products take 60.6 of the 67 ms and read weights at 273 GB/s, 89% of what the memory gives, so the kernels leave little to gain: the format does. As `Q4_1` a token reads 16.6 GB, as `Q4_K` 14.9, which at the same rate saves 6 ms, and 1.7 GB of memory. The rest of llama.cpp's lead lies elsewhere.
+
+One device at a time, each reading it natively once it has kernels and as `Q4_1` until then:
+
+1. **The host** is the oracle. A `Q4_K` block is computed as eight of `Q4_1`'s, over the same quantised activations, one scale to 32 values, so that GPUs keep the pass that makes them. ggml's CPU code shares one scale among 256 there, which is coarser. A product of 6,656 rows of 19,968 values takes 23.1 ms on one thread of a Xeon against `Q4_1`'s 29.3, and about 8 against 9 on four.
+2. **CUDA.**
+3. **Metal,** with threads, lanes, tiles and the matrix units.
 
 Reading 512 tokens takes 1.81 s against llama.cpp's 1.29. There arithmetic is the limit, not memory, so the format will not close that gap.
 
