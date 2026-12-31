@@ -972,7 +972,9 @@ Each device reads it natively:
    A pair a lane                                              |75.7
    `Q4_1`                                                     |67.2
 
-   Order costs nothing here. A whole token takes 69.3 ms after 64 tokens, against 73.2 as `Q4_1`, and 72.3 after 4,096, against 76.1. The kernel reads 229 GB/s where `Q4_1`'s reads 248; `bench/q4_k_lanes_cuda.cr` times other ways to load the weights.
+   Order costs nothing here. A whole token takes 69.3 ms after 64 tokens, against 73.2 as `Q4_1`, and 72.3 after 4,096, against 76.1.
+
+   Loading more at a time does not help. In a second run, where the kernel kept took 60.9 ms and `Q4_1` 65.6, loading each lane's 16 bytes at once took 60.8, and two warps a block 60.7. Loading a block's scales whole too took 74.7, and with two half-pairs loaded ahead 68.6. Runs differ by up to 7%, so only figures of one run compare.
 
 Reading 512 tokens takes 1.81 s against llama.cpp's 1.29. There arithmetic is the limit, not memory, so the format will not close that gap.
 
