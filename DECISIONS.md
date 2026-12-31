@@ -968,4 +968,4 @@ Positions|GB10   |M5 Pro
 384      |34, 46 |54, 39  
 4,096    |85, 528|165, 340
 
-The limit of 256 positions stands (Decision EZ): at 384 the GB10 loses. Below it, fusing saves about 1.1 ms a token over the 52 layers.
+The limit of 256 positions stands (Decision EZ): at 384 the GB10 loses. Below it, fusing saves 1.1 ms a token over the 52 layers: on the M5 Pro, after a prompt of 64, a token takes 66.2 ms, from 67.3.
