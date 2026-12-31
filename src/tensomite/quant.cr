@@ -94,7 +94,7 @@ module Tensomite
   # `Q4_K` blocks hold 256, in eight groups of 32: a scale `d` and a minimum
   # `dm` (both `F16`), a 6-bit code of each for every group, `s` and `t`, then
   # 4 bits `q` per value; `x = q · (d · s) - dm · t`. They are read, not made.
-  # `#q4_k_to_q4_1` turns them into `Q4_1` for devices without kernels for them.
+  # `#q4_k_to_q4_1` turns them into `Q4_1` for CUDA, which has no kernels for them.
   #
   # It also multiplies by them: `#matmul_reference`, the oracle, and `#matmul`,
   # which gives its bits faster, on `.threads` threads.

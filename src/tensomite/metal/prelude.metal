@@ -83,13 +83,51 @@ static float block_half(device const uchar* p) {
     return float(as_type<half>(ushort(ushort(p[0]) | ushort(p[1]) << 8)));
 }
 
-// The layout of a block-format tensor: its kind (0 Q8_0, 1 Q4_0, 2 Q4_1), the
-// bytes of one block, and the byte offset of its first row in the buffer.
+// The layout of a block-format tensor: its kind (0 Q8_0, 1 Q4_0, 2 Q4_1, 3
+// Q4_K), the bytes of one block, and the byte offset of its first row in the
+// buffer. A block holds 32 values, or eight groups of 32 for Q4_K.
 struct Blocks {
     uint kind;
     uint bytes;
     uint offset;
 };
+
+// The kind of Q4_K.
+#define Q4_K 3
+
+// Returns the bytes of a row of k values.
+static uint row_bytes(Blocks b, uint k) {
+    return k / (b.kind == Q4_K ? 256 : 32) * b.bytes;
+}
+
+// The scale and minimum of 32 values: each is q * scale + minimum.
+struct Scales {
+    float scale;
+    float minimum;
+};
+
+// Returns those of group g of the Q4_K block at p, which is 4-byte aligned:
+// the block's own two, F16s in its first word, times the group's 6-bit codes.
+// The codes of groups 0 to 3 are the low bits of the bytes of the second and
+// third words; those of 4 to 7 are two bits from the top of those bytes above
+// a nibble of the fourth word's.
+static Scales group_scales(device const uchar* p, uint g) {
+    device const uint* head = (device const uint*)p;
+    uint halves = head[0], shift = g % 4 * 8;
+    uint s = head[1] >> shift & 0xff, t = head[2] >> shift & 0xff;
+    if (g < 4) {
+        s &= 0x3f;
+        t &= 0x3f;
+    } else {
+        uint low = head[3] >> shift & 0xff;
+        s = (low & 0x0f) | (s >> 6) << 4;
+        t = low >> 4 | (t >> 6) << 4;
+    }
+    Scales out;
+    out.scale = float(as_type<half>(ushort(halves & 0xffff))) * float(s);
+    out.minimum = -(float(as_type<half>(ushort(halves >> 16))) * float(t));
+    return out;
+}
 
 // Instantiates the kernel template `instance` under the name `name`.
 #define INSTANCE(name, ...)                                                    \

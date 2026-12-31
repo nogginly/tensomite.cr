@@ -46,7 +46,9 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
                                uint t [[thread_index_in_threadgroup]],
                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
     constexpr uint ROW_WORDS = UNIT_STRIDE / 4, STAGE_BLOCKS = UNIT_STAGE / 32;
-    // A stored block's words of quantised values, and the bytes before them.
+    // A stored block's words of quantised values, and the bytes before them. A
+    // stage is a pair of Q4_K's groups, which share eight words.
+    constexpr bool PAIRED = KIND == Q4_K;
     constexpr uint WORDS = KIND == 0 ? 8 : 4, HEAD = KIND == 2 ? 4 : 2;
     threadgroup uint as[UNIT_TILE * ROW_WORDS];
     threadgroup uint bs[UNIT_TILE * ROW_WORDS];
@@ -55,7 +57,7 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
     uint n = dims.x, k = dims.y, m = count / n, blocks = k / 32;
     uint row0 = group.y * UNIT_TILE, col0 = group.x * UNIT_TILE;
     uint rows = min(UNIT_TILE, m - row0), cols = min(UNIT_TILE, n - col0);
-    uint first_row = simd_group * UNIT_ROWS;
+    uint first_row = simd_group * UNIT_ROWS, stride = row_bytes(b, k);
 
     constexpr auto shape = mpp::tensor_ops::matmul2d_descriptor(
         int(UNIT_ROWS), int(UNIT_TILE), 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
@@ -87,9 +89,14 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
         }
         for (uint e = t; e < cols * STAGE_BLOCKS * WORDS; e += UNIT_THREADS) {
             uint col = e / (STAGE_BLOCKS * WORDS), c = e / WORDS % STAGE_BLOCKS, s = e % WORDS;
+            if (PAIRED) {
+                s = e % 8;
+                c = 0;
+            }
             if (c >= run) continue;
-            device const ushort* h =
-                (device const ushort*)(w + b.offset + ((col0 + col) * blocks + first + c) * b.bytes + HEAD + 4 * s);
+            device const uchar* row = w + b.offset + (col0 + col) * stride;
+            device const ushort* h = (device const ushort*)(
+                PAIRED ? row + first / 8 * b.bytes + 16 + first % 8 * 16 + 4 * s : row + (first + c) * b.bytes + HEAD + 4 * s);
             uint word = uint(h[0]) | uint(h[1]) << 16, to = col * ROW_WORDS + c * 8 + s;
             if (KIND == 0) {
                 bs[to] = word;
@@ -97,13 +104,20 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
                 uint low = word & 0x0f0f0f0fu, high = (word >> 4) & 0x0f0f0f0fu;
                 // Less 8 in each byte, with no borrow between bytes.
                 bs[to] = KIND == 1 ? (low + 0x78787878u) ^ 0x80808080u : low;
-                bs[to + 4] = KIND == 1 ? (high + 0x78787878u) ^ 0x80808080u : high;
+                bs[to + (PAIRED ? 8 : 4)] = KIND == 1 ? (high + 0x78787878u) ^ 0x80808080u : high;
             }
         }
         for (uint e = t; e < cols * STAGE_BLOCKS; e += UNIT_THREADS) {
             uint col = e / STAGE_BLOCKS, c = e % STAGE_BLOCKS;
             if (c >= run) continue;
-            device const uchar* p = w + b.offset + ((col0 + col) * blocks + first + c) * b.bytes;
+            device const uchar* row = w + b.offset + (col0 + col) * stride;
+            if (PAIRED) {
+                Scales by = group_scales(row + first / 8 * b.bytes, first % 8 + c);
+                b_scales[c * UNIT_TILE + col] = by.scale;
+                b_minimums[c * UNIT_TILE + col] = by.minimum;
+                continue;
+            }
+            device const uchar* p = row + (first + c) * b.bytes;
             b_scales[c * UNIT_TILE + col] = block_half(p);
             if (KIND == 2) b_minimums[c * UNIT_TILE + col] = block_half(p + 2);
         }
@@ -135,3 +149,4 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
 INSTANCE(block_matmul_units_q8_0, block_matmul_units<0>)
 INSTANCE(block_matmul_units_q4_0, block_matmul_units<1>)
 INSTANCE(block_matmul_units_q4_1, block_matmul_units<2>)
+INSTANCE(block_matmul_units_q4_k, block_matmul_units<Q4_K>)

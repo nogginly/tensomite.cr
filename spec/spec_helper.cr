@@ -163,3 +163,20 @@ def cross_entropy_cases(device : Device) : Array({Array(Float32), Array(Float32)
   end
   results
 end
+
+# Returns *count* `Q4_K` blocks of random bytes, their two scales such
+# that every value is in (-1, 1).
+def random_q4_k(count : Int32, seed : Int32) : Memory
+  rng = Random.new(seed)
+  size = DType::Q4_K.block_bytes
+  Memory.allocate(DType::Q4_K.bytes_for(count * DType::Q4_K.block_values)).tap do |blocks|
+    blocks.size.times { |i| blocks.pointer[i] = rng.rand(UInt8) }
+    count.times do |block|
+      2.times do |i|
+        bits = F16.new(rng.rand(1e-4..1e-3).to_f32).bits
+        blocks.pointer[block * size + 2 * i] = (bits & 0xff).to_u8
+        blocks.pointer[block * size + 2 * i + 1] = (bits >> 8).to_u8
+      end
+    end
+  end
+end
