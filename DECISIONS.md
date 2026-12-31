@@ -962,7 +962,17 @@ Each device reads it natively:
    Only reading the weights                                |50.4
 
    With whole pairs, a row of 6,656 values fills 81% of the lanes; with halves, 93%. Masking is llama.cpp's way. Adding in order costs 2.2 ms and gives the host's bits, so it stays. A whole token takes 60.7 ms after 64 tokens, against 66.2 as `Q4_1`, and 66.4 after 4,096, against 71.6.
-3. **CUDA,** on threads, lanes and tiles. As on Metal, the lanes kernel is `Q4_K`'s own, and a lane takes half a pair and swaps sums with its neighbour; it multiplies four byte pairs an instruction. `bench/q4_k_lanes_cuda.cr` times other ways to share a pair, for the GB10 to choose by.
+3. **CUDA,** on threads, lanes and tiles. As on Metal, the lanes kernel is `Q4_K`'s own, and a lane takes half a pair and swaps sums with its neighbour; it multiplies four byte pairs an instruction. Milliseconds a token for all of Muse Glimmer's products on the GB10:
+
+   Kernel                                                     |ms
+   -----------------------------------------------------------|----
+   Half a pair a lane (kept)                                  |65.6
+   The same, its groups added in no fixed order               |65.6
+   A group a lane, neighbours reading the same 32 bytes       |70.4
+   A pair a lane                                              |75.7
+   `Q4_1`                                                     |67.2
+
+   Order costs nothing here. A whole token takes 69.3 ms after 64 tokens, against 73.2 as `Q4_1`, and 72.3 after 4,096, against 76.1. The kernel reads 229 GB/s where `Q4_1`'s reads 248; `bench/q4_k_lanes_cuda.cr` times other ways to load the weights.
 
 Reading 512 tokens takes 1.81 s against llama.cpp's 1.29. There arithmetic is the limit, not memory, so the format will not close that gap.
 

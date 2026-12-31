@@ -1,5 +1,5 @@
-# Times ways to multiply one row of activations by Q4_K weights on CUDA, as
-# decoding does (q4_k_lanes_cuda.cu), beside the library's kernels for Q4_K and
+# Times ways to load the weights of a product by Q4_K on CUDA, for one row as
+# decoding has (q4_k_lanes_cuda.cu), beside the library's kernels for Q4_K and
 # Q4_1 and beside only reading the weights:
 #
 #     crystal run --release -Dcuda bench/q4_k_lanes_cuda.cr
@@ -19,8 +19,6 @@ module LaneBench
   ROUNDS = 15
   # Products timed together, so that the GPU has time to reach its speed.
   REPEATS = 8
-  # Warps in a block of threads, as in the library.
-  WARPS = 4
   # Muse Glimmer's products, as {name, k, outputs timed, outputs a token}.
   SHAPES = [
     {"mlp in", 6656, 39_936, 52_i64 * 39_936},
@@ -29,18 +27,20 @@ module LaneBench
     {"attention out", 4096, 66_560, 52_i64 * 6656},
   ]
 
-  # A kernel to time, and its weights' format.
-  record Variant, name : String, kernel : String, format : DType = DType::Q4_K
+  # A kernel to time, its warps in a block of threads, and its weights' format.
+  record Variant, name : String, kernel : String, warps : Int32 = 4, format : DType = DType::Q4_K
 
   VARIANTS = [
-    Variant.new("half a pair a lane, the library's", "block_matmul_lanes_q4_k"),
-    Variant.new("a pair a lane", "q4_k_pairs"),
-    Variant.new("a group a lane", "q4_k_groups"),
-    Variant.new("half a pair, unordered", "q4_k_halves_unordered"),
-    Variant.new("a pair, unordered", "q4_k_pairs_unordered"),
-    Variant.new("a group, unordered", "q4_k_groups_unordered"),
+    Variant.new("the library's", "block_matmul_lanes_q4_k"),
+    Variant.new("the library's, 2 warps a block", "block_matmul_lanes_q4_k", 2),
+    Variant.new("16-byte loads of values", "q4_k_wide_values"),
+    Variant.new("and of scales", "q4_k_wide_all"),
+    Variant.new("the same, 2 warps", "q4_k_wide_all", 2),
+    Variant.new("the same, 8 warps", "q4_k_wide_all", 8),
+    Variant.new("the same, two loads ahead", "q4_k_wide_two"),
+    Variant.new("two loads ahead, 8 warps", "q4_k_wide_two", 8),
     Variant.new("reading only", "q4_k_reading"),
-    Variant.new("Q4_1, the library's", "block_matmul_lanes_f32", DType::Q4_1),
+    Variant.new("Q4_1, the library's", "block_matmul_lanes_f32", format: DType::Q4_1),
   ]
 
   # Returns blocks of *format* for *n* rows of *k* values: 8,191 random bytes
@@ -86,12 +86,13 @@ module LaneBench
         VARIANTS.each_with_index do |variant, i|
           args = {held[variant.format], *xs, output, 0_u64, variant.format.q4_k? ? 3_u32 : 2_u32,
                   variant.format.block_bytes.to_u32, 0_u32, n.to_u32, k.to_u32, n.to_u32}
+          blocks = (n + variant.warps - 1) // variant.warps
           context.record(start)
           REPEATS.times do
             if variant.format.q4_k?
-              context.launch(functions[i], (n + WARPS - 1) // WARPS, 32 * WARPS, *args)
+              context.launch(functions[i], blocks, 32 * variant.warps, *args)
             else
-              context.launch(functions[i], (n + WARPS - 1) // WARPS, 32 * WARPS, *args, 1_u32)
+              context.launch(functions[i], blocks, 32 * variant.warps, *args, 1_u32)
             end
           end
           context.record(stop)
