@@ -955,7 +955,7 @@ module Tensomite
         head = (blocks * 8 + 15) // 16 * 16
         scales = scratch(head + x.size)
         sums, qs = scales + blocks * 4, scales + head
-        run(kernels["quantize_rows_q8_f32"], blocks, pointer(x), scales, sums, qs, view_args(x.view), blocks.to_u32)
+        run(kernels["quantize_rows_q8_f32"], blocks * 8, pointer(x), scales, sums, qs, view_args(x.view), blocks.to_u32)
         kind, bytes, offset = block_args(w)
         args = {pointer(w), scales, sums, qs, output.pointer, bias_pointer(node), kind, bytes, offset, n.to_u32, k.to_u32, node.size.to_u32}
         if block_mode.tiles?(node.size // n, node.size, BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS) && offset.even?

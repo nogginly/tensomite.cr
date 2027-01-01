@@ -2075,25 +2075,43 @@ extern "C" __global__ void gather_blocks_f32(const unsigned char* table, const i
 }
 
 // Quantises each block of 32 activations to 8 bits, as the host's
-// `quantize_activations` does: one thread per block of the rows read through
-// vx, writing the F16-rounded scale, d·Σq rounded to F16, and the values.
+// `quantize_activations` does: eight threads per block of the rows read through
+// vx, each with four values, so that a warp reads and writes neighbouring bytes.
+// They find the block's largest value and sum by shuffles, and the first writes
+// the F16-rounded scale and d·Σq rounded to F16. qs starts at a multiple of 4.
 extern "C" __global__ void quantize_rows_q8_f32(const float* x, float* scales, float* sums, signed char* qs,
                                                 View vx, unsigned int blocks) {
-    unsigned int i = thread_index();
-    if (i >= blocks) return;
-    unsigned int base = i * 32;
+    unsigned int t = thread_index(), i = t / 8;
+    bool live = i < blocks, whole = vx.dense && (unsigned long long)(x + vx.offset) % 16 == 0;
+    float values[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (live && whole) {
+        float4 four = ((const float4*)(x + vx.offset))[t];
+        values[0] = four.x, values[1] = four.y, values[2] = four.z, values[3] = four.w;
+    } else if (live) {
+        for (unsigned int j = 0; j < 4; j++) values[j] = x[offset_of(vx, t * 4 + j)];
+    }
     float amax = 0.0f;
-    for (unsigned int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(x[offset_of(vx, base + j)]));
+#pragma unroll
+    for (unsigned int j = 0; j < 4; j++) amax = fmaxf(amax, fabsf(values[j]));
+#pragma unroll
+    for (int mask = 4; mask > 0; mask /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
     float d = amax / 127.0f;
     float id = d == 0.0f ? 0.0f : 1.0f / d;
-    int total = 0;
-    for (unsigned int j = 0; j < 32; j++) {
-        signed char q = (signed char)roundf(x[offset_of(vx, base + j)] * id);
-        qs[base + j] = q;
+    int total = 0, word = 0;
+#pragma unroll
+    for (unsigned int j = 0; j < 4; j++) {
+        int q = int(roundf(values[j] * id));
+        word |= (q & 0xff) << (8 * j);
         total += q;
     }
-    scales[i] = round_to_half(d);
-    sums[i] = round_to_half(float(total) * d);
+#pragma unroll
+    for (int mask = 4; mask > 0; mask /= 2) total += __shfl_xor_sync(0xffffffffu, total, mask);
+    if (!live) return;
+    ((int*)qs)[t] = word;
+    if (t % 8 == 0) {
+        scales[i] = round_to_half(d);
+        sums[i] = round_to_half(float(total) * d);
+    }
 }
 
 // Returns the contribution of one block of a weight row, at p, to an output:

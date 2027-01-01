@@ -1031,6 +1031,17 @@ The same, reading the next groups ahead           |4.89 |2.64
 
 In the library, a prompt of 512 takes 823 ms, not 1,731: 621.8 tokens/s, half of llama.cpp's. The products take 573 ms of it, with the pass that quantises their activations.
 
+That pass had one thread for each 32 values, reading and writing them one by one. Eight threads that share them, each taking 16 bytes, give the same bits (kept). GPU ms on the GB10, for 512 rows:
+
+Values a row                     |6,656|19,968|4,096
+---------------------------------|-----|------|-----
+A thread to 32 values            |0.245|0.655 |0.156
+The same, 16 bytes a read        |0.161|0.505 |0.103
+The same, 16 bytes a write too   |0.023|0.329 |0.015
+Eight threads to 32 values (kept)|0.015|0.217 |0.011
+
+Over Muse Glimmer's 52 layers, two of whose four products have rows of 6,656, that is 13 ms a prompt, not 68.
+
 Few rows are another matter. `bench/block_matmul.cr`, µs a product with `__dp4a`'s 64 x 64 tiles and on the tensor cores, by rows:
 
 Product                         |32          |64          |128         |512          
