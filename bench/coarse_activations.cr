@@ -120,8 +120,8 @@ def compare(model : M, float : M?, tokens : Array(Int32), start : Int32?, contex
     text = tokens[window * context, context]
     inputs = Tensor.from((start ? [start] + text : text)[0...-1], [1, start ? context : context - 1], device)
     targets = Tensor.from(start ? text : text[1..], [inputs.size], device)
-    ways = {false, true}.map do |on|
-      Coarse.on = on
+    ways = {false, true}.map do |coarse_way|
+      Coarse.on = coarse_way
       model.call(inputs).log_softmax.realize
     end
     Coarse.on = false
