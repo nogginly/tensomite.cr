@@ -76,6 +76,13 @@ static int __dp4a(int a, int b, int c) {
     return c;
 }
 
+// The product of the two signed halves of a and the two low, or two high, signed
+// bytes of b, plus c.
+static int __dp2a_lo(int a, int b, int c) {
+    return c + int(short(a)) * int((signed char)b) + int(short(a >> 16)) * int((signed char)(b >> 8));
+}
+static int __dp2a_hi(int a, int b, int c) { return __dp2a_lo(a, b >> 16, c); }
+
 struct alignas(16) int4 {
     int x, y, z, w;
 };

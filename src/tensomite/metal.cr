@@ -83,7 +83,7 @@ module Tensomite
     private TYPED          = ELEMENT_KERNELS.flat_map { |name| %w[f32 bf16 f16].map { |kind| "#{name}_#{kind}" } } +
                              MATMUL_KERNELS.flat_map { |name| %w[f32 bf16 bf16_f32 f16 f16_f32].map { |kind| "#{name}_#{kind}" } }
     private FLOAT16  = %w[copy_into_u16 write_rows_u16 gather_u16 convert_f32_bf16 convert_f32_f16 convert_bf16_f32 convert_f16_f32 convert_bf16_f16 convert_f16_bf16]
-    private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 dropout_f32 softmax_grad_f32 log_softmax_grad_f32 cross_entropy_f32 cross_entropy_grad_f32 layernorm_grad_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_lanes_q4_k block_matmul_tiled_f32 block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
+    private OTHER    = %w[copy_into_f32 write_rows_f32 sum_f32 fold_spans_f32 max_f32 sum_short_f32 max_short_f32 gather_f32 pick_f32 place_f32 fill_zero_f32 scatter_add_f32 scatter_add_column_f32 unview_f32 unview_chunks_f32 dropout_f32 softmax_grad_f32 log_softmax_grad_f32 cross_entropy_f32 cross_entropy_grad_f32 layernorm_grad_f32 band_stats_f32 band_attention_f32 band_row_grad_f32 band_query_grad_f32 band_key_value_grad_f32 flash_attention_f32 gather_blocks_f32 quantize_rows_q8_f32 quantize_halves_q8_f32 block_matmul_f32 block_matmul_lanes_f32 block_matmul_lanes_q4_k block_matmul_tiled_f32 block_matmul_tiled_q4_k block_matmul_loads_f32 block_matmul_stream_f32 block_matmul_stream_activations_f32]
     private OPTIONAL = %w[matmul_atomic_f32 block_matmul_unordered_f32]
     private COLS     = 32
     # SIMD groups in each threadgroup of a quantised matmul on lanes.
@@ -700,7 +700,7 @@ module Tensomite
       n, k = w.shape
       rows = node.size // n
       blocks = x.size // DType.block_size
-      scratch = encode_quantize(x, blocks)
+      scratch = encode_quantize(x, blocks, halves: w.dtype.q4_k?)
       dims = Slice[n.to_u32, k.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
       buffers = [metal(w.node.buffer!), scratch, scratch, scratch, output, bias ? metal(bias.node.buffer!) : output]
       offsets, constants = [0, 0, blocks * 4, blocks * 8, 0, 0], [blocks_args(w), dims, u32(node.size)]
@@ -721,10 +721,12 @@ module Tensomite
 
     # Encodes the pass that quantises *x*, of *blocks* blocks, and returns the
     # scratch buffer it fills: each block's scale, then its d·Σq, then the
-    # quantised activations.
-    private def encode_quantize(x : Tensor, blocks : Int32) : MetalBuffer
+    # quantised activations. With *halves*, for `Q4_K` weights, the scales are of
+    # each 128 values, and the sums whole numbers of 16 bits.
+    private def encode_quantize(x : Tensor, blocks : Int32, halves : Bool) : MetalBuffer
       scratch = scratch(blocks * 8 + x.size)
-      dispatch_at("quantize_rows_q8_f32", x.size, [metal(x.node.buffer!), scratch, scratch, scratch],
+      name, threads = halves ? {"quantize_halves_q8_f32", blocks * 8} : {"quantize_rows_q8_f32", x.size}
+      dispatch_at(name, threads, [metal(x.node.buffer!), scratch, scratch, scratch],
         [0, 0, blocks * 4, blocks * 8], [view_args(x.view), u32(blocks)])
       @profile.try { |profile| flush(quantize_label(x, profile)) if profile.per_kernel? }
       scratch
@@ -742,7 +744,7 @@ module Tensomite
     # threads of each of its threadgroups.
     private def tile_kernel(format : DType) : {String, {Int32, Int32}}
       side = BLOCK_TILE // TILE_PATCH
-      return {"block_matmul_tiled_f32", {side, side}} if block_mode.tiled? || !matrix_units?
+      return {format.q4_k? ? "block_matmul_tiled_q4_k" : "block_matmul_tiled_f32", {side, side}} if block_mode.tiled? || !matrix_units?
       {UNITS_KERNELS[format], {UNIT_THREADS, 1}}
     end
 

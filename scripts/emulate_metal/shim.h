@@ -30,6 +30,8 @@ struct float4 {
   float x, y, z, w;
   float4() = default;
   explicit float4(char4 c) : x(c.x), y(c.y), z(c.z), w(c.w) {}
+  float4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {}
+  float operator[](uint i) const { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; }
 };
 inline float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 #define kernel

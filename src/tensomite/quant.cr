@@ -95,6 +95,7 @@ module Tensomite
   # `Q4_K` blocks hold 256, in eight groups of 32: a scale `d` and a minimum
   # `dm` (both `F16`), a 6-bit code of each for every group, `s` and `t`, then
   # 4 bits `q` per value; `x = q · (d · s) - dm · t`. They are read, not made.
+  # Activations they multiply share a scale among 128.
   #
   # It also multiplies by them: `#matmul_reference`, the oracle, and `#matmul`,
   # which gives its bits faster, on `.threads` threads.
@@ -147,10 +148,10 @@ module Tensomite
     # to 11; those of 4 to 7 are two bits from the top of those bytes above a
     # nibble of bytes 12 to 15.
     @[AlwaysInline]
-    private def q4_k_codes(block : UInt8*, group : Int32) : {Float32, Float32}
-      return {(block[4 + group] & 0x3f).to_f32, (block[8 + group] & 0x3f).to_f32} if group < 4
+    private def q4_k_codes(block : UInt8*, group : Int32) : {Int32, Int32}
+      return {(block[4 + group] & 0x3f).to_i32, (block[8 + group] & 0x3f).to_i32} if group < 4
       low = block[8 + group]
-      {((low & 0x0f) | (block[group] >> 6) << 4).to_f32, ((low >> 4) | (block[4 + group] >> 6) << 4).to_f32}
+      {((low & 0x0f) | (block[group] >> 6) << 4).to_i32, ((low >> 4) | (block[4 + group] >> 6) << 4).to_i32}
     end
 
     # Writes `x · wᵀ` into *dst*, `[rows, n]`, for *x*, `rows` rows of *k*
@@ -160,12 +161,12 @@ module Tensomite
     #
     # 1. Quantises each row of *x* once, block by block: to `Q8_0` for `Q8_0`
     #    and `Q4_0` weights, and to `Q8_1` (which also keeps `d · Σq` in `F16`)
-    #    for `Q4_1` and `Q4_K`.
+    #    for `Q4_1`. For `Q4_K`, each half block of 128 values shares one scale,
+    #    and the sum of each group's 32 is kept whole.
     # 2. For each output, sums the blocks in order: the integer dot product of
     #    the block's quantised values, times the weight's and the activation's
     #    scales, plus, for `Q4_1`, the weight's minimum times the activation's
-    #    `d · Σq`. A `Q4_K` block is eight of `Q4_1`'s, its groups' scales and
-    #    minimums taken in `F32`.
+    #    `d · Σq`. A `Q4_K` block counts as two, its halves (see `#dot_q4_k`).
     #
     # ggml itself multiplies `Q4_K` by activations that share one scale among 256.
     #
@@ -177,18 +178,23 @@ module Tensomite
       row_bytes = dtype.bytes_for(k)
       scales = Slice(Float32).new(blocks)
       sums = Slice(Float32).new(blocks)
+      totals = Slice(Int32).new(blocks)
       qs = Slice(Int8).new(k)
       raise ArgumentError.new("#{w.size} bytes do not hold #{n} rows of #{k} #{dtype} values") unless w.size == row_bytes * n
       raise ArgumentError.new("#{x.size} values are not #{rows} rows of #{k}") unless x.size == rows * k && dst.size == rows * n
       rows.times do |row|
-        quantize_activations(x[row * k, k], scales, sums, qs, with_sums: dtype.q4_1? || dtype.q4_k?)
+        if dtype.q4_k?
+          quantize_halves(x[row * k, k], scales, totals, qs)
+        else
+          quantize_activations(x[row * k, k], scales, sums, qs, with_sums: dtype.q4_1?)
+        end
         n.times do |col|
           weight = w[row_bytes * col, row_bytes].bytes
           dst[row * n + col] = case dtype
                                when .q8_0? then dot_q8_0(weight, scales, qs, blocks)
                                when .q4_0? then dot_q4_0(weight, scales, qs, blocks)
                                when .q4_1? then dot_q4_1(weight, scales, sums, qs, blocks)
-                               when .q4_k? then dot_q4_k(weight, scales, sums, qs, blocks)
+                               when .q4_k? then dot_q4_k(weight, scales, totals, qs, k)
                                else             raise DTypeError.new("#{dtype} is not a block format")
                                end
         end
@@ -217,7 +223,11 @@ module Tensomite
       raise ArgumentError.new("#{w.size} bytes do not hold #{n} rows of #{k} #{dtype} values") unless w.size == row_bytes * n
       raise ArgumentError.new("#{x.size} values are not #{rows} rows of #{k}") unless x.size == rows * k && dst.size == rows * n
       rows.times do |row|
-        fast_quantize(x[row * k, k].to_unsafe, scales, sums, totals, qs, with_sums: dtype.q4_1? || dtype.q4_k?)
+        if dtype.q4_k?
+          fast_quantize_halves(x[row * k, k].to_unsafe, scales, totals, qs)
+        else
+          fast_quantize(x[row * k, k].to_unsafe, scales, sums, totals, qs, with_sums: dtype.q4_1?)
+        end
         out = dst[row * n, n]
         Quant.in_parallel(n, row_bytes * n) do |first, stop|
           first.step(to: stop - 1, by: 2) do |col|
@@ -227,7 +237,7 @@ module Tensomite
                    when .q8_0? then fast_q8_0(w0, w1, scales, qs, blocks)
                    when .q4_0? then fast_q4_0(w0, w1, scales, qs, blocks)
                    when .q4_1? then fast_q4_1(w0, w1, scales, sums, totals, qs, blocks)
-                   when .q4_k? then fast_q4_k(w0, w1, scales, sums, totals, qs, blocks)
+                   when .q4_k? then fast_q4_k(w0, w1, scales, totals, qs, k)
                    else             raise DTypeError.new("#{dtype} is not a block format")
                    end
             out[col] = a
@@ -389,6 +399,28 @@ module Tensomite
       end
     end
 
+    # Quantises *x* as `#quantize_halves` does, with its bits, through pointers.
+    # The caller has checked that *x* holds `qs.size` values.
+    private def fast_quantize_halves(x : Float32*, scales : Slice(Float32), totals : Slice(Int32), qs : Slice(Int8)) : Nil
+      sp, tp, qp = scales.to_unsafe, totals.to_unsafe, qs.to_unsafe
+      (qs.size // 128).times do |half|
+        values = x + half * 128
+        top = values[0].abs
+        1.upto(127) { |j| top = values[j].abs if values[j].abs > top }
+        d = top / 127.0_f32
+        id = d == 0 ? 0.0_f32 : 1.0_f32 / d
+        sp[half] = F16.new(d).to_f32
+        4.times do |group|
+          at = group &* 32
+          qb = qp + half * 128 + at
+          32.times { |j| qb[j] = round_away(values[at &+ j] * id).to_i8! }
+          total = 0
+          32.times { |j| total &+= qb[j].to_i32 }
+          tp[half * 4 + group] = total
+        end
+      end
+    end
+
     # The value of every `F16`, by its bits. A lookup measured faster than
     # widening in registers: a model's scales take few distinct values, so
     # the entries in use stay in cache.
@@ -485,41 +517,47 @@ module Tensomite
       {total0, total1}
     end
 
-    # Writes the scales and minimums of the eight groups of the `Q4_K` block at
-    # *block* to *scales* and *minimums*, as `#q4_k_codes` reads them.
+    # Writes the codes of the scales and minimums of the eight groups of the
+    # `Q4_K` block at *block* to *scales* and *minimums*, as `#q4_k_codes` reads
+    # them.
     @[AlwaysInline]
-    private def group_scales(block : UInt8*, scales : Float32*, minimums : Float32*) : Nil
-      d, dm = fast_half(block), fast_half(block + 2)
+    private def group_codes(block : UInt8*, scales : Float32*, minimums : Float32*) : Nil
       s, t, low = (block + 4).as(UInt32*).value, (block + 8).as(UInt32*).value, (block + 12).as(UInt32*).value
       codes = StaticArray[s & 0x3f3f3f3f, (low & 0x0f0f0f0f) | (s >> 2 & 0x30303030)]
       others = StaticArray[t & 0x3f3f3f3f, (low >> 4 & 0x0f0f0f0f) | (t >> 2 & 0x30303030)]
       sp, tp = codes.to_unsafe.as(UInt8*), others.to_unsafe.as(UInt8*)
-      8.times { |i| scales[i] = d * sp[i].to_f32! }
-      8.times { |i| minimums[i] = dm * tp[i].to_f32! }
+      8.times { |i| scales[i] = sp[i].to_f32! }
+      8.times { |i| minimums[i] = tp[i].to_f32! }
     end
 
-    private def fast_q4_k(w0 : UInt8*, w1 : UInt8*, scales : Slice(Float32), sums : Slice(Float32), totals : Slice(Int32), qs : Slice(Int8), blocks : Int32) : {Float32, Float32}
+    # Sums in `F32`, which holds the whole numbers of `#dot_q4_k` exactly.
+    private def fast_q4_k(w0 : UInt8*, w1 : UInt8*, scales : Slice(Float32), totals : Slice(Int32), qs : Slice(Int8), k : Int32) : {Float32, Float32}
       sum0 = sum1 = 0.0_f32
-      sp, mp, tp, qp = scales.to_unsafe, sums.to_unsafe, totals.to_unsafe, qs.to_unsafe
+      sp, tp, qp = scales.to_unsafe, totals.to_unsafe, qs.to_unsafe
       s0 = uninitialized Float32[8]
       s1 = uninitialized Float32[8]
-      m0 = uninitialized Float32[8]
-      m1 = uninitialized Float32[8]
-      (blocks // 8).times do |i|
-        base0, base1 = w0 + i &* 144, w1 + i &* 144
-        group_scales(base0, s0.to_unsafe, m0.to_unsafe)
-        group_scales(base1, s1.to_unsafe, m1.to_unsafe)
-        4.times do |pair|
-          at = 16 &+ pair &* 32
-          p0, p1 = base0 + at, base1 + at
-          {% for half in {0, 1} %}
-            group = pair &* 2 &+ {{ half }}
-            block = i &* 8 &+ group
-            dot0, dot1 = group_dot(p0, p1, qp + block &* 32, {{ half == 1 }})
-            shift = 8 &* tp[block]
-            sum0 += (s0.to_unsafe[group] * sp[block]) * (dot0 &+ shift).to_f32 - m0.to_unsafe[group] * mp[block]
-            sum1 += (s1.to_unsafe[group] * sp[block]) * (dot1 &+ shift).to_f32 - m1.to_unsafe[group] * mp[block]
+      t0 = uninitialized Float32[8]
+      t1 = uninitialized Float32[8]
+      (k // 256).times do |block|
+        base0, base1 = w0 + block &* 144, w1 + block &* 144
+        group_codes(base0, s0.to_unsafe, t0.to_unsafe)
+        group_codes(base1, s1.to_unsafe, t1.to_unsafe)
+        2.times do |half|
+          whole0 = whole1 = low0 = low1 = 0.0_f32
+          {% for i in 0..3 %}
+            group = half &* 4 &+ {{ i }}
+            at = 16 &+ half &* 64 &+ {{ i // 2 * 32 }}
+            index = block &* 8 &+ group
+            dot0, dot1 = group_dot(base0 + at, base1 + at, qp + index &* 32, {{ i % 2 == 1 }})
+            shift, total = 8 &* tp[index], tp[index].to_f32
+            whole0 += s0.to_unsafe[group] * (dot0 &+ shift).to_f32
+            whole1 += s1.to_unsafe[group] * (dot1 &+ shift).to_f32
+            low0 += t0.to_unsafe[group] * total
+            low1 += t1.to_unsafe[group] * total
           {% end %}
+          sx = sp[block &* 2 &+ half]
+          sum0 += sx * (fast_half(base0) * whole0 - fast_half(base0 + 2) * low0)
+          sum1 += sx * (fast_half(base1) * whole1 - fast_half(base1 + 2) * low1)
         end
       end
       {sum0, sum1}
@@ -552,6 +590,20 @@ module Tensomite
         end
         scales[block] = F16.new(d).to_f32
         sums[block] = F16.new(total.to_f32 * d).to_f32 if with_sums
+      end
+    end
+
+    # Quantises *x* to 8 bits as `#quantize_activations` does, but with one scale
+    # to each half of a `Q4_K` block, 128 values, in *scales*, and writes the sum
+    # of each 32 quantised values to *totals*.
+    private def quantize_halves(x : Slice(Float32), scales : Slice(Float32), totals : Slice(Int32), qs : Slice(Int8)) : Nil
+      (x.size // 128).times do |half|
+        values = x[half * 128, 128]
+        d = values.max_of(&.abs) / 127.0_f32
+        id = d == 0 ? 0.0_f32 : 1.0_f32 / d
+        128.times { |j| qs[half * 128 + j] = (values[j] * id).round(:ties_away).to_i8! }
+        scales[half] = F16.new(d).to_f32
+        4.times { |group| totals[half * 4 + group] = qs[half * 128 + group * 32, 32].sum(0, &.to_i32) }
       end
     end
 
@@ -604,15 +656,26 @@ module Tensomite
       sum
     end
 
-    private def dot_q4_k(w : Bytes, scales : Slice(Float32), sums : Slice(Float32), qs : Slice(Int8), blocks : Int32) : Float32
+    # Adds the contributions of each half of a `Q4_K` block in order. With `s`
+    # and `t` the codes of its four groups, `d` and `dm` the block's scales, and
+    # `sx` the activations', that is `sx · (d · Σ s·Σq·y - dm · Σ t·Σy)`. The
+    # two sums are whole numbers below 2²⁴, which `F32` holds exactly, so the
+    # order of addition inside a half does not matter.
+    private def dot_q4_k(w : Bytes, scales : Slice(Float32), totals : Slice(Int32), qs : Slice(Int8), k : Int32) : Float32
       sum = 0.0_f32
-      blocks.times do |block|
-        base, group = w.to_unsafe + block // 8 * 144, block % 8
-        s, t = q4_k_codes(base, group)
-        packed = base + 16 + group // 2 * 32
-        total = 0
-        32.times { |j| total += (packed[j] >> group % 2 * 4 & 0x0f).to_i32 * qs[block * 32 + j] }
-        sum += (half(base) * s * scales[block]) * total.to_f32 - half(base + 2) * t * sums[block]
+      (k // 128).times do |half|
+        base = w.to_unsafe + half // 2 * 144
+        whole = low = 0
+        4.times do |i|
+          group, block = half % 2 * 4 + i, half * 4 + i
+          s, t = q4_k_codes(base, group)
+          packed = base + 16 + group // 2 * 32
+          dot = 0
+          32.times { |j| dot += (packed[j] >> group % 2 * 4 & 0x0f).to_i32 * qs[block * 32 + j] }
+          whole += s * dot
+          low += t * totals[block]
+        end
+        sum += scales[half] * (half(base) * whole.to_f32 - half(base + 2) * low.to_f32)
       end
       sum
     end

@@ -140,3 +140,24 @@ static Scales group_scales(device const uchar* p, uint g) {
     INSTANCE(name##_f32, kernel<float>)                                        \
     INSTANCE(name##_bf16, kernel<bf16>)                                        \
     INSTANCE(name##_f16, kernel<f16>)
+
+// The groups of half a Q4_K block.
+#define HALF_GROUPS 4
+
+// Returns the 6-bit codes of the four groups of half a Q4_K block at p, which is
+// 4-byte aligned: those of the scales, or with `minimums` 1 the minimums. `half_at`
+// is 0 or 1. See group_scales.
+static float4 group_codes(device const uchar* p, uint half_at, uint minimums) {
+    device const uint* head = (device const uint*)p;
+    uint top = head[1 + minimums];
+    uint codes = half_at == 0 ? top & 0x3f3f3f3fu : ((head[3] >> (4 * minimums)) & 0x0f0f0f0fu) | ((top >> 2) & 0x30303030u);
+    return float4(float(codes & 0xffu), float(codes >> 8 & 0xffu), float(codes >> 16 & 0xffu), float(codes >> 24));
+}
+
+// Returns the contribution of half a Q4_K block at p to an output. For its four
+// groups' codes s and t, whole is Σ s·Σq·y and low is Σ t·Σy, which are whole
+// numbers below 2^24: floats hold them exactly, in whatever order they are added.
+// d and dm are the block's scales and sx the activations', which 128 values share.
+static float half_contribution(float d, float dm, float sx, float whole, float low) {
+    return sx * (d * whole - dm * low);
+}

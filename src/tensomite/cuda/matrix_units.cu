@@ -41,15 +41,14 @@ __device__ __forceinline__ void multiply_tile(int* c, const int* a, const int* b
 // A group's integer dot product is exact, and contributions are added from zero
 // with block_contribution's expressions, so the result has the host's bits.
 // Blocks of threads that run side by side share their columns, and so their
-// weights. The weights must start at an even byte offset, those of Q4_K at a
-// multiple of 16, and the activations at a multiple of 16.
+// weights. The weights must start at an even byte offset, and the activations at
+// a multiple of 16.
 template <unsigned int KIND>
 __device__ void units_matmul(const unsigned char* w, const float* scales, const float* sums, const signed char* qs,
                              float* dst, const float* bias, unsigned int bytes, unsigned int offset, unsigned int n,
                              unsigned int k, unsigned int count) {
-    // Words of a group's weights, those of a pair of Q4_K's halved between them,
-    // and the bytes before them. Each row of words is padded by 4, so that a
-    // warp's reads avoid bank conflicts.
+    // Words of a group's weights, and the bytes before them. Each row of words is
+    // padded by 4, so that a warp's reads avoid bank conflicts.
     constexpr unsigned int WORDS = KIND == 0 ? 8 : 4, HEAD = KIND == 2 ? 4 : 2, ACROSS = UNIT_COLS / 8;
     constexpr unsigned int A_STRIDE = UNIT_GROUPS * 8 + 4, B_STRIDE = UNIT_GROUPS * WORDS + 4;
     __shared__ int4 as[UNIT_ROWS * A_STRIDE / 4], bs[UNIT_COLS * B_STRIDE / 4];
@@ -76,7 +75,7 @@ __device__ void units_matmul(const unsigned char* w, const float* scales, const 
                 a_sums[g * UNIT_ROWS + at] = sums[from];
             }
         }
-        for (unsigned int e = t; KIND != Q4_K && e < cols * UNIT_GROUPS * WORDS; e += threads) {
+        for (unsigned int e = t; e < cols * UNIT_GROUPS * WORDS; e += threads) {
             unsigned int at = e / (UNIT_GROUPS * WORDS), g = e / WORDS % UNIT_GROUPS, word = e % WORDS;
             if (g >= run) continue;
             int packed = word_at(w + offset + (col0 + at) * stride + (first + g) * bytes + HEAD + 4 * word);
@@ -88,17 +87,9 @@ __device__ void units_matmul(const unsigned char* w, const float* scales, const 
             if (g >= run) continue;
             const unsigned char* p = w + offset + (col0 + at) * stride;
             float* to = (float*)b_scales + (g * UNIT_COLS + at) * 2;
-            if (KIND == Q4_K) {
-                p += first / Q4_K_GROUPS * bytes;
-                bs[at * (B_STRIDE / 4) + g] = ((const int4*)(p + 16 + first % Q4_K_GROUPS * 16))[g];
-                Scales by = q4_k_scales(p, first % Q4_K_GROUPS + g);
-                to[0] = by.scale;
-                to[1] = by.minimum;
-            } else {
-                p += (first + g) * bytes;
-                to[0] = block_half(p);
-                to[1] = KIND == 2 ? block_half(p + 2) : 0.0f;
-            }
+            p += (first + g) * bytes;
+            to[0] = block_half(p);
+            to[1] = KIND == 2 ? block_half(p + 2) : 0.0f;
         }
         __syncthreads();
 #pragma unroll
@@ -125,7 +116,7 @@ __device__ void units_matmul(const unsigned char* w, const float* scales, const 
 #pragma unroll
                 for (unsigned int half = 0; half < 2; half++) {
                     unsigned int g = pair * 2 + half;
-                    if (KIND != Q4_K && g >= run) continue;
+                    if (g >= run) continue;
                     int b[2];
                     if (KIND == 0) {
                         b[0] = half == 0 ? words[0] : theirs[8];
@@ -134,12 +125,9 @@ __device__ void units_matmul(const unsigned char* w, const float* scales, const 
                         // In the high halves of the bytes, which makes the sums 16 times theirs.
                         b[0] = (words[half] << 4) & int(0xf0f0f0f0u);
                         b[1] = words[half] & int(0xf0f0f0f0u);
-                    } else if (KIND == 2) {
+                    } else {
                         b[0] = words[half] & 0x0f0f0f0f;
                         b[1] = (words[half] >> 4) & 0x0f0f0f0f;
-                    } else {
-                        b[0] = (words[0] >> (4 * half)) & 0x0f0f0f0f;
-                        b[1] = (words[1] >> (4 * half)) & 0x0f0f0f0f;
                     }
                     float4 both = b_scales[g * (UNIT_COLS / 2) + j * 4 + s];
 #pragma unroll
@@ -172,6 +160,109 @@ __device__ void units_matmul(const unsigned char* w, const float* scales, const 
             }
 }
 
+// units_matmul for Q4_K, whose activations share a scale for each UNIT_GROUPS
+// groups, half a block, and have a 16-bit sum for each group. In step 2, each
+// thread adds those groups' sums times their codes, as whole numbers, and then
+// the half's contribution to each of its outputs. The weights must start at a
+// multiple of 16, as the activations must.
+__device__ void units_matmul_q4_k(const unsigned char* w, const float* scales, const short* sums, const signed char* qs,
+                                  float* dst, const float* bias, unsigned int bytes, unsigned int offset,
+                                  unsigned int n, unsigned int k, unsigned int count) {
+    // Each row of words is padded by 4, so that a warp's reads avoid bank conflicts.
+    constexpr unsigned int ACROSS = UNIT_COLS / 8, A_STRIDE = UNIT_GROUPS * 8 + 4, B_STRIDE = UNIT_GROUPS * 4 + 4;
+    __shared__ int4 as[UNIT_ROWS * A_STRIDE / 4], bs[UNIT_COLS * B_STRIDE / 4];
+    __shared__ float a_scales[UNIT_ROWS];
+    // The sums of a row's groups, two to an int.
+    __shared__ int a_sums[UNIT_GROUPS / 2 * UNIT_ROWS];
+    // For columns 2i and 2i + 1: each one's block's scale and minimum, and the
+    // codes of the groups' scales and minimums.
+    __shared__ float4 b_scales[UNIT_COLS / 2];
+    __shared__ int4 b_codes[UNIT_COLS / 2];
+    unsigned int t = threadIdx.x, threads = blockDim.x, r = t % 32 / 4, s = t % 4, row = t / 32 * 32 + r;
+    unsigned int m = count / n, groups = k / 32, stride = row_bytes(Q4_K, bytes, k);
+    unsigned int row0 = blockIdx.x * UNIT_ROWS, col0 = blockIdx.y * UNIT_COLS;
+    unsigned int rows = min(UNIT_ROWS, m - row0), cols = min(UNIT_COLS, n - col0);
+    float total[UNIT_TILES][ACROSS][4];
+#pragma unroll
+    for (unsigned int i = 0; i < UNIT_TILES * ACROSS * 4; i++) total[i / (ACROSS * 4)][i / 4 % ACROSS][i % 4] = 0.0f;
+    for (unsigned int first = 0; first < groups; first += UNIT_GROUPS) {
+        for (unsigned int e = t; e < rows * UNIT_GROUPS * 2; e += threads) {
+            unsigned int at = e / (UNIT_GROUPS * 2), line = e % (UNIT_GROUPS * 2);
+            as[at * (A_STRIDE / 4) + line] = ((const int4*)(qs + (row0 + at) * k + first * 32))[line];
+        }
+        for (unsigned int e = t; e < rows * UNIT_GROUPS / 2; e += threads) {
+            unsigned int at = e / (UNIT_GROUPS / 2), pair = e % (UNIT_GROUPS / 2), from = (row0 + at) * groups + first;
+            a_sums[pair * UNIT_ROWS + at] = ((const int*)(sums + from))[pair];
+            if (pair == 0) a_scales[at] = scales[from / UNIT_GROUPS];
+        }
+        for (unsigned int e = t; e < cols * UNIT_GROUPS; e += threads) {
+            unsigned int at = e / UNIT_GROUPS, g = e % UNIT_GROUPS, half = first / UNIT_GROUPS % 2;
+            const unsigned char* p = w + offset + (col0 + at) * stride + first / Q4_K_GROUPS * bytes;
+            bs[at * (B_STRIDE / 4) + g] = ((const int4*)(p + 16 + half * 64))[g];
+            if (g < 2) {
+                ((float*)b_scales)[at * 2 + g] = block_half(p + 2 * g);
+                ((int*)b_codes)[at * 2 + g] = q4_k_codes(p, half, g);
+            }
+        }
+        __syncthreads();
+        int a[UNIT_GROUPS][UNIT_TILES][4], a_sum[UNIT_GROUPS / 2][UNIT_TILES][2];
+        float sx[UNIT_TILES][2];
+#pragma unroll
+        for (unsigned int i = 0; i < UNIT_GROUPS * UNIT_TILES; i++) {
+            unsigned int g = i / UNIT_TILES, tile = i % UNIT_TILES, at = row + tile * 16;
+            const int* mine = (const int*)as + at * A_STRIDE + g * 8 + s;
+#pragma unroll
+            for (unsigned int part = 0; part < 4; part++) a[g][tile][part] = mine[part % 2 * 8 * A_STRIDE + part / 2 * 4];
+#pragma unroll
+            for (unsigned int below = 0; below < 2; below++) {
+                if (g % 2 == 0) a_sum[g / 2][tile][below] = a_sums[g / 2 * UNIT_ROWS + at + below * 8];
+                if (g == 0) sx[tile][below] = a_scales[at + below * 8];
+            }
+        }
+#pragma unroll
+        for (unsigned int j = 0; j < ACROSS; j++) {
+            int4 codes = b_codes[j * 4 + s];
+            int whole[UNIT_TILES][4], low[UNIT_TILES][4];
+#pragma unroll
+            for (unsigned int i = 0; i < UNIT_TILES * 4; i++) {
+                unsigned int tile = i / 4, part = i % 4;
+                int minimums = part % 2 ? codes.w : codes.y;
+                whole[tile][part] = 0;
+                low[tile][part] = __dp2a_lo(a_sum[0][tile][part / 2], minimums, 0);
+                low[tile][part] = __dp2a_hi(a_sum[1][tile][part / 2], minimums, low[tile][part]);
+            }
+#pragma unroll
+            for (unsigned int g = 0; g < UNIT_GROUPS; g++) {
+                const int* theirs = (const int*)bs + (j * 8 + r) * B_STRIDE + g / 2 * 8 + s;
+                unsigned int shift = g % 2 * 4;
+                int b[2] = {(theirs[0] >> shift) & 0x0f0f0f0f, (theirs[4] >> shift) & 0x0f0f0f0f};
+                int code[2] = {(codes.x >> (8 * g)) & 0xff, (codes.z >> (8 * g)) & 0xff};
+#pragma unroll
+                for (unsigned int tile = 0; tile < UNIT_TILES; tile++) {
+                    int c[4];
+                    multiply_tile(c, a[g][tile], b);
+#pragma unroll
+                    for (unsigned int i = 0; i < 4; i++) whole[tile][i] += c[i] * code[i % 2];
+                }
+            }
+            float4 both = b_scales[j * 4 + s];
+#pragma unroll
+            for (unsigned int i = 0; i < UNIT_TILES * 4; i++) {
+                unsigned int tile = i / 4, part = i % 4;
+                float d = part % 2 ? both.z : both.x, dm = part % 2 ? both.w : both.y;
+                total[tile][j][part] += half_contribution(d, dm, sx[tile][part / 2], whole[tile][part], low[tile][part]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned int i = 0; i < UNIT_TILES * ACROSS * 4; i++) {
+        unsigned int tile = i / (ACROSS * 4), j = i / 4 % ACROSS, part = i % 4;
+        unsigned int at = row + tile * 16 + part / 2 * 8, col = j * 8 + 2 * s + part % 2;
+        if (at < rows && col < cols) dst[(row0 + at) * n + col0 + col] = with_bias(total[tile][j][part], bias, col0 + col);
+    }
+}
+
 #if !defined(UNITS_KIND) || UNITS_KIND == 0
 extern "C" __global__ void block_matmul_units_q8_0(const unsigned char* w, const float* scales, const float* sums,
                                                     const signed char* qs, float* dst, const float* bias,
@@ -200,10 +291,10 @@ extern "C" __global__ void block_matmul_units_q4_1(const unsigned char* w, const
 #endif
 
 #if !defined(UNITS_KIND) || UNITS_KIND == 3
-extern "C" __global__ void block_matmul_units_q4_k(const unsigned char* w, const float* scales, const float* sums,
+extern "C" __global__ void block_matmul_units_q4_k(const unsigned char* w, const float* scales, const short* sums,
                                                     const signed char* qs, float* dst, const float* bias,
                                                     unsigned int kind, unsigned int bytes, unsigned int offset,
                                                     unsigned int n, unsigned int k, unsigned int count) {
-    units_matmul<3>(w, scales, sums, qs, dst, bias, bytes, offset, n, k, count);
+    units_matmul_q4_k(w, scales, sums, qs, dst, bias, bytes, offset, n, k, count);
 }
 #endif

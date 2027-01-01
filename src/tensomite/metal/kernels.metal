@@ -971,6 +971,35 @@ kernel void quantize_rows_q8_f32(device const float* x [[buffer(0)]],
     }
 }
 
+// Quantises activations for Q4_K weights as the host's `quantize_halves` does:
+// each 128 values, half a block, share a scale, found as in quantize_rows_q8_f32
+// by a SIMD group whose threads have four values each, and each 32 values have
+// their sum, a whole number, in sums. Dispatched as 8 threads to 32 values.
+kernel void quantize_halves_q8_f32(device const float* x [[buffer(0)]],
+                                   device float* scales [[buffer(1)]],
+                                   device short* sums [[buffer(2)]],
+                                   device char* qs [[buffer(3)]],
+                                   constant View& vx [[buffer(4)]],
+                                   constant uint& blocks [[buffer(5)]],
+                                   uint i [[thread_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    if (i >= blocks * 8) return;
+    float v[4];
+    for (uint j = 0; j < 4; j++) v[j] = x[offset_of(vx, i * 4 + j)];
+    float amax = simd_max(max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3]))));
+    float d = amax / 127.0f;
+    float id = d == 0.0f ? 0.0f : 1.0f / d;
+    float total = 0.0f;
+    for (uint j = 0; j < 4; j++) {
+        char q = char(round(v[j] * id));
+        qs[i * 4 + j] = q;
+        total += float(q);
+    }
+    for (uint mask = 4; mask > 0; mask /= 2) total += simd_shuffle(total, ushort(lane ^ mask));
+    if (lane % 8 == 0) sums[i / 8] = short(total);
+    if (lane == 0) scales[i / 32] = float(half(d));
+}
+
 // Returns the contribution of one block of a weight row, at p, to an output:
 // its integer dot product with the block's quantised activations, qb, times
 // both scales, plus m · d·Σq for Q4_1, with the host's expressions, so that
@@ -993,18 +1022,34 @@ static float block_contribution(device const uchar* p, device const char* qb, fl
     return (block_half(p) * sx) * float(low + high) + block_half(p + 2) * mx;
 }
 
-// Returns block_contribution's value for group g of the Q4_K block at p.
-static float group_contribution(device const uchar* p, uint g, device const char* qb, float sx, float mx) {
-    device const uchar* packed = p + 16 + g / 2 * 32;
-    int total = 0;
-    for (uint j = 0; j < 32; j++) total += int(packed[j] >> g % 2 * 4 & 0x0f) * int(qb[j]);
-    Scales by = group_scales(p, g);
-    return (by.scale * sx) * float(total) + by.minimum * mx;
+// Returns an output of a product by Q4_K weights: of the weight row at p, of
+// `blocks` groups of 32 values, with a row's quantised activations, its halves'
+// contributions added in order.
+static float q4_k_output(device const uchar* p, device const float* scales, device const short* sums,
+                         device const char* qs, uint bytes, uint blocks) {
+    float sum = 0.0f;
+    for (uint first = 0; first < blocks; first += HALF_GROUPS) {
+        device const uchar* block = p + first / 8 * bytes;
+        uint half_at = first / HALF_GROUPS % 2;
+        float4 s = group_codes(block, half_at, 0), t = group_codes(block, half_at, 1);
+        float whole = 0.0f, low = 0.0f;
+        for (uint g = 0; g < HALF_GROUPS; g++) {
+            device const uchar* packed = block + 16 + half_at * 64 + g / 2 * 32;
+            int total = 0;
+            for (uint j = 0; j < 32; j++) total += int(packed[j] >> g % 2 * 4 & 0x0f) * int(qs[(first + g) * 32 + j]);
+            whole += s[g] * float(total);
+            low += t[g] * float(sums[first + g]);
+        }
+        sum += half_contribution(block_half(block), block_half(block + 2), scales[first / HALF_GROUPS], whole, low);
+    }
+    return sum;
 }
 
 // x · wᵀ for a block-format weight: one thread per output, adding its blocks'
 // contributions in order. For products with outputs enough to fill the GPU.
-// dims is (n, k, biased).
+// dims is (n, k, biased). Weights in Q4_K take the activations of
+// quantize_halves_q8_f32, whose sums are 16-bit whole numbers, as in every
+// kernel for them, and others those of quantize_rows_q8_f32.
 kernel void block_matmul_f32(device const uchar* w [[buffer(0)]],
                              device const float* scales [[buffer(1)]],
                              device const float* sums [[buffer(2)]],
@@ -1019,12 +1064,14 @@ kernel void block_matmul_f32(device const uchar* w [[buffer(0)]],
     uint n = dims.x, k = dims.y, blocks = k / 32;
     uint row = i / n, col = i % n;
     device const uchar* weights = w + b.offset + col * row_bytes(b, k);
+    device const char* y = qs + row * k;
     float sum = 0.0f;
-    for (uint block = 0; block < blocks; block++) {
-        device const char* qb = qs + row * k + block * 32;
-        float sx = scales[row * blocks + block], mx = sums[row * blocks + block];
-        sum += b.kind == Q4_K ? group_contribution(weights + block / 8 * b.bytes, block % 8, qb, sx, mx)
-                              : block_contribution(weights + block * b.bytes, qb, sx, mx, b.kind);
+    if (b.kind == Q4_K) {
+        sum = q4_k_output(weights, scales + row * (blocks / HALF_GROUPS), (device const short*)sums + row * blocks, y, b.bytes, blocks);
+    } else {
+        for (uint block = 0; block < blocks; block++)
+            sum += block_contribution(weights + block * b.bytes, y + block * 32, scales[row * blocks + block],
+                                      sums[row * blocks + block], b.kind);
     }
     dst[i] = with_bias(sum, bias, col, dims.z);
 }
@@ -1048,19 +1095,24 @@ kernel void block_matmul_f32(device const uchar* w [[buffer(0)]],
 // A block's dot product is summed in floats: every product and partial sum is
 // an integer below 2^24, so each is exact in any order. Contributions are
 // added in block order from zero with block_contribution's expressions, so the
-// bits are those of block_matmul_f32. The weights must
-// start at an even byte offset.
-kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
-                                   device const float* scales [[buffer(1)]],
-                                   device const float* sums [[buffer(2)]],
-                                   device const char* qs [[buffer(3)]],
-                                   device float* dst [[buffer(4)]],
-                                   device const float* bias [[buffer(5)]],
-                                   constant Blocks& b [[buffer(6)]],
-                                   constant uint3& dims [[buffer(7)]],
-                                   constant uint& count [[buffer(8)]],
-                                   uint2 group [[threadgroup_position_in_grid]],
-                                   uint2 tid [[thread_position_in_threadgroup]]) {
+// bits are those of block_matmul_f32. The weights must start at an even byte
+// offset.
+//
+// With GROUPED, for Q4_K, its groups count as blocks, two of which share each
+// word. The four of a stage are half a block: each thread adds their sums times
+// their codes, whole numbers, and then the half's contribution.
+template <bool GROUPED>
+kernel void block_matmul_tiled(device const uchar* w [[buffer(0)]],
+                               device const float* scales [[buffer(1)]],
+                               device const float* sums [[buffer(2)]],
+                               device const char* qs [[buffer(3)]],
+                               device float* dst [[buffer(4)]],
+                               device const float* bias [[buffer(5)]],
+                               constant Blocks& b [[buffer(6)]],
+                               constant uint3& dims [[buffer(7)]],
+                               constant uint& count [[buffer(8)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint2 tid [[thread_position_in_threadgroup]]) {
     constexpr uint TX = TILE_COLS / TILE_SIDE, TY = TILE_ROWS / TILE_SIDE, THREADS = TX * TY;
     // Word by word, each word's row padded by one, so that the reads of the
     // inner loop avoid bank conflicts.
@@ -1070,13 +1122,14 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
     threadgroup float a_sums[TILE_BLOCKS * (TILE_ROWS + 1)];
     threadgroup float b_scales[TILE_BLOCKS * (TILE_COLS + 1)];
     threadgroup float b_minimums[TILE_BLOCKS * (TILE_COLS + 1)];
+    // The codes of a stage's groups, those of the scales and then the minimums.
+    threadgroup float4 b_codes[GROUPED ? 2 * TILE_COLS : 1];
     uint n = dims.x, k = dims.y, m = count / n, blocks = k / 32;
     uint row0 = group.y * TILE_ROWS, col0 = group.x * TILE_COLS;
     uint rows = min(TILE_ROWS, m - row0), cols = min(TILE_COLS, n - col0);
     uint t = tid.y * TX + tid.x;
     // A stored block's words of quantised values, and the bytes before them. A
     // pair of Q4_K's groups shares eight words, four for each.
-    bool paired = b.kind == Q4_K;
     uint words = b.kind == 0 ? 8 : 4, head = b.kind == 2 ? 4 : 2, stride = row_bytes(b, k);
     float total[TILE_SIDE][TILE_SIDE];
     for (uint i = 0; i < TILE_SIDE; i++)
@@ -1089,7 +1142,10 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
         }
         for (uint e = t; e < rows * TILE_BLOCKS; e += THREADS) {
             uint r = e / TILE_BLOCKS, c = e % TILE_BLOCKS, at = (row0 + r) * blocks + first + c;
-            if (c < run) {
+            if (GROUPED) {
+                a_sums[c * (TILE_ROWS + 1) + r] = float(((device const short*)sums)[at]);
+                if (c == 0) a_scales[r] = scales[at / HALF_GROUPS];
+            } else if (c < run) {
                 a_scales[c * (TILE_ROWS + 1) + r] = scales[at];
                 a_sums[c * (TILE_ROWS + 1) + r] = sums[at];
             }
@@ -1097,20 +1153,20 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
         for (uint e = t; e < cols * TILE_BLOCKS * words; e += THREADS) {
             uint col = e / (TILE_BLOCKS * words), c = e / words % TILE_BLOCKS, s = e % words;
             device const uchar* row = w + b.offset + (col0 + col) * stride;
-            if (paired) {
+            if (GROUPED) {
                 s = e % 8;
                 c = c / 2 * 2;
             }
             if (c >= run) continue;
             uint block = first + c;
             device const ushort* h = (device const ushort*)(
-                paired ? row + block / 8 * b.bytes + 16 + block % 8 * 16 + 4 * s : row + block * b.bytes + head + 4 * s);
+                GROUPED ? row + block / 8 * b.bytes + 16 + block % 8 * 16 + 4 * s : row + block * b.bytes + head + 4 * s);
             uint word = uint(h[0]) | uint(h[1]) << 16, to = (c * 8 + s) * (TILE_COLS + 1) + col;
             if (b.kind == 0) {
                 bs[to] = word;
             } else {
                 bs[to] = word & 0x0f0f0f0fu;
-                bs[to + (paired ? 8 : 4) * (TILE_COLS + 1)] = (word >> 4) & 0x0f0f0f0fu;
+                bs[to + (GROUPED ? 8 : 4) * (TILE_COLS + 1)] = (word >> 4) & 0x0f0f0f0fu;
             }
         }
         for (uint e = t; e < cols * TILE_BLOCKS; e += THREADS) {
@@ -1118,18 +1174,21 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
             if (c >= run) continue;
             uint block = first + c;
             device const uchar* row = w + b.offset + (col0 + col) * stride;
-            Scales by;
-            if (paired) {
-                by = group_scales(row + block / 8 * b.bytes, block % 8);
-            } else {
-                device const uchar* p = row + block * b.bytes;
-                by.scale = block_half(p);
-                by.minimum = b.kind == 2 ? block_half(p + 2) : 0.0f;
+            if (GROUPED) {
+                device const uchar* p = row + first / 8 * b.bytes;
+                if (c < 2) b_codes[c * TILE_COLS + col] = group_codes(p, first / HALF_GROUPS % 2, c);
+                if (c == 2) b_scales[col] = block_half(p);
+                if (c == 3) b_minimums[col] = block_half(p + 2);
+                continue;
             }
-            b_scales[c * (TILE_COLS + 1) + col] = by.scale;
-            b_minimums[c * (TILE_COLS + 1) + col] = by.minimum;
+            device const uchar* p = row + block * b.bytes;
+            b_scales[c * (TILE_COLS + 1) + col] = block_half(p);
+            b_minimums[c * (TILE_COLS + 1) + col] = b.kind == 2 ? block_half(p + 2) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        float whole[TILE_SIDE][TILE_SIDE], low_sum[TILE_SIDE][TILE_SIDE];
+        for (uint i = 0; GROUPED && i < TILE_SIDE; i++)
+            for (uint j = 0; j < TILE_SIDE; j++) whole[i][j] = low_sum[i][j] = 0.0f;
         for (uint c = 0; c < run; c++) {
             float sum[TILE_SIDE][TILE_SIDE], x_sum[TILE_SIDE];
             for (uint i = 0; i < TILE_SIDE; i++) {
@@ -1146,6 +1205,16 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
                     y[j] = float4(as_type<char4>(bs[(c * 8 + s) * (TILE_COLS + 1) + tid.x + j * TX]));
                 for (uint i = 0; i < TILE_SIDE; i++)
                     for (uint j = 0; j < TILE_SIDE; j++) sum[i][j] += dot(x[i], y[j]);
+            }
+            if (GROUPED) {
+                for (uint j = 0; j < TILE_SIDE; j++) {
+                    float code = b_codes[tid.x + j * TX][c], minimum = b_codes[TILE_COLS + tid.x + j * TX][c];
+                    for (uint i = 0; i < TILE_SIDE; i++) {
+                        whole[i][j] += code * sum[i][j];
+                        low_sum[i][j] += minimum * a_sums[c * (TILE_ROWS + 1) + tid.y + i * TY];
+                    }
+                }
+                continue;
             }
             float d[TILE_SIDE], low[TILE_SIDE];
             for (uint j = 0; j < TILE_SIDE; j++) {
@@ -1164,6 +1233,11 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
                 }
             }
         }
+        for (uint i = 0; GROUPED && i < TILE_SIDE; i++)
+            for (uint j = 0; j < TILE_SIDE; j++) {
+                uint col = tid.x + j * TX;
+                total[i][j] += half_contribution(b_scales[col], b_minimums[col], a_scales[tid.y + i * TY], whole[i][j], low_sum[i][j]);
+            }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint i = 0; i < TILE_SIDE; i++) {
@@ -1174,6 +1248,9 @@ kernel void block_matmul_tiled_f32(device const uchar* w [[buffer(0)]],
         }
     }
 }
+
+INSTANCE(block_matmul_tiled_f32, block_matmul_tiled<false>)
+INSTANCE(block_matmul_tiled_q4_k, block_matmul_tiled<true>)
 
 // The most outputs a SIMD group of block_matmul_unordered_f32 computes.
 #define LANE_OUTPUTS 8
@@ -1266,20 +1343,22 @@ kernel void block_matmul_lanes_f32(device const uchar* w [[buffer(0)]],
 
 // block_matmul_lanes_f32 for Q4_K, whose pairs of groups share 32 bytes, one
 // group's values in the low halves and the next one's in the high. Lane l takes
-// the half-pairs l, l + 32 and so on, 16 bytes each:
+// the half-pairs l, l + 32 and so on, 16 bytes each, four of which make half a
+// block:
 //
 // 1. It reads them as 16-bit words and masks each word's four values in place,
 //    multiplies them by their activations, and sums by place in the word. A
 //    sum is a multiple of its place's power of two, below 2^24 times it, so it
-//    is exact in F32, and so is taking the power out.
-// 2. Neighbouring lanes hold a pair's two halves: they swap sums, so that the
-//    even lane has the even group's whole sum and the odd lane the odd one's.
-// 3. The groups' contributions are added in order.
+//    is exact in F32, and so is taking the power out. It adds the two groups'
+//    sums times their codes, and multiplies the minimum's code of one of the
+//    half's groups by the sum of its activations.
+// 2. The four lanes of a half add their whole numbers together by shuffles.
+// 3. The halves' contributions are added in order.
 //
 // The weights must start at a multiple of 4 bytes.
 kernel void block_matmul_lanes_q4_k(device const uchar* w [[buffer(0)]],
                                     device const float* scales [[buffer(1)]],
-                                    device const float* sums [[buffer(2)]],
+                                    device const short* sums [[buffer(2)]],
                                     device const char* qs [[buffer(3)]],
                                     device float* dst [[buffer(4)]],
                                     device const float* bias [[buffer(5)]],
@@ -1293,16 +1372,16 @@ kernel void block_matmul_lanes_q4_k(device const uchar* w [[buffer(0)]],
     uint output = group * groups + simd;
     uint i = output < count ? output : count - 1;
     uint n = dims.x, k = dims.y, blocks = k / 32;
-    uint row = i / n, col = i % n, part = lane % 2;
+    uint row = i / n, col = i % n, place = lane % HALF_GROUPS;
     device const uchar* weights = w + b.offset + col * row_bytes(b, k);
     float sum = 0.0f;
     for (uint start = 0; start < blocks; start += 32) {
         uint block = start + lane;
         device const uchar* p = weights + block / 8 * b.bytes;
-        float even = 0.0f, odd = 0.0f;
+        float whole = 0.0f, low = 0.0f;
         if (block < blocks) {
             device const ushort* words = (device const ushort*)(p + 16 + block % 8 * 16);
-            device const char* qb = qs + row * k + block / 2 * 64 + part * 16;
+            device const char* qb = qs + row * k + block / 2 * 64 + lane % 2 * 16;
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             for (uint j = 0; j < 8; j++) {
                 uint word = words[j];
@@ -1311,18 +1390,20 @@ kernel void block_matmul_lanes_q4_k(device const uchar* w [[buffer(0)]],
                 s2 += float(word & 0x0f00u) * float(qb[2 * j + 1]);
                 s3 += float(word & 0xf000u) * float(qb[2 * j + 33]);
             }
-            even = s0 + s2 / 256.0f;
-            odd = s1 / 16.0f + s3 / 4096.0f;
+            uint half_at = block / HALF_GROUPS % 2;
+            float4 codes = group_codes(p, half_at, 0);
+            whole = codes[place / 2 * 2] * (s0 + s2 / 256.0f) + codes[place / 2 * 2 + 1] * (s1 / 16.0f + s3 / 4096.0f);
+            low = group_codes(p, half_at, 1)[place] * float(sums[row * blocks + block]);
         }
-        float other = simd_shuffle(part == 0 ? odd : even, ushort(lane ^ 1));
+        for (uint mask = HALF_GROUPS / 2; mask > 0; mask /= 2) {
+            whole += simd_shuffle(whole, ushort(lane ^ mask));
+            low += simd_shuffle(low, ushort(lane ^ mask));
+        }
         float mine = 0.0f;
-        if (block < blocks) {
-            uint at = row * blocks + block;
-            Scales by = group_scales(p, block % 8);
-            mine = (by.scale * scales[at]) * ((part == 0 ? even : odd) + other) + by.minimum * sums[at];
-        }
+        if (block < blocks && place == 0)
+            mine = half_contribution(block_half(p), block_half(p + 2), scales[(row * blocks + block) / HALF_GROUPS], whole, low);
         uint run = min(blocks - start, 32u);
-        for (uint j = 0; j < 32; j++) {
+        for (uint j = 0; j < 32; j += HALF_GROUPS) {
             float value = simd_shuffle(mine, ushort(j));
             if (j < run) sum += value;
         }

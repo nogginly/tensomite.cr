@@ -271,6 +271,14 @@ describe "Tensor#linear with block-format weights" do
       row.linear(weight).to_a(Float32).should eq Tensor.from(row.to_a(Float32), [1, 96], gpu).linear(weight).to_a(Float32)
     end
 
+    it "reads rows of x through such views on #{gpu.class} for Q4_K" do
+      weight = Tensor.from_blocks(random_q4_k(5, 9), [5, 256], DType::Q4_K, gpu)
+      columns = Tensor.from(random_values(3 * 257, 6), [257, 3], gpu).slice(0, 1, 257).transpose
+      columns.linear(weight).to_a(Float32).should eq Tensor.from(columns.to_a(Float32), [3, 256], gpu).linear(weight).to_a(Float32)
+      row = Tensor.from(random_values(257, 6), [1, 257], gpu).realize.slice(1, 1, 257)
+      row.linear(weight).to_a(Float32).should eq Tensor.from(row.to_a(Float32), [1, 256], gpu).linear(weight).to_a(Float32)
+    end
+
     it "gives no outputs on #{gpu.class} for no rows of activations" do
       weight = Tensor.from(w, [n, k], gpu).quantize(DType::Q8_0)
       Tensor.from([] of Float32, [0, k], gpu).linear(weight).to_a(Float32).should be_empty

@@ -938,10 +938,10 @@ module Tensomite
 
     # Queues the kernels of an op that reads a block-format tensor and returns
     # true, or returns false for one with none: `BlockMatMul`, as a pass that
-    # quantises each block of the activations into scratch memory and then, as
-    # `#block_mode` says, on tiles, on tiles on the tensor cores, one warp per
-    # output, `BLOCK_WARPS` to a block, or one thread per output; and
-    # `Gather`, one thread per output element.
+    # quantises each block of the activations, or for `Q4_K` each half block,
+    # into scratch memory and then, as `#block_mode` says, on tiles, on tiles on
+    # the tensor cores, one warp per output, `BLOCK_WARPS` to a block, or one
+    # thread per output; and `Gather`, one thread per output element.
     private def launch_blocks(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
       return false unless node.dtype.f32? && node.srcs.all? { |src| src.ndim <= MAX_DIMS }
       case node.op
@@ -951,11 +951,12 @@ module Tensomite
         n, k = w.shape
         blocks = x.size // DType.block_size
         # The scratch memory holds each block's scale, then its d·Σq, then, from a
-        # multiple of 16 bytes, the quantised activations.
+        # multiple of 16 bytes, the quantised activations. For `Q4_K`, the scales
+        # are of half blocks, and the sums whole numbers of 16 bits.
         head = (blocks * 8 + 15) // 16 * 16
         scales = scratch(head + x.size)
         sums, qs = scales + blocks * 4, scales + head
-        run(kernels["quantize_rows_q8_f32"], blocks * 8, pointer(x), scales, sums, qs, view_args(x.view), blocks.to_u32)
+        run(kernels[w.dtype.q4_k? ? "quantize_halves_q8_f32" : "quantize_rows_q8_f32"], blocks * 8, pointer(x), scales, sums, qs, view_args(x.view), blocks.to_u32)
         kind, bytes, offset = block_args(w)
         args = {pointer(w), scales, sums, qs, output.pointer, bias_pointer(node), kind, bytes, offset, n.to_u32, k.to_u32, node.size.to_u32}
         if block_mode.tiles?(node.size // n, node.size, BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS) && offset.even?
@@ -991,7 +992,7 @@ module Tensomite
       else
         grid = {(n + BLOCK_TILE - 1) // BLOCK_TILE, (rows + BLOCK_TILE - 1) // BLOCK_TILE, 1}
         side = BLOCK_TILE // TILE_PATCH
-        context.launch(kernels["block_matmul_tiled_f32"], grid, {side, side}, *args)
+        context.launch(kernels[w.dtype.q4_k? ? "block_matmul_tiled_q4_k" : "block_matmul_tiled_f32"], grid, {side, side}, *args)
       end
     end
 

@@ -948,7 +948,7 @@ llama.cpp runs `Q4_K` natively. On the M5 Pro, tensomite's matrix products take 
 
 Each device reads it natively:
 
-1. **The host** is the oracle. A `Q4_K` block is computed as eight of `Q4_1`'s, over the same quantised activations, one scale to 32 values, so that GPUs keep the pass that makes them. ggml's CPU code shares one scale among 256 there, which is coarser. A product of 6,656 rows of 19,968 values takes 23.1 ms on one thread of a Xeon against `Q4_1`'s 29.3, and about 8 against 9 on four.
+1. **The host** is the oracle. A `Q4_K` block is computed as eight of `Q4_1`'s, over the same quantised activations, one scale to 32 values, so that GPUs keep the pass that makes them (Decision FG has since made it 128). ggml's CPU code shares one scale among 256 there, which is coarser. A product of 6,656 rows of 19,968 values takes 23.1 ms on one thread of a Xeon against `Q4_1`'s 29.3, and about 8 against 9 on four.
 2. **Metal,** on every path: threads, lanes, tiles and the matrix units. The format stores two groups to 32 bytes, one in the low half of each byte and one in the high, so tiles and matrix units stage such pairs, and llama.cpp's kernels read them together too. The lanes kernel is `Q4_K`'s own, so that the other formats' keeps its code, and how it splits a pair decides its speed. These are milliseconds a token for all of Muse Glimmer's products on the M5 Pro, timed kernel by kernel:
 
    Kernel                                                  |ms
@@ -1057,3 +1057,39 @@ Product                         |32          |64          |128         |512
 The old tiles take much the same time for any rows up to 64, and need a second row of tiles after that. So `Auto` uses the tensor cores from 65 rows: at 64 the smaller products lose on them, and at 128 a Ministral 3 layer's take 1.63 ms against 1.98. Rows between are not measured. Small products gain less at 512 as well, 1.3 to 1.8 times.
 
 The kernels are a file of their own, `cuda/matrix_units.cu`, compiled for one format on its first such product: with the others, all four would add 1.9 s to the start of every program on a Xeon, where one takes 0.3.
+
+<a id="decision-fg"></a>
+## FG: `Q4_K` sums whole numbers over half a block
+
+Activations that `Q4_K` weights multiply share a scale among 128 values, not 32, and a product scales half a block at a time, not each group of 32 (decided). Scaling is what limits prompts on the tensor cores (Decision FF). With one activation scale to the four groups of a half, their dot products times their 6-bit codes add up as whole numbers, and floats come in once for the four:
+
+`sx · (d · Σ s·Σq·y - dm · Σ t·Σy)`
+
+This changes the last bits of `Q4_K` products on every device, and no other format's.
+
+A probe timed it on the GB10 for 512 rows, in milliseconds, the median of 15:
+
+Sums kept whole over                              |`[39936,6656]`|`[6656,19968]`
+--------------------------------------------------|--------------|--------------
+32 values, each scaled as in Decision FF          |5.59          |2.94          
+The same, in fused multiply-adds                  |5.21          |2.91          
+256 values                                        |4.52          |3.14          
+256 values, in fused multiply-adds                |4.49          |3.09          
+128 values (kept)                                 |4.25          |2.30          
+128 values, in fused multiply-adds                |5.37          |3.63          
+128 values, never scaled, so the sums mean nothing|3.36          |2.35          
+
+- **128 values, not 256,** is faster, and both sums stay below 2²⁴, which `F32` holds exactly: 4 groups of 32 products of at most 15 · 127, times codes of at most 63, are 15.4 million.
+- **Fused multiply-adds** also change the bits, for every format, and gain 7% at most.
+
+Coarser activations cost some accuracy. `Q4_K` cannot be made here, so the cost against an unquantised model was measured on Qwen3-0.6B in two other formats, over 16 windows of 128 tokens of Tiny Shakespeare. KL divergence from the `F32` model, nats a token:
+
+One scale to   |`Q8_0`|`Q4_1`
+---------------|------|------
+32 activations |0.0059|0.2825
+128 activations|0.0105|0.2836
+256 activations|0.0146|0.2902
+
+On Muse Glimmer itself, over 32 windows of 512 tokens, one scale to 256, as ggml's CPU code has, raises the cross-entropy from 2.7344 to 2.7398 nats a token, with a standard error of 0.0012. One to 128 is finer.
+
+On the host the product takes as long as before. Its loop over a half's groups is unrolled by a macro: as a loop, LLVM no longer turned the dot products into multiply-adds of pairs, and it took two to three times as long.

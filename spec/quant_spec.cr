@@ -74,14 +74,15 @@ describe Quant do
     Quant.matmul(DType::Q4_K, Slice.new(x.to_unsafe, k), weights, 1, n, k, got)
     values = Slice(Float32).new(n * k)
     Quant.dequantize(DType::Q4_K, weights, values)
-    kept = Tensor.from(x, [1, k]).quantize(DType::Q8_0).dequantize.to_a(Float32)
+    # The activations as they are quantised: each 128 share a scale, kept in `F16`.
+    kept = x.each_slice(128).flat_map do |half|
+      d = half.max_of(&.abs) / 127
+      half.map { |value| (value / d).round(:ties_away) * F16.new(d).to_f32 }
+    end.to_a
     n.times do |col|
       row = values[col * k, k]
       total = (0...k).sum { |j| kept[j].to_f64 * row[j] }
-      # A group's minimum is at most 63 of its block's steps of 0.001, and the
-      # activations' sum it multiplies is rounded to `F16`.
-      bound = (0...k // 32).sum { |group| 63 * 1e-3 * kept[group * 32, 32].sum.abs / 1024 }
-      got[col].should be_close(total, bound + 1e-4)
+      got[col].should be_close(total, 1e-4)
     end
   end
 
