@@ -1,14 +1,14 @@
 # Measures what coarser activations cost a quantised model's predictions: one
-# scale to 256 activations, as ggml's CPU code has for Q4_K, against the
-# library's one to 32:
+# scale to 128 activations or to 256, as ggml's CPU code has for Q4_K, against
+# the library's one to 32:
 #
 #     scripts/fetch_shakespeare.sh
 #     crystal run --release -Dcuda bench/coarse_activations.cr -- --model MODEL.gguf
 #     crystal run --release bench/coarse_activations.cr -- --model models/qwen3 --quantize Q4_0 --float
 #
-# The text is cut into windows, each run from position 0 both ways. The products
+# The text is cut into windows, each run from position 0 each way. The products
 # are the library's: only the pass that quantises their activations changes, to
-# give eight neighbouring groups of 32 the same scale.
+# give four or eight neighbouring groups of 32 the same scale.
 #
 # - "nats/token" is the cross-entropy of the text's own next tokens, and
 #   "top token right" how often the likeliest token is the text's.
@@ -30,18 +30,18 @@ require "./profile_load"
 include Tensomite
 
 module Coarse
-  # Whether activations have one scale to 256 values.
-  class_property? on = false
+  # How many activations share a scale: 32, 128 or 256.
+  class_property values = 32
 
   KERNEL = <<-CUDA
 
-    // As quantize_rows_q8_f32, with one scale to each 256 values.
-    extern "C" __global__ void quantize_rows_coarse(const float* x, float* scales, float* sums, signed char* qs,
+    // As quantize_rows_q8_f32, with one scale to each SHARED values.
+    extern "C" __global__ void quantize_rows_SHARED(const float* x, float* scales, float* sums, signed char* qs,
                                                     View vx, unsigned int blocks) {
-        unsigned int t = thread_index(), i = t / 8, first = i / 8 * 256;
+        unsigned int t = thread_index(), i = t / 8, first = t * 4 / SHARED * SHARED;
         if (i >= blocks) return;
         float amax = 0.0f;
-        for (unsigned int j = 0; j < 256; j++) amax = fmaxf(amax, fabsf(x[offset_of(vx, first + j)]));
+        for (unsigned int j = 0; j < SHARED; j++) amax = fmaxf(amax, fabsf(x[offset_of(vx, first + j)]));
         float d = amax / 127.0f, id = d == 0.0f ? 0.0f : 1.0f / d;
         for (unsigned int j = t * 4; j < t * 4 + 4; j++) qs[j] = (signed char)int(roundf(x[offset_of(vx, j)] * id));
         if (t % 8 != 0) return;
@@ -56,11 +56,12 @@ end
 module Tensomite
   module Quant
     private def fast_quantize(x : Float32*, scales : Slice(Float32), sums : Slice(Float32), totals : Slice(Int32), qs : Slice(Int8), with_sums : Bool) : Nil
-      return previous_def unless Coarse.on?
+      shared = Coarse.values
+      return previous_def if shared == 32
       raise "#{qs.size} activations are no multiple of 256" unless qs.size % 256 == 0
       values = Slice.new(x, qs.size)
       scales.size.times do |block|
-        d = values[block // 8 * 256, 256].max_of(&.abs) / 127.0_f32
+        d = values[block * 32 // shared * shared, shared].max_of(&.abs) / 127.0_f32
         id = d == 0 ? 0.0_f32 : 1.0_f32 / d
         (block * 32...block * 32 + 32).each { |j| qs[j] = (values[j] * id).round(:ties_away).to_i8! }
         totals[block] = qs[block * 32, 32].sum(0, &.to_i32)
@@ -73,12 +74,12 @@ module Tensomite
   {% if flag?(:cuda) %}
     class CUDA
       def self.compile(source : String, arch : Int32, name : String = "kernels.cu") : String
-        previous_def(name == "kernels.cu" ? source + Coarse::KERNEL : source, arch, name)
+        previous_def(name == "kernels.cu" ? source + {128, 256}.join { |values| Coarse::KERNEL.gsub("SHARED", values) } : source, arch, name)
       end
 
       class Kernels
         def [](name : String) : Void*
-          previous_def(Coarse.on? && name == "quantize_rows_q8_f32" ? "quantize_rows_coarse" : name)
+          previous_def(Coarse.values != 32 && name == "quantize_rows_q8_f32" ? "quantize_rows_#{Coarse.values}" : name)
         end
       end
     end
@@ -97,8 +98,8 @@ class Scores
     divergences << (reference.exp * (reference - log_q)).sum(-1).mean.to_a(Float32)[0].to_f
   end
 
-  def row(name : String) : String
-    "#{name}|%.4f|%.2f%%|%.5f" % {mean(losses), mean(right) * 100, mean(divergences)}
+  def row : String
+    "%.4f|%.2f%%|%.5f" % {mean(losses), mean(right) * 100, mean(divergences)}
   end
 
   # Returns the mean of *other*'s losses less these, and its standard error
@@ -115,28 +116,27 @@ class Scores
 end
 
 def compare(model : M, float : M?, tokens : Array(Int32), start : Int32?, context : Int32, windows : Int32, device : Device) : Nil forall M
-  fine, coarse = Scores.new, Scores.new
+  scores = {32 => Scores.new, 128 => Scores.new, 256 => Scores.new}
   windows.times do |window|
     text = tokens[window * context, context]
     inputs = Tensor.from((start ? [start] + text : text)[0...-1], [1, start ? context : context - 1], device)
     targets = Tensor.from(start ? text : text[1..], [inputs.size], device)
-    ways = {false, true}.map do |coarse_way|
-      Coarse.on = coarse_way
+    ways = scores.keys.map do |values|
+      Coarse.values = values
       model.call(inputs).log_softmax.realize
     end
-    Coarse.on = false
+    Coarse.values = 32
     reference = float ? float.call(inputs).log_softmax.realize : ways[0]
-    fine.add(ways[0], targets, reference)
-    coarse.add(ways[1], targets, reference)
+    scores.values.zip(ways) { |score, log_q| score.add(log_q, targets, reference) }
     GC.collect
   end
   puts "#{windows} windows of #{context} tokens; KL from #{float ? "the unquantised model" : "one scale to 32"}"
   puts
-  puts "activations|nats/token|top token right|KL"
-  puts "-----------|----------|---------------|--"
-  puts fine.row("one scale to 32"), coarse.row("one scale to 256")
-  puts
-  puts "One scale to 256 scores worse by %.4f nats/token, with a standard error of %.4f." % fine.worse(coarse)
+  puts "one scale to|nats/token|top token right|KL|worse by, nats/token|standard error"
+  puts "------------|----------|---------------|--|--------------------|--------------"
+  scores.each do |values, score|
+    puts "#{values}|#{score.row}|#{scores[32].worse(score).join('|', &.format(decimal_places: 4))}"
+  end
 end
 
 model_path, text_path = nil.as(String?), "data/shakespeare/input.txt"
