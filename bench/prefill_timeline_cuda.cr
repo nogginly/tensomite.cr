@@ -4,97 +4,126 @@
 #
 #     crystal run --release -Dcuda bench/prefill_timeline_cuda.cr -- PATH --prefill 512
 #
-# It prefills three times over: as normal, then with an event before and after
-# each op but no waiting, then timing each op alone.
+# Prefills take turns in three modes, for what the events themselves change:
+# without any; with one at the start, and around the first op and the last; and
+# around every op. Then each op is timed alone.
 require "../src/tensomite"
 require "../src/tensomite/cuda"
 require "./profile_load"
 
 include Tensomite
 
+enum Events
+  None
+  Ends
+  Every
+end
+
 class Tensomite::CUDA
-  # An op as the GPU ran it: its label, the events around it, and the seconds
-  # since tracing began at which the host had queued it.
-  record Span, label : String, start : Void*, stop : Void*, queued : Float64
+  # An op as the GPU ran it: its label and the events around it.
+  record Span, label : String, start : Void*, stop : Void*
 
   getter spans = [] of Span
-  @tracing : Time::Instant? = nil
+  # The ops launched since tracing began, and the seconds until the last was queued.
+  getter traced = 0
+  getter queued = 0.0
+  @tracing : {Time::Instant, Events, Int32}? = nil
 
-  # Traces the ops that run in the block, and returns the event it begins with.
-  def trace(&) : Void*
-    origin = context.event
-    context.record(origin)
-    @tracing = Time.instant
+  # Traces the ops that run in the block, of which there are *count*, and returns
+  # the event it begins with, if any.
+  def trace(events : Events, count : Int32, &) : Void*?
+    spans.clear
+    @traced = 0
+    origin = context.event unless events.none?
+    origin.try { |event| context.record(event) }
+    @tracing = {Time.instant, events, count}
     yield
     @tracing = nil
     origin
   end
 
   private def launch_profiled(kernels : Kernels, node : Node, output : CUDABuffer) : Bool
-    return previous_def unless began = @tracing
-    start, stop = context.event, context.event
-    context.record(start)
+    return previous_def unless tracing = @tracing
+    began, events, count = tracing
+    marked = events.every? || (events.ends? && {0, count - 1}.includes?(@traced))
+    start = marked ? context.event : Pointer(Void).null
+    context.record(start) if marked
     launched = launch(kernels, node, output)
-    context.record(stop)
-    spans << Span.new(ProfileReport.label(node, true), start, stop, (Time.instant - began).total_seconds) if launched
+    if marked
+      stop = context.event
+      context.record(stop)
+      spans << Span.new(ProfileReport.label(node, true), start, stop)
+    end
+    @traced += 1
+    @queued = (Time.instant - began).total_seconds
     launched
   end
 end
 
+ROUNDS  =  7
 IDLE_US = 20
 
+# A prefill: its wall seconds, those until the host queued its last op, and the
+# ops with events as {label, start, stop}, in seconds since it began.
+record Run, wall : Float64, queued : Float64, ops : Array({String, Float64, Float64})
+
+def median(values : Array(Float64)) : Float64
+  values.sort[values.size // 2]
+end
+
 def profile(model : M, cuda : CUDA, prefill : Int32) : Nil forall M
-  runs = ProfileBench::PREFILLS
-  vocab = model.config.vocab
-  prompt = Array.new(prefill) { |i| (i * 37) % vocab }
+  prompt = Array.new(prefill) { |i| (i * 37) % model.config.vocab }
   ProfileBench.run(model, prefill) { }
-  wall = ProfileBench.run(model, prefill) { } / runs
-  walls = [] of Float64
-  tables = Array.new(runs) do
-    cuda.spans.clear
+  count = 0
+  prefilled = ->(events : Events) do
     began = Time.instant
-    origin = cuda.trace do
-      model.forward_last(prompt, model.new_cache(prefill))
-      cuda.sync
+    origin = cuda.trace(events, count) { model.forward_last(prompt, model.new_cache(prefill)) }
+    wall = (Time.instant - began).total_seconds
+    ops = [] of {String, Float64, Float64}
+    if origin
+      cuda.spans.each { |span| ops << {span.label, cuda.context.elapsed(origin, span.start), cuda.context.elapsed(origin, span.stop)} }
     end
-    walls << (Time.instant - began).total_seconds
-    cuda.spans.map { |span| {span.label, cuda.context.elapsed(origin, span.start), cuda.context.elapsed(origin, span.stop), span.queued} }
+    Run.new(wall, cuda.queued, ops)
   end
+  prefilled.call(Events::None)
+  count = cuda.traced
+  runs = Events.values.to_h { |events| {events, [] of Run} }
+  ROUNDS.times { Events.each { |events| runs[events] << prefilled.call(events) } }
+
   timed = CUDA::Profile.new(per_kernel: true, shapes: true)
   ProfileBench.run(model, prefill) { |measuring| cuda.profile = measuring ? timed : nil }
+  alone = timed.kernels.values.sum(&.[1]) / ProfileBench::PREFILLS
 
-  puts "Per prefill of #{prefill} tokens (#{cuda.name}), ms:"
+  puts "Per prefill of #{prefill} tokens (#{cuda.name}), #{count} ops, ms, the median of #{ROUNDS}; ops timed alone: %.1f" % (alone * 1e3)
   puts
-  puts "part|#{(1..runs).join('|') { |run| "run #{run}" }}"
-  puts "----|#{(1..runs).join('|') { "--" }}"
-  row = ->(name : String, values : Array(Float64)) { puts "#{name}|#{values.map { |value| "%.1f" % (value * 1e3) }.join('|')}" }
-  row.call("wall, traced", walls)
-  row.call("before the first op starts", tables.map(&.first[1]))
-  row.call("ops running", tables.map(&.sum { |span| span[2] - span[1] }))
-  row.call("idle between ops", tables.map { |table| table.each_cons_pair.sum { |a, b| b[1] - a[2] } })
-  row.call("from the last op's end", tables.map_with_index { |table, i| walls[i] - table.last[2] })
-  row.call("the host queues its last op at", tables.map(&.last[3]))
-  alone = timed.kernels.values.sum(&.[1]) / runs
-  puts
-  puts "wall, not traced: %.1f; ops timed alone: %.1f" % {wall * 1e3, alone * 1e3}
+  puts "events|wall|last op queued at|first op starts at|first op's start to last op's end|walls in turn"
+  puts "------|----|-----------------|------------------|--------------------------------|-------------"
+  runs.each do |events, list|
+    starts, spans = {->(run : Run) { run.ops.first[1] }, ->(run : Run) { run.ops.last[2] - run.ops.first[1] }}.map do |part|
+      events.none? ? "" : "%.1f" % (median(list.map(&part)) * 1e3)
+    end
+    puts "#{events}|%.1f|%.1f|#{starts}|#{spans}|#{list.map { |run| "%.0f" % (run.wall * 1e3) }.join(", ")}" %
+         {median(list.map(&.wall)) * 1e3, median(list.map(&.queued)) * 1e3}
+  end
 
+  last = runs[Events::Every].last.ops
   puts
-  puts "Idle for more than #{IDLE_US} µs in the last run, by the op that follows:"
+  puts "Idle between ops in the last run: %.1f ms. Waits over #{IDLE_US} µs, by the op that follows:" % (last.each_cons_pair.sum { |a, b| b[1] - a[2] } * 1e3)
   puts
   puts "op|times|ms"
   puts "--|-----|--"
-  waits = tables.last.each_cons_pair.map { |a, b| {b[0], b[1] - a[2]} }.select { |(_, idle)| idle * 1e6 > IDLE_US }.to_a
-  waits.group_by(&.[0]).map { |label, list| {label, list.size, list.sum(&.[1])} }.sort_by! { |entry| -entry[2] }.first(10).each do |(label, count, idle)|
-    puts "#{label}|#{count}|%.2f" % (idle * 1e3)
+  waits = last.each_cons_pair.map { |a, b| {b[0], b[1] - a[2]} }.select { |(_, idle)| idle * 1e6 > IDLE_US }.to_a
+  waits.group_by(&.[0]).map { |label, list| {label, list.size, list.sum(&.[1])} }.sort_by! { |entry| -entry[2] }.first(10).each do |(label, times, idle)|
+    puts "#{label}|#{times}|%.2f" % (idle * 1e3)
   end
 
   puts
   puts "op|times|alone, ms|in the last run, ms"
   puts "--|-----|---------|-------------------"
   running = Hash(String, Float64).new(0.0)
-  tables.last.each { |span| running[span[0]] += span[2] - span[1] }
-  timed.kernels.to_a.sort_by! { |(_, (_, seconds))| -seconds }.first(16).each do |(label, (count, seconds))|
-    puts "#{label}|#{count // runs}|%.1f|%.1f" % {seconds / runs * 1e3, running[label] * 1e3}
+  last.each { |(label, start, stop)| running[label] += stop - start }
+  timed.kernels.to_a.sort_by! { |(_, (_, seconds))| -seconds }.first(16).each do |(label, (times, seconds))|
+    puts "#{label}|#{times // ProfileBench::PREFILLS}|%.1f|%.1f" % {seconds / ProfileBench::PREFILLS * 1e3, running[label] * 1e3}
   end
 end
 
