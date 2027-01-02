@@ -31,14 +31,14 @@ module PromptBench
   SHAPES   = [{"mlp in", 6656, 39_936}, {"mlp down", 19_968, 6656}]
   VARIANTS = [
     Variant.new("the library's", "block_matmul_units_q4_k"),
-    Variant.new("128 rows a tile, sums in place", "scaled_plain", 8),
-    Variant.new("no codes", "scaled_no_codes", 8, exact: false),
-    Variant.new("no scaling of halves", "scaled_no_halves", 8, exact: false),
-    Variant.new("neither", "scaled_nothing", 8, exact: false),
-    Variant.new("codes as whole numbers", "scaled_whole", 8),
-    Variant.new("codes in registers", "scaled_held", 8),
-    Variant.new("sums in pairs", "scaled_paired", 8),
-    Variant.new("both", "scaled_paired_held", 8),
+    Variant.new("128 rows a tile, sums in place", "halves_plain", 8),
+    Variant.new("the same, in pairs", "halves_paired", 8),
+    Variant.new("in pairs, 64 rows a tile", "halves_paired_64"),
+    Variant.new("in pairs, single floats", "halves_paired_flat", 8),
+    Variant.new("in pairs, no minimums", "halves_paired_none", 8, exact: false),
+    Variant.new("minimums by the units", "halves_units", 8),
+    Variant.new("the same, in pairs", "halves_paired_units", 8),
+    Variant.new("the same, single floats", "halves_paired_units_flat", 8),
   ]
 
   # Returns *n* rows of *k* Q4_K weights: 8,191 random bytes repeated, with every
@@ -145,9 +145,14 @@ module PromptBench
       drawn = Array(Int8).new(8191) { rng.rand(-127..127).to_i8 }
       qs = Slice(Int8).new(ROWS * k) { |i| drawn.unsafe_fetch(i % 8191) }
       sums = Slice(Int16).new(ROWS * k // 32) { |i| qs[i * 32, 32].sum(0, &.to_i32).to_i16 }
+      # Each sum as two bytes, low and high: 128 · high + low, low from -64 to 63.
+      parts = Slice(Int8).new(sums.size * 2) do |i|
+        high = (sums[i // 2].to_i32 + 64) >> 7
+        (i.even? ? sums[i // 2].to_i32 - high * 128 : high).to_i8
+      end
       scales = Slice(Float32).new(ROWS * k // 128) { rng.rand(0.001f32..0.02f32) }
       output = runner.buffer(Slice(Float32).new(ROWS * n))
-      buffers = [runner.buffer(weights(n, k)), runner.buffer(scales), runner.buffer(sums), runner.buffer(qs), output, output]
+      buffers = [runner.buffer(weights(n, k)), runner.buffer(scales), runner.buffer(sums), runner.buffer(qs), output, runner.buffer(parts)]
       constants = [Slice[3_u32, 144_u32, 0_u32].to_unsafe_bytes, Slice[n.to_u32, k.to_u32, 0_u32, 0_u32].to_unsafe_bytes,
                    Slice[(ROWS * n).to_u32].to_unsafe_bytes]
       run = ->(variant : Variant, pipeline : Void*) do
