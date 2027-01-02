@@ -21,9 +21,9 @@
 // threadgroup of 4 SIMD groups per UNIT_TILE x UNIT_TILE outputs. KIND is that
 // of Blocks, and not Q4_K (see block_matmul_units_q4_k). It walks k by UNIT_STAGE:
 //
-// 1. The threads copy the tile's activations and weights into threadgroup
-//    memory, each word once, nibbles widened to bytes (less 8 for Q4_0), with
-//    the weights' scales.
+// 1. The threads copy the tile's weights into threadgroup memory, each word
+//    once, nibbles widened to bytes (less 8 for Q4_0), with their scales. The
+//    units read the activations from their buffer.
 // 2. Block by block, each SIMD group multiplies its 16 rows by the 64 weight
 //    rows in whole numbers, and each thread scales its sums and adds them to
 //    its totals.
@@ -31,7 +31,9 @@
 // The units add in no stated order, which cannot matter for whole numbers of 32
 // bits. Contributions are added in block order from zero, with
 // block_contribution's expressions, so the bits are those of
-// block_matmul_f32. The weights must start at an even byte offset.
+// block_matmul_f32. The weights must start at an even byte offset. The units read
+// UNIT_ROWS rows of activations at a time, so the buffer must go on past the last
+// row to a multiple of that many; what it holds there does not matter.
 template <uint KIND>
 kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
                                device const float* scales [[buffer(1)]],
@@ -48,7 +50,6 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
     constexpr uint ROW_WORDS = UNIT_STRIDE / 4, STAGE_BLOCKS = UNIT_STAGE / 32;
     // A stored block's words of quantised values, and the bytes before them.
     constexpr uint WORDS = KIND == 0 ? 8 : 4, HEAD = KIND == 2 ? 4 : 2;
-    threadgroup uint as[UNIT_TILE * ROW_WORDS];
     threadgroup uint bs[UNIT_TILE * ROW_WORDS];
     threadgroup float b_scales[STAGE_BLOCKS * UNIT_TILE];
     threadgroup float b_minimums[STAGE_BLOCKS * UNIT_TILE];
@@ -62,7 +63,7 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
     mpp::tensor_ops::matmul2d<shape, execution_simdgroup> multiply;
     using a_extents = extents<int, 32, int(UNIT_ROWS)>;
     using b_extents = extents<int, 32, int(UNIT_TILE)>;
-    using a_tensor = tensor<threadgroup int8_t, a_extents, tensor_inline>;
+    using a_tensor = tensor<device int8_t, a_extents, tensor_inline>;
     using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
     auto whole = multiply.template get_destination_cooperative_tensor<a_tensor, b_tensor, int>();
 
@@ -79,12 +80,9 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
         at_row[i] = first_row + place[1];
         x_blocks[i] = (row0 + min(uint(at_row[i]), rows - 1)) * blocks;
     }
+    device int8_t* mine = (device int8_t*)(qs + (row0 + first_row) * k);
     for (uint first = 0; first < blocks; first += STAGE_BLOCKS) {
         uint run = min(STAGE_BLOCKS, blocks - first);
-        for (uint e = t; e < rows * UNIT_STAGE / 4; e += UNIT_THREADS) {
-            uint r = e / (UNIT_STAGE / 4), s = e % (UNIT_STAGE / 4);
-            if (s < run * 8) as[r * ROW_WORDS + s] = ((device const uint*)(qs + (row0 + r) * k + first * 32))[s];
-        }
         for (uint e = t; e < cols * STAGE_BLOCKS * WORDS; e += UNIT_THREADS) {
             uint col = e / (STAGE_BLOCKS * WORDS), c = e / WORDS % STAGE_BLOCKS, s = e % WORDS;
             if (c >= run) continue;
@@ -108,19 +106,21 @@ kernel void block_matmul_units(device const uchar* w [[buffer(0)]],
             if (KIND == 2) b_minimums[c * UNIT_TILE + col] = block_half(p + 2);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint c = 0; c < run && first_row < rows; c++) {
-            a_tensor a((threadgroup int8_t*)(as + first_row * ROW_WORDS + c * 8), a_extents(), array<int, 2>{1, int(UNIT_STRIDE)});
-            b_tensor y((threadgroup int8_t*)(bs + c * 8), b_extents(), array<int, 2>{1, int(UNIT_STRIDE)});
-            multiply.run(a, y, whole);
-            EACH_SUM
-            for (ushort i = 0; i < UNIT_SUMS; i++) {
-                uint x_block = x_blocks[i] + first + c;
-                float sum = float(whole[i]), sx = scales[x_block], d = b_scales[c * UNIT_TILE + at_col[i]];
-                float part;
-                if (KIND == 0) part = sum * (d * sx);
-                else if (KIND == 1) part = sum * d * sx;
-                else part = (d * sx) * sum + b_minimums[c * UNIT_TILE + at_col[i]] * sums[x_block];
-                total[i] += part;
+        if (first_row < rows) {
+            for (uint c = 0; c < run; c++) {
+                a_tensor a(mine + (first + c) * 32, a_extents(), array<int, 2>{1, int(k)});
+                b_tensor y((threadgroup int8_t*)(bs + c * 8), b_extents(), array<int, 2>{1, int(UNIT_STRIDE)});
+                multiply.run(a, y, whole);
+                EACH_SUM
+                for (ushort i = 0; i < UNIT_SUMS; i++) {
+                    uint x_block = x_blocks[i] + first + c;
+                    float sum = float(whole[i]), sx = scales[x_block], d = b_scales[c * UNIT_TILE + at_col[i]];
+                    float part;
+                    if (KIND == 0) part = sum * (d * sx);
+                    else if (KIND == 1) part = sum * d * sx;
+                    else part = (d * sx) * sum + b_minimums[c * UNIT_TILE + at_col[i]] * sums[x_block];
+                    total[i] += part;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -154,7 +154,6 @@ kernel void block_matmul_units_q4_k(device const uchar* w [[buffer(0)]],
                                     uint t [[thread_index_in_threadgroup]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
     constexpr uint ROW_WORDS = UNIT_STRIDE / 4, GROUPS = UNIT_STAGE / 32;
-    threadgroup uint as[UNIT_TILE * ROW_WORDS];
     threadgroup uint bs[UNIT_TILE * ROW_WORDS];
     threadgroup float b_codes[GROUPS * UNIT_TILE];
     // Of half a block: its block's scales, the codes of its groups' minimums, and
@@ -172,7 +171,7 @@ kernel void block_matmul_units_q4_k(device const uchar* w [[buffer(0)]],
     mpp::tensor_ops::matmul2d<shape, execution_simdgroup> multiply;
     using a_extents = extents<int, 32, int(UNIT_ROWS)>;
     using b_extents = extents<int, 32, int(UNIT_TILE)>;
-    using a_tensor = tensor<threadgroup int8_t, a_extents, tensor_inline>;
+    using a_tensor = tensor<device int8_t, a_extents, tensor_inline>;
     using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
     auto product = multiply.get_destination_cooperative_tensor<a_tensor, b_tensor, int>();
 
@@ -191,13 +190,10 @@ kernel void block_matmul_units_q4_k(device const uchar* w [[buffer(0)]],
         at_row[i] = first_row + place[1];
         x_halves[i] = (row0 + min(uint(at_row[i]), rows - 1)) * (blocks / HALF_GROUPS);
     }
+    device int8_t* mine = (device int8_t*)(qs + (row0 + first_row) * k);
     for (uint first = 0; first < blocks; first += GROUPS) {
         uint inside = first % HALF_GROUPS, half_at = first / HALF_GROUPS % 2;
         bool last = inside + GROUPS == HALF_GROUPS;
-        for (uint e = t; e < rows * UNIT_STAGE / 4; e += UNIT_THREADS) {
-            uint r = e / (UNIT_STAGE / 4), s = e % (UNIT_STAGE / 4);
-            as[r * ROW_WORDS + s] = ((device const uint*)(qs + (row0 + r) * k + first * 32))[s];
-        }
         for (uint e = t; e < cols * 8; e += UNIT_THREADS) {
             uint col = e / 8, s = e % 8, to = col * ROW_WORDS + s;
             device const uchar* p = w + b.offset + (col0 + col) * stride + first / 8 * b.bytes;
@@ -219,20 +215,22 @@ kernel void block_matmul_units_q4_k(device const uchar* w [[buffer(0)]],
             a_sums[r] = float4(float(from[0]), float(from[1]), float(from[2]), float(from[3]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint c = 0; c < GROUPS && first_row < rows; c++) {
-            a_tensor a((threadgroup int8_t*)(as + first_row * ROW_WORDS + c * 8), a_extents(), array<int, 2>{1, int(UNIT_STRIDE)});
-            b_tensor y((threadgroup int8_t*)(bs + c * 8), b_extents(), array<int, 2>{1, int(UNIT_STRIDE)});
-            multiply.run(a, y, product);
-            EACH_SUM
-            for (ushort i = 0; i < UNIT_SUMS; i++) whole[i] += b_codes[c * UNIT_TILE + at_col[i]] * float(product[i]);
-        }
-        if (last && first_row < rows) {
-            EACH_SUM
-            for (ushort i = 0; i < UNIT_SUMS; i++) {
-                float2 by = b_scales[at_col[i]];
-                float low = dot(b_minimums[at_col[i]], a_sums[min(uint(at_row[i]), rows - 1)]);
-                total[i] += half_contribution(by.x, by.y, scales[x_halves[i] + first / HALF_GROUPS], whole[i], low);
-                whole[i] = 0.0f;
+        if (first_row < rows) {
+            for (uint c = 0; c < GROUPS; c++) {
+                a_tensor a(mine + (first + c) * 32, a_extents(), array<int, 2>{1, int(k)});
+                b_tensor y((threadgroup int8_t*)(bs + c * 8), b_extents(), array<int, 2>{1, int(UNIT_STRIDE)});
+                multiply.run(a, y, product);
+                EACH_SUM
+                for (ushort i = 0; i < UNIT_SUMS; i++) whole[i] += b_codes[c * UNIT_TILE + at_col[i]] * float(product[i]);
+            }
+            if (last) {
+                EACH_SUM
+                for (ushort i = 0; i < UNIT_SUMS; i++) {
+                    float2 by = b_scales[at_col[i]];
+                    float low = dot(b_minimums[at_col[i]], a_sums[min(uint(at_row[i]), rows - 1)]);
+                    total[i] += half_contribution(by.x, by.y, scales[x_halves[i] + first / HALF_GROUPS], whole[i], low);
+                    whole[i] = 0.0f;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

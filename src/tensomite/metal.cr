@@ -61,8 +61,10 @@ module Tensomite
     private METAL_4       = 4_u64 << 16
     private METAL4_FAMILY = 5002_i64
     private M5_FAMILY     = 1010_i64
-    # Threads in each threadgroup of a quantised matmul on the matrix units.
+    # Threads in each threadgroup of a quantised matmul on the matrix units, and the
+    # rows of activations that each SIMD group of them reads.
     private UNIT_THREADS     =   128
+    private UNIT_ROWS        =    16
     private MAX_DIMS         =     8
     private STORAGE_SHARED   = 0_u64
     private STATUS_COMPLETED = 4_u64
@@ -700,7 +702,7 @@ module Tensomite
       n, k = w.shape
       rows = node.size // n
       blocks = x.size // DType.block_size
-      scratch = encode_quantize(x, blocks, halves: w.dtype.q4_k?)
+      scratch = encode_quantize(x, rows, blocks, halves: w.dtype.q4_k?)
       dims = Slice[n.to_u32, k.to_u32, bias ? 1_u32 : 0_u32].to_unsafe_bytes
       buffers = [metal(w.node.buffer!), scratch, scratch, scratch, output, bias ? metal(bias.node.buffer!) : output]
       offsets, constants = [0, 0, blocks * 4, blocks * 8, 0, 0], [blocks_args(w), dims, u32(node.size)]
@@ -719,12 +721,14 @@ module Tensomite
       end
     end
 
-    # Encodes the pass that quantises *x*, of *blocks* blocks, and returns the
-    # scratch buffer it fills: each block's scale, then its d·Σq, then the
-    # quantised activations. With *halves*, for `Q4_K` weights, the scales are of
-    # each 128 values, and the sums whole numbers of 16 bits.
-    private def encode_quantize(x : Tensor, blocks : Int32, halves : Bool) : MetalBuffer
-      scratch = scratch(blocks * 8 + x.size)
+    # Encodes the pass that quantises *x*, of *rows* rows and *blocks* blocks, and
+    # returns the scratch buffer it fills: each block's scale, then its d·Σq, then
+    # the quantised activations. With *halves*, for `Q4_K` weights, the scales are
+    # of each 128 values, and the sums whole numbers of 16 bits. The matrix units
+    # read `UNIT_ROWS` rows at a time, so there is room for whole ones at the end.
+    private def encode_quantize(x : Tensor, rows : Int32, blocks : Int32, halves : Bool) : MetalBuffer
+      row_bytes = (x.size // rows).to_i64
+      scratch = scratch(blocks * 8_i64 + (rows + UNIT_ROWS - 1) // UNIT_ROWS * UNIT_ROWS * row_bytes)
       name, threads = halves ? {"quantize_halves_q8_f32", blocks * 8} : {"quantize_rows_q8_f32", x.size}
       dispatch_at(name, threads, [metal(x.node.buffer!), scratch, scratch, scratch],
         [0, 0, blocks * 4, blocks * 8], [view_args(x.view), u32(blocks)])
