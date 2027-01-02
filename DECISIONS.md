@@ -1114,3 +1114,31 @@ The library's, much the same (kept)                       |16.48         |9.50  
 Muse Glimmer on the M5 Pro then read the prompt at 263 tokens/s, against 280, and decoded a token in 59.8 ms, against 60.7.
 
 On the host the product takes as long as before. Its loop over a half's groups is unrolled by a macro: as a loop, LLVM no longer turned the dot products into multiply-adds of pairs, and it took two to three times as long.
+
+<a id="decision-fh"></a>
+## FH: the M5's matrix units read activations in place
+
+The M5's matrix units read a prompt's quantised activations from their buffer, not from a copy in threadgroup memory (decided). Products are 87% of Muse Glimmer's prompt time on the M5 Pro.
+
+A probe timed the kernel with its parts taken out, and other ways to do the work, for 512 rows of `Q4_K` products, in milliseconds, the median of 9:
+
+Kernel                                                    |`[39936,6656]`|`[6656,19968]`
+----------------------------------------------------------|--------------|--------------
+The library's, as of Decision FG                          |16.47         |9.50          
+The same, with its loops nested otherwise                 |15.87         |8.93          
+No scaling                                                |9.27          |5.40          
+Only the units' products                                  |5.44          |2.75          
+Only the copies to threadgroup memory                     |6.27          |4.06          
+Activations in place (kept)                               |12.00         |6.40          
+Tiles of 128 rows                                         |34.24         |20.46         
+Activations in place, tiles of 128 rows                   |23.05         |12.23         
+The units multiply by the codes too, in halves            |16.01         |10.22         
+The same, with activations in place                       |12.69         |6.61          
+The same, with activations in place and 128 values a stage|12.08         |6.78          
+
+- **In place** saves 24% and 28% of the time of the same loops. It would suit every format, and all four have it, but only `Q4_K` was timed.
+- **Tiles of 128 rows** give each thread 64 outputs to hold, not 32, and take about twice as long, though they unpack each weight half as often.
+- **Codes in halves:** a weight times its code is at most 945, which `F16` holds exactly, and the units can multiply it by bytes into `F32`. It spares the threads' scaling of each group, but is no faster.
+- **Whole SIMD groups of rows.** The units read 16 rows at a time, so the activations' buffer has room for a multiple of 16; the outputs past the last row are dropped.
+
+Muse Glimmer then read a prompt of 512 tokens at 351 tokens/s on the M5 Pro, against 263, and its products took 1,163 ms, against 1,635.
