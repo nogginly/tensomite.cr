@@ -1092,7 +1092,7 @@ One scale to   |`Q8_0`|`Q4_1`
 
 On Muse Glimmer itself, over 32 windows of 512 tokens, one scale to 128 raises the cross-entropy from 2.7344 to 2.7366 nats a token, with a standard error of 0.0009. One to 256, as ggml's CPU code has, raises it to 2.7398.
 
-On the GB10 the model then read a prompt of 512 tokens at 892 tokens/s, against 749. Decoding did not clearly change: a token took 70.6 ms, and 68.1 in a run with the machine's speed capped, against 69.3 before.
+On the GB10 the model then read a prompt of 512 tokens at 892 tokens/s, against 749. Decoding takes as long as before: 70.7 ms a token on both, run one after the other.
 
 On the M5 Pro the matrix units were the limit. 512 rows, in milliseconds, the median of 9, with the kernel's threadgroup memory:
 
