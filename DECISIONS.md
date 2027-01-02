@@ -1140,3 +1140,5 @@ The same, with activations in place and 128 values a stage|12.08         |6.78
 - **Tiles of 128 rows** give each thread 64 outputs to hold, not 32, and take about twice as long, though they unpack each weight half as often.
 - **Codes in halves:** a weight times its code is at most 945, which `F16` holds exactly, and the units can multiply it by bytes into `F32`. It spares the threads' scaling of each group, but is no faster.
 - **Whole SIMD groups of rows.** The units read 16 rows at a time, so the activations' buffer has room for a multiple of 16; the outputs past the last row are dropped.
+
+Muse Glimmer then read a prompt of 512 tokens at 351 tokens/s on the M5 Pro, against 263, and its products took 1,163 ms, against 1,635.
