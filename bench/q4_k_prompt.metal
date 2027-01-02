@@ -10,6 +10,7 @@
 // 1. Not at all, to show what that costs.
 // 2. From the units: each Σy is stored as two bytes, 128 · high + low, and the units
 //    multiply these by halves holding t and 128 · t. Sums are whole and below 2^24.
+//    The units take depths in multiples of 16, so 8 zeros follow. Needs UNIT_LOWS.
 //
 // With FLAT the half blocks' scales and minimums are held in arrays of single floats.
 // With PAIRED it counts on the places that matmul2d gave each thread's sums on the
@@ -37,7 +38,7 @@ kernel void units_scaled(device const uchar* w [[buffer(0)]],
     threadgroup float2 b_scales[FLAT ? 1 : UNIT_TILE];
     threadgroup float4 b_minimums[FLAT || LOW != 0 ? 1 : UNIT_TILE];
     threadgroup float b_flat[FLAT ? 6 * UNIT_TILE : 1];
-    threadgroup half4 b_parts[LOW == 2 ? 2 * UNIT_TILE : 1];
+    threadgroup half4 b_parts[LOW == 2 ? 4 * UNIT_TILE : 1];
     uint n = dims.x, k = dims.y, m = count / n, blocks = k / 32;
     uint row0 = group.y * TALL, col0 = group.x * UNIT_TILE;
     uint rows = min(TALL, m - row0), cols = min(UNIT_TILE, n - col0);
@@ -51,14 +52,18 @@ kernel void units_scaled(device const uchar* w [[buffer(0)]],
     using a_tensor = tensor<device int8_t, a_extents, tensor_inline>;
     using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
     auto product = multiply.template get_destination_cooperative_tensor<a_tensor, b_tensor, int>();
+#ifdef UNIT_LOWS
     constexpr auto low_shape = mpp::tensor_ops::matmul2d_descriptor(
-        int(UNIT_ROWS), int(UNIT_TILE), 8, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+        int(UNIT_ROWS), int(UNIT_TILE), 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
     mpp::tensor_ops::matmul2d<low_shape, execution_simdgroup> multiply_low;
-    using low_a_extents = extents<int, 8, int(UNIT_ROWS)>;
-    using low_b_extents = extents<int, 8, int(UNIT_TILE)>;
+    using low_a_extents = extents<int, 16, int(UNIT_ROWS)>;
+    using low_b_extents = extents<int, 16, int(UNIT_TILE)>;
     using low_a_tensor = tensor<device int8_t, low_a_extents, tensor_inline>;
     using low_b_tensor = tensor<threadgroup half, low_b_extents, tensor_inline>;
     auto lows = multiply_low.template get_destination_cooperative_tensor<low_a_tensor, low_b_tensor, float>();
+#else
+    float lows[UNIT_SUMS];
+#endif
 
     // The totals of this thread's outputs, the whole numbers of the half so far,
     // the outputs' places in the tile, and the halves before their rows of
@@ -103,8 +108,10 @@ kernel void units_scaled(device const uchar* w [[buffer(0)]],
                 }
                 if (LOW == 2) {
                     half4 t4 = half4(minimums);
-                    b_parts[2 * col] = half4(t4.x, t4.x * 128.0h, t4.y, t4.y * 128.0h);
-                    b_parts[2 * col + 1] = half4(t4.z, t4.z * 128.0h, t4.w, t4.w * 128.0h);
+                    b_parts[4 * col] = half4(t4.x, t4.x * 128.0h, t4.y, t4.y * 128.0h);
+                    b_parts[4 * col + 1] = half4(t4.z, t4.z * 128.0h, t4.w, t4.w * 128.0h);
+                    b_parts[4 * col + 2] = half4(0.0h, 0.0h, 0.0h, 0.0h);
+                    b_parts[4 * col + 3] = half4(0.0h, 0.0h, 0.0h, 0.0h);
                 }
             }
         }
@@ -128,12 +135,14 @@ kernel void units_scaled(device const uchar* w [[buffer(0)]],
                 }
             }
             if (last) {
+#ifdef UNIT_LOWS
                 if (LOW == 2) {
                     low_a_tensor a((device int8_t*)(parts + ((row0 + first_row) * blocks + first / HALF_GROUPS * HALF_GROUPS) * 2),
                                    low_a_extents(), array<int, 2>{1, int(blocks * 2)});
-                    low_b_tensor y((threadgroup half*)b_parts, low_b_extents(), array<int, 2>{1, 8});
+                    low_b_tensor y((threadgroup half*)b_parts, low_b_extents(), array<int, 2>{1, 16});
                     multiply_low.run(a, y, lows);
                 }
+#endif
                 uint near = x_halves[0] + first / HALF_GROUPS, far = x_halves[4] + first / HALF_GROUPS;
                 float near_scale = scales[near], far_scale = scales[far];
                 device const short* from = sums + near * HALF_GROUPS;
@@ -180,6 +189,8 @@ INSTANCE(halves_paired, units_scaled<8, 0, false, true>)
 INSTANCE(halves_paired_64, units_scaled<4, 0, false, true>)
 INSTANCE(halves_paired_flat, units_scaled<8, 0, true, true>)
 INSTANCE(halves_paired_none, units_scaled<8, 1, false, true>)
+#ifdef UNIT_LOWS
 INSTANCE(halves_paired_units, units_scaled<8, 2, false, true>)
 INSTANCE(halves_paired_units_flat, units_scaled<8, 2, true, true>)
 INSTANCE(halves_units, units_scaled<8, 2, false, false>)
+#endif

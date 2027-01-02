@@ -64,17 +64,16 @@ module PromptBench
     class Runner
       @device : Void*
       @queue : Void*
-      @library : Void*
+      @libraries = {} of Bool => Void*
 
       def initialize
         @device = LibMetal.MTLCreateSystemDefaultDevice
         @queue = ObjC.send(Pointer(Void), @device, "newCommandQueue")
-        @library = compile
       end
 
       # Returns the pipeline of *variant*, or raises `DeviceError`.
       def pipeline(variant : Variant) : Void*
-        function = ObjC.send(Pointer(Void), @library, "newFunctionWithName:", ObjC.string(variant.kernel))
+        function = ObjC.send(Pointer(Void), library(variant.kernel.matches?(/^halves.*units/)), "newFunctionWithName:", ObjC.string(variant.kernel))
         raise DeviceError.new("no kernel #{variant.kernel}") if function.null?
         error = Pointer(Void*).malloc(1)
         made = ObjC.send(Pointer(Void), @device, "newComputePipelineStateWithFunction:error:", function, error)
@@ -88,12 +87,18 @@ module PromptBench
         ObjC.send(UInt64, pipeline, name)
       end
 
-      private def compile : Void*
+      # Returns the kernels, with those whose units multiply minimums only if *lows*:
+      # a compiler that refuses these leaves the others to be timed.
+      private def library(lows : Bool) : Void*
+        @libraries[lows] ||= compile(lows ? "#define UNIT_LOWS\n" + SOURCE : SOURCE)
+      end
+
+      private def compile(source : String) : Void*
         options = ObjC.send(Pointer(Void), ObjC.send(Pointer(Void), ObjC.cls("MTLCompileOptions"), "alloc"), "init")
         ObjC.send(Nil, options, "setFastMathEnabled:", 0_u32)
         ObjC.send(Nil, options, "setLanguageVersion:", METAL_4)
         error = Pointer(Void*).malloc(1)
-        library = ObjC.send(Pointer(Void), @device, "newLibraryWithSource:options:error:", ObjC.string(SOURCE), options, error)
+        library = ObjC.send(Pointer(Void), @device, "newLibraryWithSource:options:error:", ObjC.string(source), options, error)
         raise DeviceError.new(ObjC.describe(error.value)) if library.null?
         library
       end
@@ -146,7 +151,8 @@ module PromptBench
       qs = Slice(Int8).new(ROWS * k) { |i| drawn.unsafe_fetch(i % 8191) }
       sums = Slice(Int16).new(ROWS * k // 32) { |i| qs[i * 32, 32].sum(0, &.to_i32).to_i16 }
       # Each sum as two bytes, low and high: 128 · high + low, low from -64 to 63.
-      parts = Slice(Int8).new(sums.size * 2) do |i|
+      parts = Slice(Int8).new(sums.size * 2 + 16) do |i|
+        next 0_i8 if i >= sums.size * 2
         high = (sums[i // 2].to_i32 + 64) >> 7
         (i.even? ? sums[i // 2].to_i32 - high * 128 : high).to_i8
       end
