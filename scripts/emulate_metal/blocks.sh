@@ -27,7 +27,8 @@ end = source.index("#if __METAL_VERSION__ >= 300")
 out.write_text(prelude + "\n" + report + "\n" + source[start:end])
 # The matrix units' kernels, whose casts and types drop the address space.
 units = (metal / "matrix_units.metal").read_text()
-units = units.replace("(threadgroup int8_t*)", "(int8_t*)").replace("tensor<threadgroup int8_t", "tensor<int8_t")
+units = units.replace("(threadgroup int8_t*)", "(int8_t*)")
+units = units.replace("tensor<threadgroup int8_t", "tensor<int8_t").replace("tensor<device int8_t", "tensor<int8_t")
 (out.parent / "units.inc").write_text(units)
 PY
 

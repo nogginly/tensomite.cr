@@ -108,7 +108,8 @@ int main(int argc, char** argv) {
         vx.ndim = 1; vx.shape[0] = rows * k; vx.strides[0] = 1; vx.dense = 1;
         uint blocks = rows * k / 32;
         std::vector<float> scales(blocks), sums(blocks);
-        std::vector<char> qs(rows * k);
+        // The matrix units read whole multiples of 16 rows.
+        std::vector<char> qs((rows + 15) / 16 * 16 * k);
         // For Q4_K, a group of 32 threads quantises 128 values, and sums hold shorts.
         short* shorts = (short*)sums.data();
         run_groups(kind == Q4_K ? blocks / 4 : blocks, 32, [&](uint group, uint t) {
