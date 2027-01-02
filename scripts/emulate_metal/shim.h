@@ -25,11 +25,18 @@ struct uint4 {
   explicit uint4(uint v) : x(v), y(v), z(v), w(v) {}
   uint4 operator^(uint4 o) const { uint4 r; r.x = x ^ o.x; r.y = y ^ o.y; r.z = z ^ o.z; r.w = w ^ o.w; return r; }
 };
+struct float2 {
+  float x, y;
+  float2() = default;
+  float2(float a, float b) : x(a), y(b) {}
+};
 struct char4 { signed char x, y, z, w; };
 struct float4 {
   float x, y, z, w;
   float4() = default;
   explicit float4(char4 c) : x(c.x), y(c.y), z(c.z), w(c.w) {}
+  float4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {}
+  float operator[](uint i) const { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; }
 };
 inline float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 #define kernel

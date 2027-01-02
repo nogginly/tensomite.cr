@@ -1,4 +1,4 @@
-// Runs the Metal block-format kernels (quantize_rows_q8_f32,
+// Runs the Metal block-format kernels (quantize_rows_q8_f32, quantize_halves_q8_f32,
 // block_matmul_* and gather_blocks_f32) on the CPU, and checks their results against the
 // host's, bit for bit: the quantising, tiled, matrix units' and lanes kernels as threadgroups
 // of OS threads, the others one thread at a time. Reads the file blocks_data.cr writes.
@@ -34,6 +34,16 @@ static float simd_max(float value) {
 static int simd_sum(int value) {
     int total = 0;
     for (ushort lane = 0; lane < 32; lane++) total += int(simd_shuffle(float(value), lane));
+    return total;
+}
+// The sums over a quad group, four neighbouring lanes.
+static float2 quad_sum(float2 value) {
+    float2 total(0.0f, 0.0f);
+    for (ushort i = 0; i < 4; i++) {
+        ushort lane = current_thread % 32 / 4 * 4 + i;
+        total.x += simd_shuffle(value.x, lane);
+        total.y += simd_shuffle(value.y, lane);
+    }
     return total;
 }
 #include "blocks.inc"
@@ -99,8 +109,13 @@ int main(int argc, char** argv) {
         uint blocks = rows * k / 32;
         std::vector<float> scales(blocks), sums(blocks);
         std::vector<char> qs(rows * k);
-        run_groups(blocks, 32, [&](uint group, uint t) {
-            quantize_rows_q8_f32(x.data(), scales.data(), sums.data(), qs.data(), vx, blocks, group * 32 + t, t);
+        // For Q4_K, a group of 32 threads quantises 128 values, and sums hold shorts.
+        short* shorts = (short*)sums.data();
+        run_groups(kind == Q4_K ? blocks / 4 : blocks, 32, [&](uint group, uint t) {
+            if (kind == Q4_K)
+                quantize_halves_q8_f32(x.data(), scales.data(), shorts, qs.data(), vx, blocks, group * 32 + t, t);
+            else
+                quantize_rows_q8_f32(x.data(), scales.data(), sums.data(), qs.data(), vx, blocks, group * 32 + t, t);
         });
         Blocks b{kind, bytes[kind], 0};
         uint3 dims{n, k, 1};
@@ -114,15 +129,20 @@ int main(int argc, char** argv) {
         std::fill(got.begin(), got.end(), 0.0f);
         uint wide = (n + 63) / 64;
         run_groups(wide * ((rows + 63) / 64), 256, [&](uint group, uint t) {
-            block_matmul_tiled_f32(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
-                                   uint2{group % wide, group / wide}, uint2{t % 16, t / 16});
+            auto tiled = kind == Q4_K ? block_matmul_tiled<true> : block_matmul_tiled<false>;
+            tiled(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
+                  uint2{group % wide, group / wide}, uint2{t % 16, t / 16});
         });
         snprintf(label, sizeof label, "block_matmul_tiled %s, %u rows", names[kind], rows);
         failures += compare(label, got, want);
         std::fill(got.begin(), got.end(), 0.0f);
         run_groups(wide * ((rows + 63) / 64), 128, [&](uint group, uint t) {
-            auto units = kind == 0 ? block_matmul_units<0> : kind == 1 ? block_matmul_units<1>
-                                                 : kind == 2 ? block_matmul_units<2> : block_matmul_units<Q4_K>;
+            if (kind == Q4_K) {
+                block_matmul_units_q4_k(w.data(), scales.data(), shorts, qs.data(), got.data(), bias.data(), b, dims, count,
+                                        uint2{group % wide, group / wide}, t, t / 32);
+                return;
+            }
+            auto units = kind == 0 ? block_matmul_units<0> : kind == 1 ? block_matmul_units<1> : block_matmul_units<2>;
             units(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
                   uint2{group % wide, group / wide}, t, t / 32);
         });
@@ -132,9 +152,12 @@ int main(int argc, char** argv) {
         if (count < 1000) {
             std::fill(got.begin(), got.end(), 0.0f);
             run_groups((count + 3) / 4, 128, [&](uint group, uint t) {
-                auto lanes = kind == Q4_K ? block_matmul_lanes_q4_k : block_matmul_lanes_f32;
-                lanes(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
-                                       group, t / 32, 4, t % 32);
+                if (kind == Q4_K)
+                    block_matmul_lanes_q4_k(w.data(), scales.data(), shorts, qs.data(), got.data(), bias.data(), b, dims,
+                                            count, group, t / 32, 4, t % 32);
+                else
+                    block_matmul_lanes_f32(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims,
+                                           count, group, t / 32, 4, t % 32);
             });
             snprintf(label, sizeof label, "block_matmul_lanes %s", names[kind]);
             failures += compare(label, got, want);
