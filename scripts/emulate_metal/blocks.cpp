@@ -107,8 +107,8 @@ int main(int argc, char** argv) {
         View vx{};
         vx.ndim = 1; vx.shape[0] = rows * k; vx.strides[0] = 1; vx.dense = 1;
         uint blocks = rows * k / 32;
-        std::vector<float> scales(blocks), sums(blocks);
-        // The matrix units read whole multiples of 16 rows.
+        // The matrix units read whole multiples of 16 rows, of sums too.
+        std::vector<float> scales(blocks), sums(blocks + k);
         std::vector<char> qs((rows + 15) / 16 * 16 * k);
         // For Q4_K, a group of 32 threads quantises 128 values, and sums hold shorts.
         short* shorts = (short*)sums.data();
@@ -137,10 +137,11 @@ int main(int argc, char** argv) {
         snprintf(label, sizeof label, "block_matmul_tiled %s, %u rows", names[kind], rows);
         failures += compare(label, got, want);
         std::fill(got.begin(), got.end(), 0.0f);
-        run_groups(wide * ((rows + 63) / 64), 128, [&](uint group, uint t) {
+        uint threads = kind == Q4_K && rows > 64 ? 256 : 128, tall = threads / 2;
+        run_groups(wide * ((rows + tall - 1) / tall), threads, [&](uint group, uint t) {
             if (kind == Q4_K) {
                 block_matmul_units_q4_k(w.data(), scales.data(), shorts, qs.data(), got.data(), bias.data(), b, dims, count,
-                                        uint2{group % wide, group / wide}, t, t / 32);
+                                        uint2{group % wide, group / wide}, t, threads, t / 32);
                 return;
             }
             auto units = kind == 0 ? block_matmul_units<0> : kind == 1 ? block_matmul_units<1> : block_matmul_units<2>;

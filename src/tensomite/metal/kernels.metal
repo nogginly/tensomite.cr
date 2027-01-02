@@ -974,7 +974,9 @@ kernel void quantize_rows_q8_f32(device const float* x [[buffer(0)]],
 // Quantises activations for Q4_K weights as the host's `quantize_halves` does:
 // each 128 values, half a block, share a scale, found as in quantize_rows_q8_f32
 // by a SIMD group whose threads have four values each, and each 32 values have
-// their sum, a whole number, in sums. Dispatched as 8 threads to 32 values.
+// their sum, a whole number, in sums. After all the sums come the same ones as two
+// signed bytes each, low and high, of 128 · high + low, for the matrix units.
+// Dispatched as 8 threads to 32 values.
 kernel void quantize_halves_q8_f32(device const float* x [[buffer(0)]],
                                    device float* scales [[buffer(1)]],
                                    device short* sums [[buffer(2)]],
@@ -996,7 +998,13 @@ kernel void quantize_halves_q8_f32(device const float* x [[buffer(0)]],
         total += float(q);
     }
     for (uint mask = 4; mask > 0; mask /= 2) total += simd_shuffle(total, ushort(lane ^ mask));
-    if (lane % 8 == 0) sums[i / 8] = short(total);
+    if (lane % 8 == 0) {
+        int sum = int(total), high = (sum + 64) >> 7;
+        device char* split = (device char*)(sums + blocks) + i / 8 * 2;
+        sums[i / 8] = short(sum);
+        split[0] = char(sum - high * 128);
+        split[1] = char(high);
+    }
     if (lane == 0) scales[i / 32] = float(half(d));
 }
 

@@ -1142,3 +1142,31 @@ The same, with activations in place and 128 values a stage|12.08         |6.78
 - **Whole SIMD groups of rows.** The units read 16 rows at a time, so the activations' buffer has room for a multiple of 16; the outputs past the last row are dropped.
 
 Muse Glimmer then read a prompt of 512 tokens at 351 tokens/s on the M5 Pro, against 263, and its products took 1,163 ms, against 1,635.
+
+<a id="decision-fi"></a>
+## FI: taller Q4_K tiles on the M5, and its minimums by the matrix units
+
+On the M5's matrix units, products of more than 64 rows by `Q4_K` weights run in tiles of 128 rows, by 8 SIMD groups, and the units also add up the minimums' part of each half block (decided). Both are for prompts.
+
+With activations read in place, scaling the units' sums took over 40% of the kernel. Probes timed ways to shrink it, for 512 rows, in milliseconds, the median of 9. The rows are from three runs, in each of which the library's kernel took 11.96 or 11.97 and 6.35 to 6.39:
+
+Kernel                                                        |`[39936,6656]`|`[6656,19968]`
+--------------------------------------------------------------|--------------|--------------
+The library's, as of Decision FH                              |11.97         |6.35          
+The same, no scaling                                          |6.87          |3.68          
+Tiles of 32 rows, by 2 SIMD groups                            |15.27         |8.82          
+128 rows, by 8                                                |11.76         |6.06          
+256 rows, by 16                                               |13.83         |7.05          
+128 rows, sums read from their buffer                         |11.41         |5.89          
+The same, codes as whole numbers, added with `mad24`          |13.01         |6.65          
+The same, both of a stage's codes held in registers           |13.06         |6.70          
+The same, minimums left out, in pairs                         |9.50          |4.88          
+The same, in pairs                                            |11.17         |5.74          
+The same, minimums by the units (kept)                        |11.18         |5.75          
+The same, minimums by the units, in pairs                     |10.85         |5.58          
+The same, and a half block's scales in arrays of single floats|10.83         |5.56          
+
+- **Codes** as whole numbers or in registers: in their run the codes lay in threadgroup memory as pairs of floats, and the same kernel without either change took 12.21 and 6.30. Both are slower than that too.
+- **Taller tiles** share each unpacked weight among more rows. Each thread still holds 32 sums, unlike in the tiles of 128 rows that Decision FH timed.
+- **Minimums by the units.** An output needs `Σ t·Σy` of each half block, of four minimums' codes and four groups' sums. Each sum is split into two signed bytes, `128 · high + low`, and the units multiply them by `t` and `128 · t` in `F16`, adding in `F32`. These are whole numbers below 2²⁴, so the order cannot matter. `matmul2d` takes depths only in multiples of 16, which Metal's specification does not say, so half the depth is zeros.
+- **In pairs,** not kept: each thread's 32 sums are of 2 rows and 16 columns on the M5 Pro, so what belongs to a row or a column can be read once. It would save another 3%, but Metal does not promise those places, and the kernel would need a check and another way to run.
