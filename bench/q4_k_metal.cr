@@ -1,6 +1,6 @@
 # Times ways to multiply by Q4_K weights on Metal with one activation scale to 128
 # values, for a prompt's rows on the M5's matrix units (q4_k_units.metal) and for
-# one row, as in decoding, on lanes (q4_k_lanes.metal):
+# one row, as in decoding, on lanes:
 #
 #     crystal run --release bench/q4_k_metal.cr
 #
@@ -30,11 +30,11 @@ module Q4KBench
   PROMPT_VARIANTS = [
     Variant.new("before", "block_matmul_units_q4_k", "before", wide: false),
     Variant.new("now", "block_matmul_units_q4_k", "units"),
-    Variant.new("codes in a flat array", "units_flat_128", "units"),
-    Variant.new("the same, 64 values a stage", "units_flat_64", "units"),
-    Variant.new("the same, unrolled", "units_flat_64_unrolled", "units"),
-    Variant.new("codes in the weights, 64 a stage", "units_split_64", "units"),
-    Variant.new("codes in the weights, 128 a stage", "units_split_128", "units"),
+    Variant.new("bytes and shorts", "units_64_packed", "units"),
+    Variant.new("the same, rows unpadded", "units_64_packed_unpadded", "units"),
+    Variant.new("32 values a stage", "units_32", "units"),
+    Variant.new("the same, bytes and shorts", "units_32_packed", "units"),
+    Variant.new("the same, rows unpadded", "units_32_packed_unpadded", "units"),
   ]
 
   # Weights enough that none fits a cache.
@@ -47,10 +47,6 @@ module Q4KBench
   TOKEN_VARIANTS = [
     Variant.new("before", "lanes_before", "lanes", wide: false),
     Variant.new("now", "block_matmul_lanes_q4_k", "lanes"),
-    Variant.new("codes by shifts", "lanes_shifts", "lanes"),
-    Variant.new("the same, pairs shuffled", "lanes_pairs", "lanes"),
-    Variant.new("the same, quad sums", "lanes_quads", "lanes"),
-    Variant.new("the same, one step of shuffles", "lanes_others", "lanes"),
   ]
 
   # Returns *n* rows of *k* Q4_K weights: 8,191 random bytes repeated, with every
@@ -73,8 +69,7 @@ module Q4KBench
     SOURCES = {
       "before" => HEADERS + PRELUDE + {{ read_file("#{__DIR__}/q4_k_units_before.metal") }},
       "units"  => HEADERS + PRELUDE + UNITS + {{ read_file("#{__DIR__}/q4_k_units.metal") }},
-      "lanes"  => PRELUDE + KERNELS + {{ read_file("#{__DIR__}/q4_k_lanes_before.metal") }} +
-                 {{ read_file("#{__DIR__}/q4_k_lanes.metal") }},
+      "lanes"  => PRELUDE + KERNELS + {{ read_file("#{__DIR__}/q4_k_lanes_before.metal") }},
     }
 
     # Runs kernels on the default GPU, outside the library's own queue.
