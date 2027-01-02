@@ -30,15 +30,15 @@ module PromptBench
   ROWS     = 512
   SHAPES   = [{"mlp in", 6656, 39_936}, {"mlp down", 19_968, 6656}]
   VARIANTS = [
-    Variant.new("the library's, 64 rows a tile", "block_matmul_units_q4_k"),
-    Variant.new("no scaling", "wide_4_unscaled", exact: false),
-    Variant.new("sums read in place", "wide_4_near"),
-    Variant.new("32 rows a tile", "wide_2", 2),
-    Variant.new("128 rows a tile", "wide_8", 8),
-    Variant.new("the same, sums read in place", "wide_8_near", 8),
-    Variant.new("the same, no scaling", "wide_8_unscaled", 8, exact: false),
-    Variant.new("256 rows a tile", "wide_16", 16),
-    Variant.new("the same, sums read in place", "wide_16_near", 16),
+    Variant.new("the library's", "block_matmul_units_q4_k"),
+    Variant.new("128 rows a tile, sums in place", "scaled_plain", 8),
+    Variant.new("no codes", "scaled_no_codes", 8, exact: false),
+    Variant.new("no scaling of halves", "scaled_no_halves", 8, exact: false),
+    Variant.new("neither", "scaled_nothing", 8, exact: false),
+    Variant.new("codes as whole numbers", "scaled_whole", 8),
+    Variant.new("codes in registers", "scaled_held", 8),
+    Variant.new("sums in pairs", "scaled_paired", 8),
+    Variant.new("both", "scaled_paired_held", 8),
   ]
 
   # Returns *n* rows of *k* Q4_K weights: 8,191 random bytes repeated, with every
