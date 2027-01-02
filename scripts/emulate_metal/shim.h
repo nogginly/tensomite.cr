@@ -25,6 +25,11 @@ struct uint4 {
   explicit uint4(uint v) : x(v), y(v), z(v), w(v) {}
   uint4 operator^(uint4 o) const { uint4 r; r.x = x ^ o.x; r.y = y ^ o.y; r.z = z ^ o.z; r.w = w ^ o.w; return r; }
 };
+struct float2 {
+  float x, y;
+  float2() = default;
+  float2(float a, float b) : x(a), y(b) {}
+};
 struct char4 { signed char x, y, z, w; };
 struct float4 {
   float x, y, z, w;

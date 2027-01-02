@@ -1090,6 +1090,22 @@ One scale to   |`Q8_0`|`Q4_1`
 128 activations|0.0105|0.2836
 256 activations|0.0146|0.2902
 
-On Muse Glimmer itself, over 32 windows of 512 tokens, one scale to 256, as ggml's CPU code has, raises the cross-entropy from 2.7344 to 2.7398 nats a token, with a standard error of 0.0012. One to 128 is finer.
+On Muse Glimmer itself, over 32 windows of 512 tokens, one scale to 128 raises the cross-entropy from 2.7344 to 2.7366 nats a token, with a standard error of 0.0009. One to 256, as ggml's CPU code has, raises it to 2.7398.
+
+On the GB10 the model then read a prompt of 512 tokens at 860 tokens/s, against 749, and decoded a token in 68.1 ms, against 69.3.
+
+On the M5 Pro the matrix units were the limit. 512 rows, in milliseconds, the median of 9, with the kernel's threadgroup memory:
+
+Kernel                                                    |`[39936,6656]`|`[6656,19968]`|Bytes 
+----------------------------------------------------------|--------------|--------------|------
+One scale to 32 values, 64 staged                         |15.35         |8.61          |11,264
+One to 128, 128 staged, codes looked up as vectors        |30.16         |17.54         |23,552
+The same, codes in a flat array                           |20.69         |12.70         |22,016
+One to 128, 64 staged, codes in a flat array (kept)       |15.89         |8.97          |13,312
+64 staged, codes multiplied into the weights, in two parts|19.20         |11.84         |17,920
+128 staged, codes multiplied into the weights             |34.65         |18.96         |30,208
+
+- **Less threadgroup memory** mostly went with more speed, perhaps because fewer of the larger threadgroups run at once. So the units stage two groups at a time and carry a half's whole numbers from one stage to the next.
+- **For one row,** Muse Glimmer's products of a token took 53.3 ms by the lanes' old kernel. The lanes of a half block adding with `quad_sum` take 51.9, and with shuffles 53.5. That a quad group is four neighbouring lanes is not in Metal's specification, but the specs' products would differ if it were not so.
 
 On the host the product takes as long as before. Its loop over a half's groups is unrolled by a macro: as a loop, LLVM no longer turned the dot products into multiply-adds of pairs, and it took two to three times as long.

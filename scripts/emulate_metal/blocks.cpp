@@ -36,6 +36,16 @@ static int simd_sum(int value) {
     for (ushort lane = 0; lane < 32; lane++) total += int(simd_shuffle(float(value), lane));
     return total;
 }
+// The sums over a quad group, four neighbouring lanes.
+static float2 quad_sum(float2 value) {
+    float2 total(0.0f, 0.0f);
+    for (ushort i = 0; i < 4; i++) {
+        ushort lane = current_thread % 32 / 4 * 4 + i;
+        total.x += simd_shuffle(value.x, lane);
+        total.y += simd_shuffle(value.y, lane);
+    }
+    return total;
+}
 #include "blocks.inc"
 #include "tensor_ops.h"
 #include "units.inc"
@@ -127,8 +137,12 @@ int main(int argc, char** argv) {
         failures += compare(label, got, want);
         std::fill(got.begin(), got.end(), 0.0f);
         run_groups(wide * ((rows + 63) / 64), 128, [&](uint group, uint t) {
-            auto units = kind == 0 ? block_matmul_units<0> : kind == 1 ? block_matmul_units<1>
-                                                 : kind == 2 ? block_matmul_units<2> : block_matmul_units<Q4_K>;
+            if (kind == Q4_K) {
+                block_matmul_units_q4_k(w.data(), scales.data(), shorts, qs.data(), got.data(), bias.data(), b, dims, count,
+                                        uint2{group % wide, group / wide}, t, t / 32);
+                return;
+            }
+            auto units = kind == 0 ? block_matmul_units<0> : kind == 1 ? block_matmul_units<1> : block_matmul_units<2>;
             units(w.data(), scales.data(), sums.data(), qs.data(), got.data(), bias.data(), b, dims, count,
                   uint2{group % wide, group / wide}, t, t / 32);
         });

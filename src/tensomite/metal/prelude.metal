@@ -145,12 +145,17 @@ static Scales group_scales(device const uchar* p, uint g) {
 #define HALF_GROUPS 4
 
 // Returns the 6-bit codes of the four groups of half a Q4_K block at p, which is
-// 4-byte aligned: those of the scales, or with `minimums` 1 the minimums. `half_at`
-// is 0 or 1. See group_scales.
-static float4 group_codes(device const uchar* p, uint half_at, uint minimums) {
+// 4-byte aligned, a byte each, the first lowest: those of the scales, or with
+// `minimums` 1 the minimums. `half_at` is 0 or 1. See group_scales.
+static uint packed_codes(device const uchar* p, uint half_at, uint minimums) {
     device const uint* head = (device const uint*)p;
     uint top = head[1 + minimums];
-    uint codes = half_at == 0 ? top & 0x3f3f3f3fu : ((head[3] >> (4 * minimums)) & 0x0f0f0f0fu) | ((top >> 2) & 0x30303030u);
+    return half_at == 0 ? top & 0x3f3f3f3fu : ((head[3] >> (4 * minimums)) & 0x0f0f0f0fu) | ((top >> 2) & 0x30303030u);
+}
+
+// Returns packed_codes as floats.
+static float4 group_codes(device const uchar* p, uint half_at, uint minimums) {
+    uint codes = packed_codes(p, half_at, minimums);
     return float4(float(codes & 0xffu), float(codes >> 8 & 0xffu), float(codes >> 16 & 0xffu), float(codes >> 24));
 }
 

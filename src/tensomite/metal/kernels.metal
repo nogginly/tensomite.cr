@@ -1352,7 +1352,8 @@ kernel void block_matmul_lanes_f32(device const uchar* w [[buffer(0)]],
 //    is exact in F32, and so is taking the power out. It adds the two groups'
 //    sums times their codes, and multiplies the minimum's code of one of the
 //    half's groups by the sum of its activations.
-// 2. The four lanes of a half add their whole numbers together by shuffles.
+// 2. The four lanes of a half, which are a quad group, add their whole numbers
+//    together.
 // 3. The halves' contributions are added in order.
 //
 // The weights must start at a multiple of 4 bytes.
@@ -1377,9 +1378,11 @@ kernel void block_matmul_lanes_q4_k(device const uchar* w [[buffer(0)]],
     float sum = 0.0f;
     for (uint start = 0; start < blocks; start += 32) {
         uint block = start + lane;
-        device const uchar* p = weights + block / 8 * b.bytes;
-        float whole = 0.0f, low = 0.0f;
+        // The lane's share of its half's two whole numbers, and the block's scales.
+        float2 whole = float2(0.0f, 0.0f);
+        float d = 0.0f, dm = 0.0f;
         if (block < blocks) {
+            device const uchar* p = weights + block / 8 * b.bytes;
             device const ushort* words = (device const ushort*)(p + 16 + block % 8 * 16);
             device const char* qb = qs + row * k + block / 2 * 64 + lane % 2 * 16;
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
@@ -1391,17 +1394,15 @@ kernel void block_matmul_lanes_q4_k(device const uchar* w [[buffer(0)]],
                 s3 += float(word & 0xf000u) * float(qb[2 * j + 33]);
             }
             uint half_at = block / HALF_GROUPS % 2;
-            float4 codes = group_codes(p, half_at, 0);
-            whole = codes[place / 2 * 2] * (s0 + s2 / 256.0f) + codes[place / 2 * 2 + 1] * (s1 / 16.0f + s3 / 4096.0f);
-            low = group_codes(p, half_at, 1)[place] * float(sums[row * blocks + block]);
+            uint codes = packed_codes(p, half_at, 0) >> place / 2 * 16;
+            whole.x = float(codes & 0xffu) * (s0 + s2 / 256.0f) + float(codes >> 8 & 0xffu) * (s1 / 16.0f + s3 / 4096.0f);
+            whole.y = float(packed_codes(p, half_at, 1) >> place * 8 & 0xffu) * float(sums[row * blocks + block]);
+            d = block_half(p);
+            dm = block_half(p + 2);
         }
-        for (uint mask = HALF_GROUPS / 2; mask > 0; mask /= 2) {
-            whole += simd_shuffle(whole, ushort(lane ^ mask));
-            low += simd_shuffle(low, ushort(lane ^ mask));
-        }
+        whole = quad_sum(whole);
         float mine = 0.0f;
-        if (block < blocks && place == 0)
-            mine = half_contribution(block_half(p), block_half(p + 2), scales[(row * blocks + block) / HALF_GROUPS], whole, low);
+        if (block < blocks) mine = half_contribution(d, dm, scales[(row * blocks + block) / HALF_GROUPS], whole.x, whole.y);
         uint run = min(blocks - start, 32u);
         for (uint j = 0; j < 32; j += HALF_GROUPS) {
             float value = simd_shuffle(mine, ushort(j));
