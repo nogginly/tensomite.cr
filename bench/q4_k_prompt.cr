@@ -17,27 +17,28 @@ require "../src/tensomite"
 include Tensomite
 
 module PromptBench
-  # A kernel to time, in the source that holds it, whose threadgroups take *tall*
-  # rows. Those that leave work out are not *exact*.
-  record Variant, name : String, kernel : String, source : String, tall : Int32 = 64, exact : Bool = true
+  # A kernel to time, whose threadgroups have *simds* SIMD groups, each of 16 rows.
+  # Those that leave work out are not *exact*.
+  record Variant, name : String, kernel : String, simds : Int32 = 4, exact : Bool = true do
+    # The rows of a threadgroup.
+    def tall : Int32
+      simds * 16
+    end
+  end
 
   ROUNDS   =   9
   ROWS     = 512
   SHAPES   = [{"mlp in", 6656, 39_936}, {"mlp down", 19_968, 6656}]
   VARIANTS = [
-    Variant.new("the library's", "block_matmul_units_q4_k", "bytes"),
-    Variant.new("the same, other loops", "bytes_staged", "bytes"),
-    Variant.new("no scaling", "bytes_unscaled", "bytes", exact: false),
-    Variant.new("only the units", "bytes_units", "bytes", exact: false),
-    Variant.new("only staging", "bytes_staging", "bytes", exact: false),
-    Variant.new("activations in place", "bytes_direct", "bytes"),
-    Variant.new("128 rows a tile", "bytes_tall", "bytes", tall: 128),
-    Variant.new("both", "bytes_direct_tall", "bytes", tall: 128),
-    Variant.new("codes in halves", "halves_64", "halves"),
-    Variant.new("the same, no scaling", "halves_64_unscaled", "halves", exact: false),
-    Variant.new("the same, in place", "halves_64_direct", "halves"),
-    Variant.new("in place, 128 rows a tile", "halves_64_direct_tall", "halves", tall: 128),
-    Variant.new("in place, 128 values a stage", "halves_128_direct", "halves"),
+    Variant.new("the library's, 64 rows a tile", "block_matmul_units_q4_k"),
+    Variant.new("no scaling", "wide_4_unscaled", exact: false),
+    Variant.new("sums read in place", "wide_4_near"),
+    Variant.new("32 rows a tile", "wide_2", 2),
+    Variant.new("128 rows a tile", "wide_8", 8),
+    Variant.new("the same, sums read in place", "wide_8_near", 8),
+    Variant.new("the same, no scaling", "wide_8_unscaled", 8, exact: false),
+    Variant.new("256 rows a tile", "wide_16", 16),
+    Variant.new("the same, sums read in place", "wide_16_near", 16),
   ]
 
   # Returns *n* rows of *k* Q4_K weights: 8,191 random bytes repeated, with every
@@ -57,26 +58,23 @@ module PromptBench
     PRELUDE = {{ read_file("#{__DIR__}/../src/tensomite/metal/prelude.metal") }}
     UNITS   = {{ read_file("#{__DIR__}/../src/tensomite/metal/matrix_units.metal") }}
     PROBE   = {{ read_file("#{__DIR__}/q4_k_prompt.metal") }}
-    SOURCES = {
-      "bytes"  => "#define PROBE_HALVES 0\n" + HEADERS + PRELUDE + UNITS + PROBE,
-      "halves" => "#define PROBE_HALVES 1\n" + HEADERS + PRELUDE + UNITS + PROBE,
-    }
+    SOURCE  = HEADERS + PRELUDE + UNITS + PROBE
 
     # Runs kernels on the default GPU, outside the library's own queue.
     class Runner
       @device : Void*
       @queue : Void*
-      @libraries = {} of String => Void*
+      @library : Void*
 
       def initialize
         @device = LibMetal.MTLCreateSystemDefaultDevice
         @queue = ObjC.send(Pointer(Void), @device, "newCommandQueue")
+        @library = compile
       end
 
       # Returns the pipeline of *variant*, or raises `DeviceError`.
       def pipeline(variant : Variant) : Void*
-        library = @libraries[variant.source] ||= compile(variant.source)
-        function = ObjC.send(Pointer(Void), library, "newFunctionWithName:", ObjC.string(variant.kernel))
+        function = ObjC.send(Pointer(Void), @library, "newFunctionWithName:", ObjC.string(variant.kernel))
         raise DeviceError.new("no kernel #{variant.kernel}") if function.null?
         error = Pointer(Void*).malloc(1)
         made = ObjC.send(Pointer(Void), @device, "newComputePipelineStateWithFunction:error:", function, error)
@@ -90,12 +88,12 @@ module PromptBench
         ObjC.send(UInt64, pipeline, name)
       end
 
-      private def compile(source : String) : Void*
+      private def compile : Void*
         options = ObjC.send(Pointer(Void), ObjC.send(Pointer(Void), ObjC.cls("MTLCompileOptions"), "alloc"), "init")
         ObjC.send(Nil, options, "setFastMathEnabled:", 0_u32)
         ObjC.send(Nil, options, "setLanguageVersion:", METAL_4)
         error = Pointer(Void*).malloc(1)
-        library = ObjC.send(Pointer(Void), @device, "newLibraryWithSource:options:error:", ObjC.string(SOURCES[source]), options, error)
+        library = ObjC.send(Pointer(Void), @device, "newLibraryWithSource:options:error:", ObjC.string(SOURCE), options, error)
         raise DeviceError.new(ObjC.describe(error.value)) if library.null?
         library
       end
@@ -117,10 +115,10 @@ module PromptBench
       end
 
       # Returns the seconds of GPU time that *pipeline* takes for *groups*
-      # threadgroups of 128 threads.
-      def seconds(pipeline : Void*, buffers : Array(Void*), constants : Array(Bytes), groups : {Int32, Int32}) : Float64
+      # threadgroups of *size* threads.
+      def seconds(pipeline : Void*, buffers : Array(Void*), constants : Array(Bytes), groups : {Int32, Int32}, size : Int32) : Float64
         grid = StaticArray[groups[0].to_u64, groups[1].to_u64, 1_u64]
-        threads = StaticArray[128_u64, 1_u64, 1_u64]
+        threads = StaticArray[size.to_u64, 1_u64, 1_u64]
         ObjC.autoreleasepool do
           commands = ObjC.send(Pointer(Void), @queue, "commandBuffer")
           encoder = ObjC.send(Pointer(Void), commands, "computeCommandEncoder")
@@ -153,7 +151,7 @@ module PromptBench
       constants = [Slice[3_u32, 144_u32, 0_u32].to_unsafe_bytes, Slice[n.to_u32, k.to_u32, 0_u32, 0_u32].to_unsafe_bytes,
                    Slice[(ROWS * n).to_u32].to_unsafe_bytes]
       run = ->(variant : Variant, pipeline : Void*) do
-        runner.seconds(pipeline, buffers, constants, {(n + 63) // 64, ROWS // variant.tall})
+        runner.seconds(pipeline, buffers, constants, {(n + 63) // 64, ROWS // variant.tall}, variant.simds * 32)
       end
       held = Slice(UInt32).empty
       unlike = variants.map_with_index do |(variant, pipeline), i|
