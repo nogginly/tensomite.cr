@@ -1101,11 +1101,16 @@ Kernel                                                    |`[39936,6656]`|`[6656
 One scale to 32 values, 64 staged                         |15.35         |8.61          |11,264
 One to 128, 128 staged, codes looked up as vectors        |30.16         |17.54         |23,552
 The same, codes in a flat array                           |20.69         |12.70         |22,016
-One to 128, 64 staged, codes in a flat array (kept)       |15.89         |8.97          |13,312
+One to 128, 64 staged, codes in a flat array              |15.89         |8.97          |13,312
+The library's, much the same (kept)                       |16.48         |9.50          |13,312
 64 staged, codes multiplied into the weights, in two parts|19.20         |11.84         |17,920
 128 staged, codes multiplied into the weights             |34.65         |18.96         |30,208
 
-- **Less threadgroup memory** mostly went with more speed, perhaps because fewer of the larger threadgroups run at once. So the units stage two groups at a time and carry a half's whole numbers from one stage to the next.
-- **For one row,** Muse Glimmer's products of a token took 53.3 ms by the lanes' old kernel. The lanes of a half block adding with `quad_sum` take 51.9, and with shuffles 53.5. That a quad group is four neighbouring lanes is not in Metal's specification, but the specs' products would differ if it were not so.
+- **Staging 128 values** nearly doubles the time, and the threadgroup memory. So the units stage two groups at a time and carry a half's whole numbers from one stage to the next.
+- **Less memory still is slower.** Codes and sums kept as bytes and shorts took 17.22 ms for the first weight in 11,776 bytes, and 32 values a stage 18.82 in 8,960. Shorter stages read each word of weights twice, and wait twice as often.
+- **What is left:** the library's kernel takes 4% longer than the bench's first version of it, and 7% longer than with one scale to 32. Neither is explained.
+- **For one row,** Muse Glimmer's products of a token took 53.3 ms by the lanes' old kernel. The lanes of a half block adding with `quad_sum` take 51.9 to 52.4, and with shuffles 53.5. That a quad group is four neighbouring lanes is not in Metal's specification, but the specs' products would differ if it were not so.
+
+Muse Glimmer on the M5 Pro then read the prompt at 263 tokens/s, against 280, and decoded a token in 59.8 ms, against 60.7.
 
 On the host the product takes as long as before. Its loop over a half's groups is unrolled by a macro: as a loop, LLVM no longer turned the dot products into multiply-adds of pairs, and it took two to three times as long.
