@@ -204,9 +204,10 @@ describe "Tensor#linear with block-format weights" do
       end
     end
 
-    # Few rows over more groups than lanes, then more than one tile of each,
-    # the weight viewed from its second row.
-    [{3, 37, 5120}, {70, 131, 512}].each do |(many, cols, long)|
+    # Few rows over more groups than lanes, then more than one tile of each, of 64
+    # rows and of the 128 that matrix units take, the weight viewed from its second
+    # row.
+    [{3, 37, 5120}, {70, 131, 512}, {140, 131, 512}].each do |(many, cols, long)|
       it "gives the CPU's sums for Q4_K on #{gpu.class}, #{many} rows of #{long}, in the same bits in every mode, with no host op" do
         blocks = random_q4_k((cols + 1) * long // 256, 9)
         xs, offsets = random_values(many * long, 6), random_values(cols, 8)

@@ -43,6 +43,7 @@ struct cooperative_tensor {
 template <matmul2d_descriptor D, typename Scope>
 struct matmul2d {
     static_assert(!D.transpose_left && D.transpose_right && D.kind == matmul2d_descriptor::mode::multiply);
+    static_assert(D.k % 16 == 0, "the matrix units take depths in multiples of 16");
     template <typename A, typename B, typename T>
     cooperative_tensor<T, D.m, D.n> get_destination_cooperative_tensor() const { return {}; }
     template <typename A, typename B, typename T>

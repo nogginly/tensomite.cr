@@ -32,7 +32,7 @@ private def weight(dtype : DType, n : Int32, k : Int32) : Tensor
 end
 
 # A few outputs over more blocks than lanes, then more than one tile of them.
-shapes = [{5, 37, 1280}, {70, 131, 224}]
+shapes = [{5, 37, 1280}, {140, 131, 224}]
 File.open(ARGV[0], "w") do |io|
   shapes.cartesian_product([DType::Q8_0, DType::Q4_0, DType::Q4_1, DType::Q4_K]).each do |(rows, n, k), dtype|
     k = 256 if dtype.q4_k? && k < 256

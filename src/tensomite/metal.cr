@@ -61,13 +61,14 @@ module Tensomite
     private METAL_4       = 4_u64 << 16
     private METAL4_FAMILY = 5002_i64
     private M5_FAMILY     = 1010_i64
-    # Threads in each threadgroup of a quantised matmul on the matrix units, and the
-    # rows of activations that each SIMD group of them reads.
-    private UNIT_THREADS     =   128
-    private UNIT_ROWS        =    16
-    private MAX_DIMS         =     8
-    private STORAGE_SHARED   = 0_u64
-    private STATUS_COMPLETED = 4_u64
+    # Threads in each threadgroup of a quantised matmul on the matrix units, the most
+    # that Q4_K's have, and the rows of activations that each SIMD group of them reads.
+    private UNIT_THREADS      =   128
+    private MOST_UNIT_THREADS =   256
+    private UNIT_ROWS         =    16
+    private MAX_DIMS          =     8
+    private STORAGE_SHARED    = 0_u64
+    private STATUS_COMPLETED  = 4_u64
 
     private BINARY = {
       Op::Add => "add", Op::Sub => "sub", Op::Mul => "mul", Op::Div => "div",
@@ -711,8 +712,8 @@ module Tensomite
         groups = (node.size + BLOCK_GROUPS * per - 1) // (BLOCK_GROUPS * per)
         dispatch_groups_at("block_matmul_unordered_f32", groups, 32 * BLOCK_GROUPS, buffers, offsets, constants + [u32(per)])
       elsif block_mode.tiles?(rows, node.size, *least_tiled(rows, node.size)) && tiles_fit? && w.dtype.bytes_for(w.view.offset).even?
-        kernel, threads = tile_kernel(w.dtype)
-        dispatch_groups_at(kernel, {tiles(n), tiles(rows)}, threads, buffers, offsets, constants)
+        kernel, threads, tall = tile_kernel(w.dtype, rows)
+        dispatch_groups_at(kernel, {tiles(n), (rows + tall - 1) // tall}, threads, buffers, offsets, constants)
       elsif block_mode.lanes?(rows, node.size)
         groups = (node.size + BLOCK_GROUPS - 1) // BLOCK_GROUPS
         dispatch_groups_at(lanes_kernel(w, k), groups, 32 * BLOCK_GROUPS, buffers, offsets, constants)
@@ -724,7 +725,8 @@ module Tensomite
     # Encodes the pass that quantises *x*, of *rows* rows and *blocks* blocks, and
     # returns the scratch buffer it fills: each block's scale, then its d·Σq, then
     # the quantised activations. With *halves*, for `Q4_K` weights, the scales are
-    # of each 128 values, and the sums whole numbers of 16 bits. The matrix units
+    # of each 128 values, and the sums whole numbers of 16 bits, then the same
+    # split into bytes, in the room of 32-bit ones. The matrix units
     # read `UNIT_ROWS` rows at a time, so there is room for whole ones at the end.
     private def encode_quantize(x : Tensor, rows : Int32, blocks : Int32, halves : Bool) : MetalBuffer
       row_bytes = (x.size // rows).to_i64
@@ -744,12 +746,13 @@ module Tensomite
       units ? {BLOCK_UNITS_ROWS, BLOCK_UNITS_OUTPUTS} : {BLOCK_TILED_ROWS, BLOCK_TILED_OUTPUTS}
     end
 
-    # Returns the kernel that multiplies tiles by weights of *format*, and the
-    # threads of each of its threadgroups.
-    private def tile_kernel(format : DType) : {String, {Int32, Int32}}
+    # Returns the kernel that multiplies *rows* rows of tiles by weights of
+    # *format*, the threads of each of its threadgroups, and a tile's rows.
+    private def tile_kernel(format : DType, rows : Int32) : {String, {Int32, Int32}, Int32}
       side = BLOCK_TILE // TILE_PATCH
-      return {format.q4_k? ? "block_matmul_tiled_q4_k" : "block_matmul_tiled_f32", {side, side}} if block_mode.tiled? || !matrix_units?
-      {UNITS_KERNELS[format], {UNIT_THREADS, 1}}
+      return {format.q4_k? ? "block_matmul_tiled_q4_k" : "block_matmul_tiled_f32", {side, side}, BLOCK_TILE} if block_mode.tiled? || !matrix_units?
+      threads = format.q4_k? && rows > BLOCK_TILE ? MOST_UNIT_THREADS : UNIT_THREADS
+      {UNITS_KERNELS[format], {threads, 1}, threads // 32 * UNIT_ROWS}
     end
 
     # Returns the tiles that cover *outputs* outputs.
@@ -943,7 +946,7 @@ module Tensomite
       UNITS_KERNELS.each_value do |name|
         lanes = ObjC.send(UInt64, @pipelines[name], "threadExecutionWidth")
         most = ObjC.send(UInt64, @pipelines[name], "maxTotalThreadsPerThreadgroup")
-        raise DeviceError.new("#{name} runs #{lanes} lanes and #{most} threads") if lanes != 32 || most < UNIT_THREADS
+        raise DeviceError.new("#{name} runs #{lanes} lanes and #{most} threads") if lanes != 32 || most < MOST_UNIT_THREADS
       end
       true
     rescue error : DeviceError
